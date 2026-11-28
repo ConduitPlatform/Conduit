@@ -13,6 +13,7 @@ import { status } from '@grpc/grpc-js';
 import { ConduitMiddleware, MiddlewarePatch } from './interfaces/index.js';
 import { ConduitRoute } from './classes/index.js';
 import ObjectHash from 'object-hash';
+import { Cluster, Redis } from 'ioredis';
 
 export abstract class ConduitRouter {
   protected _expressRouter?: Router;
@@ -20,6 +21,7 @@ export abstract class ConduitRouter {
   protected _registeredRoutes: Map<string, ConduitRoute>;
   private _middlewareOwners: Map<string, string>;
   private _refreshTimeout: NodeJS.Timeout | null = null;
+  private _rateLimitRedis?: Redis | Cluster;
 
   protected constructor(private readonly grpcSdk: ConduitGrpcSdk) {
     this._registeredRoutes = new Map();
@@ -30,7 +32,19 @@ export abstract class ConduitRouter {
     this._expressRouter = Router();
   }
 
+  /** One lazily created connection per router, reused by every rate-limit check. */
+  protected get rateLimitRedis(): Redis | Cluster {
+    if (!this._rateLimitRedis) {
+      this._rateLimitRedis = this.grpcSdk.redisManager.getClient();
+    }
+    return this._rateLimitRedis;
+  }
+
   shutDown() {
+    if (this._rateLimitRedis) {
+      void this._rateLimitRedis.quit().catch(() => undefined);
+      this._rateLimitRedis = undefined;
+    }
     if (this._refreshTimeout) {
       clearTimeout(this._refreshTimeout);
     }
@@ -127,7 +141,7 @@ export abstract class ConduitRouter {
     if (!route.rateLimit) return;
     const { maxRequests, resetInterval } = route.rateLimit;
     const key = `limiter:route:${route.action}:${route.path}:${ip}`;
-    const redis = this.grpcSdk.redisManager.getClient();
+    const redis = this.rateLimitRedis;
     let requests: number;
     try {
       const count = await redis.incr(key);
