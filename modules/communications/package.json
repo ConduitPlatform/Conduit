@@ -31,7 +31,7 @@
     "build:bundle": "rimraf bundle && node ../../libraries/service-bundle/dist/cli.js generate-manifest && tsup && node ../../libraries/service-bundle/dist/cli.js copy-assets && node ../../libraries/service-bundle/dist/cli.js generate-lockfile",
     "prepare": "npm run build",
     "generateTypes": "sh build.sh",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/config/legacyConfigMigration.test.js dist-test/providers/push/utils/normalizePrivateKey.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/config/legacyConfigMigration.test.js dist-test/providers/push/utils/normalizePrivateKey.test.js dist-test/providers/email/mailkube/mailkube.test.js",
     "build:docker": "docker build -t ghcr.io/conduitplatform/communications:latest -f ./Dockerfile ../../ && docker push ghcr.io/conduitplatform/communications:latest"
   },
   "directories": {
