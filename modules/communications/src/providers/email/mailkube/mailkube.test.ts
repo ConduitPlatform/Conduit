@@ -5,7 +5,7 @@ import { errors } from '../../../errors.js';
 import { getDefaultCommunicationsConfig } from '../../../config/legacyConfigMigration.js';
 import { EmailProvider } from '../index.js';
 import { NodemailerBuilder } from '../nodemailer/nodemailerBuilder.js';
-import { buildSendParams } from './mailkube.js';
+import { buildSendParams, initialize } from './mailkube.js';
 import { MailkubeProvider } from './MailkubeProvider.js';
 
 const unsupported = (err: unknown) =>
@@ -110,16 +110,39 @@ describe('buildSendParams attachments', () => {
     assert.equal(attachment.contentType, 'text/plain');
   });
 
-  it('sends missing content as an empty file', () => {
-    const [attachment] = buildSendParams({
-      attachments: [{ filename: 'empty.txt', contentType: 'text/plain' }],
-    }).attachments!;
+  it('sends an attachment without content as an empty file', () => {
+    // normalize() leaves the attachment object itself as content when it has no source.
+    const entry = { filename: 'empty.txt', contentType: 'text/plain', content: {} };
+    entry.content = entry;
+    const [attachment] = buildSendParams({ attachments: [entry] }).attachments!;
     assert.deepEqual(attachment.content, Buffer.alloc(0));
   });
 
   it('omits attachments when there are none', () => {
     assert.equal(buildSendParams({ attachments: [] }).attachments, undefined);
     assert.equal(buildSendParams({}).attachments, undefined);
+  });
+});
+
+describe('MailkubeTransport', () => {
+  type Mail = Parameters<ReturnType<typeof initialize>['send']>[0];
+  const transport = initialize({ apiKey: 'mk_test', userAgentSuffix: 'conduit' });
+  const mailWith = (err: Error | null, source?: unknown) =>
+    ({
+      normalize: (done: (e: Error | null, s?: unknown) => void) => done(err, source),
+    }) as unknown as Mail;
+
+  it('hands a normalize error to the callback', async () => {
+    const failure = new Error('unreadable');
+    const err = await new Promise(resolve => transport.send(mailWith(failure), resolve));
+    assert.equal(err, failure);
+  });
+
+  it('hands a mapping error to the callback instead of throwing', async () => {
+    const err = await new Promise(resolve =>
+      transport.send(mailWith(null, { attachments: [null] }), resolve),
+    );
+    assert.ok(err instanceof TypeError);
   });
 });
 

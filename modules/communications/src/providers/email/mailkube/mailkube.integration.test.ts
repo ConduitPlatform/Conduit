@@ -192,6 +192,21 @@ describe('Mailkube through EmailService', () => {
     assert.equal(requests.length, 0);
   });
 
+  it('sends an attachment that has no content as an empty file', async () => {
+    const service = await emailService();
+
+    await service.sendEmail(undefined, {
+      email: 'user@example.com',
+      subject: 'Report',
+      body: 'See attached',
+      attachments: [{ filename: 'empty.txt' }],
+    });
+
+    assert.deepEqual(requests[0].body.attachments, [
+      { filename: 'empty.txt', content: '', content_type: 'text/plain' },
+    ]);
+  });
+
   it('refuses templates and status lookups', async () => {
     const service = await emailService();
     const unsupported = (err: unknown) =>

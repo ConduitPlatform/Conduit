@@ -8,7 +8,7 @@ type Address = { name?: string; address: string };
 
 type NormalizedAttachment = {
   filename: string;
-  content?: string;
+  content: unknown;
   contentType: string;
   encoding?: string;
 };
@@ -35,10 +35,11 @@ function formatAddresses(entries?: Address[] | null): string[] | undefined {
 }
 
 function toAttachment(entry: NormalizedAttachment): Attachment {
+  // An attachment with no content, path or href comes back with itself as its content.
+  const content = typeof entry.content === 'string' ? entry.content : '';
   return {
     filename: entry.filename,
-    content:
-      entry.encoding === 'base64' ? entry.content! : Buffer.from(entry.content ?? ''),
+    content: entry.encoding === 'base64' ? content : Buffer.from(content),
     contentType: entry.contentType,
   };
 }
