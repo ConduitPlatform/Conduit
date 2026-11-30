@@ -16,7 +16,8 @@
     "src/types/*.d.ts",
     "src/providers/email/mailkube/mailkube.ts",
     "src/providers/email/mailkube/MailkubeProvider.ts",
-    "src/providers/email/mailkube/mailkube.test.ts"
+    "src/providers/email/mailkube/mailkube.test.ts",
+    "src/providers/email/mailkube/mailkube.integration.test.ts"
   ],
   "exclude": []
 }
