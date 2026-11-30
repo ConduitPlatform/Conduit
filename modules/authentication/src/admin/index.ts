@@ -327,6 +327,11 @@ export class AdminHandlers {
     const config: Config = ConfigController.getInstance().config;
     const teamsActivated =
       config.teams.enabled && this.grpcSdk.isAvailable('authorization');
+    if (config.teams.enabled && !teamsActivated) {
+      ConduitGrpcSdk.Logger.warn(
+        'Teams are enabled but authorization is not available: teams and realms admin routes are omitted until it is up',
+      );
+    }
     if (teamsActivated) {
       this.teamsAdmin.declareRoutes(this.routingManager);
       this.realmsAdmin.declareRoutes(this.routingManager);
