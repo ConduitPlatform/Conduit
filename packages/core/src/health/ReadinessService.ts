@@ -92,8 +92,9 @@ export class ReadinessService {
 
   private async checkRedis(timeoutMs: number): Promise<ReadinessCheck> {
     const start = Date.now();
+    let client: ReturnType<ConduitGrpcSdk['redisManager']['getClient']> | undefined;
     try {
-      const client = this.grpcSdk.redisManager.getClient();
+      client = this.grpcSdk.redisManager.getClient();
       const pong = await withTimeout(client.ping(), timeoutMs, 'Redis PING');
       if (pong !== 'PONG') {
         return {
@@ -115,6 +116,9 @@ export class ReadinessService {
         message: err instanceof Error ? err.message : 'Redis check failed',
         latencyMs: Date.now() - start,
       };
+    } finally {
+      // getClient() opens a new connection; the probe runs on every /ready call.
+      client?.disconnect();
     }
   }
 

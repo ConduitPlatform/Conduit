@@ -10,7 +10,9 @@
   "include": [
     "src/admin/realtime/ticket.ts",
     "src/admin/realtime/namespace.ts",
-    "src/admin/realtime/*.test.ts"
+    "src/admin/realtime/*.test.ts",
+    "src/health/ReadinessService.ts",
+    "src/health/ReadinessService.test.ts"
   ],
   "exclude": ["node_modules", "dist", "bundle"]
 }
