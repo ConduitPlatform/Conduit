@@ -18,10 +18,6 @@ import { errors } from '../errors.js';
 import { BACKFILL_GATE_ERRORS, SEARCH_ERRORS } from '../routeErrors.js';
 import { EmbeddingsApi } from '../api/embeddingsApi.js';
 import {
-  registerRoutesWithBackoff,
-  type AdminRouteRegistrationOptions,
-} from '../utils/adminRouteRegistration.js';
-import {
   BACKFILL_BODY,
   CONFIG_BODY,
   EMBEDDINGS_ADMIN_ROUTES,
@@ -39,31 +35,7 @@ export class AdminHandlers {
     private readonly api: EmbeddingsApi,
   ) {
     this.routingManager = new RoutingManager(this.grpcSdk.admin, this.server);
-  }
-
-  /**
-   * Declares admin routes and publishes them to core at `serviceUrl`.
-   * Failures are logged and retried. This never rejects.
-   */
-  async registerAdminRoutes(
-    serviceUrl: string,
-    options?: AdminRouteRegistrationOptions,
-  ): Promise<void> {
-    try {
-      this.declareAdminRoutes();
-      await registerRoutesWithBackoff({
-        serviceUrl,
-        register: url => this.routingManager.registerRoutes(url),
-        logError: (message, error) => {
-          ConduitGrpcSdk.Logger.error(message);
-          ConduitGrpcSdk.Logger.error(error as Error);
-        },
-        ...options,
-      });
-    } catch (error) {
-      ConduitGrpcSdk.Logger.error('Failed to register admin routes for embeddings');
-      ConduitGrpcSdk.Logger.error(error as Error);
-    }
+    this.registerAdminRoutes();
   }
 
   async listConfigs(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -181,7 +153,7 @@ export class AdminHandlers {
     };
   }
 
-  private declareAdminRoutes() {
+  private registerAdminRoutes() {
     this.routingManager.clear();
     const descriptions = new Map(
       EMBEDDINGS_ADMIN_ROUTES.map(route => [
@@ -414,5 +386,9 @@ export class AdminHandlers {
       }),
       this.semanticSearch.bind(this),
     );
+    this.routingManager.registerRoutes().catch((err: Error) => {
+      ConduitGrpcSdk.Logger.error('Failed to register admin routes');
+      ConduitGrpcSdk.Logger.error(err);
+    });
   }
 }

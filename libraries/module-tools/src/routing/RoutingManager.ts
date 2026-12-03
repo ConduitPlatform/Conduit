@@ -148,7 +148,7 @@ export class RoutingManager {
     this._moduleRoutes[primary!] = routeObject;
   }
 
-  async registerRoutes(routerUrl?: string) {
+  async registerRoutes() {
     if (Object.keys(this._routeHandlers).length === 0) return;
     const hydrations: { [name: string]: { options: Indexable; hydrator: UserHydrator } } =
       {};
@@ -189,7 +189,7 @@ export class RoutingManager {
       RoutingManager.ClientController.setRoutes(modifiedFunctions);
     }
     const paths = Object.values(this._moduleRoutes);
-    return this._router.register(paths as unknown as any, routerUrl);
+    return this._router.register(paths as unknown as any);
   }
 
   /** conduitCodes each HTTP route lists in its `errors` option, keyed by handler name. */
