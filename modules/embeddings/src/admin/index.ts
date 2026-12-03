@@ -386,6 +386,9 @@ export class AdminHandlers {
       }),
       this.semanticSearch.bind(this),
     );
-    void this.routingManager.registerRoutes();
+    this.routingManager.registerRoutes().catch((err: Error) => {
+      ConduitGrpcSdk.Logger.error('Failed to register admin routes');
+      ConduitGrpcSdk.Logger.error(err);
+    });
   }
 }

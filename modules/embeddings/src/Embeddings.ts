@@ -122,7 +122,6 @@ export default class EmbeddingsModule extends ManagedModule<Config> {
     await this.registerSchemas();
     this.queueController = QueueController.getInstance(this.grpcSdk);
     this.api = this.createApi();
-    this.adminRouter = new AdminHandlers(this.grpcServer, this.grpcSdk, this.api);
     await this.configureRuntime();
     this.updateHealth(HealthCheckStatus.SERVING);
   }
@@ -135,6 +134,8 @@ export default class EmbeddingsModule extends ManagedModule<Config> {
   async onConfig() {
     if (!this.database) return;
     await this.configureRuntime();
+    // onConfig runs after registerModule, so core can resolve this module's URL by name.
+    this.adminRouter ??= new AdminHandlers(this.grpcServer, this.grpcSdk, this.api);
   }
 
   async onRegister() {
