@@ -20,7 +20,7 @@ import { storeEmail } from '../utils/storeEmail.js';
 import { Config } from '../config/index.js';
 import { channelFailure, Provider } from '../utils/index.js';
 
-const STATUS_UNSUPPORTED_TRANSPORTS = new Set(['amazonSes', 'smtp', 'mock']);
+const STATUS_UNSUPPORTED_TRANSPORTS = new Set(['amazonSes', 'smtp', 'mailkube', 'mock']);
 
 export interface IRegisterTemplateParams {
   name: string;

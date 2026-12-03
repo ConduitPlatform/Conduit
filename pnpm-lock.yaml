@@ -723,6 +723,9 @@ importers:
       '@mailchimp/mailchimp_transactional':
         specifier: ^1.4.1
         version: 1.4.1
+      '@mailkube/mailkube-node':
+        specifier: ^1.2.0
+        version: 1.2.0
       '@onesignal/node-onesignal':
         specifier: ^5.9.0
         version: 5.9.0
@@ -2679,6 +2682,10 @@ packages:
   '@mailchimp/mailchimp_transactional@1.4.1':
     resolution: {integrity: sha512-gkDZVI7XPWFEAEMdu6pJ2uhxbK86CfyX6zN3YKyXo11HKfYs300GAenC7On0krFLqqM7P9vgV/44F3MoJRzWzQ==}
     engines: {node: '>=10.0.0'}
+
+  '@mailkube/mailkube-node@1.2.0':
+    resolution: {integrity: sha512-1nL2t+oYYFBwXjAHSlhq1dWYKc1sh1UxEFSDjH4p3MB8WuHSF8v9+yFuiWnFCKEfPEo+M3IIW/s7KCR2odzFqg==}
+    engines: {node: '>=22.12'}
 
   '@marijn/find-cluster-break@1.0.2':
     resolution: {integrity: sha512-l0h88YhZFyKdXIFNfSWpyjStDjGHwZ/U7iobcK1cQQD8sejsONdQtTVU+1wVN1PBw40PiiHB1vA5S7VTfQiP9g==}
@@ -10609,6 +10616,8 @@ snapshots:
     transitivePeerDependencies:
       - debug
       - supports-color
+
+  '@mailkube/mailkube-node@1.2.0': {}
 
   '@marijn/find-cluster-break@1.0.2': {}
 

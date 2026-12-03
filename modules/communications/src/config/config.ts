@@ -7,7 +7,7 @@ export default {
       default: false,
     },
     transport: {
-      doc: 'Email transport provider. Options: smtp, mailgun, mandrill, sendgrid, mailersend, amazonSes, mock (local dev - logs only)',
+      doc: 'Email transport provider. Options: smtp, mailgun, mandrill, sendgrid, mailersend, amazonSes, mailkube, mock (local dev - logs only)',
       format: 'String',
       default: 'smtp',
     },
@@ -118,6 +118,18 @@ export default {
           format: 'String',
           default: '',
           doc: 'The email service secret access key',
+        },
+      },
+      mailkube: {
+        apiKey: {
+          doc: 'The Mailkube API key',
+          format: 'String',
+          default: '',
+        },
+        userAgentSuffix: {
+          doc: 'Token appended to the User-Agent of Mailkube API requests, empty for none',
+          format: 'String',
+          default: 'conduit',
         },
       },
     },
