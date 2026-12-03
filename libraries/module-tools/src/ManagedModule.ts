@@ -20,6 +20,7 @@ import type { ConduitPeersManifest } from './utilities/conduitPeers.js';
 import { convictConfigParser } from './utilities/convictConfigParser.js';
 import { reconcileStoredModuleConfig } from './utilities/reconcileModuleConfig.js';
 import { restoreRedactedSecrets } from './utilities/redactSensitiveConfig.js';
+import { peerTransitionsToFire, type PeerEdge } from './utilities/peerTransitions.js';
 import { RoutingManager } from './routing/index.js';
 import { RoutingController } from './routing/RoutingController.js';
 
@@ -207,18 +208,22 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     const watch = manifest?.peers?.watch;
     if (!watch?.length) return;
     this.validateDeclaredPeerNames(watch.map(w => w.module));
-    const specs = watch.map(entry => ({
-      module: entry.module,
-      edge: entry.edge ?? 'rising',
-    }));
+    const edgeByModule: Record<string, PeerEdge> = {};
+    for (const entry of watch) edgeByModule[entry.module] = entry.edge ?? 'rising';
+    // watch both edges so a peer going down is recorded; otherwise a rising-only peer
+    // stays "up" in _lastPeerBatchStates and its later restarts never fire
+    const specs = watch.map(entry => ({ module: entry.module, edge: 'both' as const }));
     const dispose = this.grpcSdk.watchPeers(
       specs,
       statuses => {
-        for (const [mod, s] of Object.entries(statuses)) {
-          if (this._lastPeerBatchStates[mod] !== s) {
-            this.onDeclaredPeerConnectionUpdate(mod, s);
-            this._lastPeerBatchStates[mod] = s;
-          }
+        const { fire, next } = peerTransitionsToFire(
+          this._lastPeerBatchStates,
+          statuses,
+          edgeByModule,
+        );
+        this._lastPeerBatchStates = next;
+        for (const [mod, s] of fire) {
+          this.onDeclaredPeerConnectionUpdate(mod, s);
         }
       },
       { debounceMs: 100, syncInitialState: true },
