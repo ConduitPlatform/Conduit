@@ -54,6 +54,7 @@ import metricsSchema from './metrics/index.js';
 import { EmbeddingsApi, type DeclaredSchemaInfo } from './api/embeddingsApi.js';
 import { AdminHandlers } from './admin/index.js';
 import { EmbeddingsRoutes } from './routes/index.js';
+import { moduleServiceUrl } from './utils/adminRouteRegistration.js';
 import {
   CancelBackfillRequest,
   DeleteEmbeddingConfigRequest,
@@ -122,7 +123,6 @@ export default class EmbeddingsModule extends ManagedModule<Config> {
     await this.registerSchemas();
     this.queueController = QueueController.getInstance(this.grpcSdk);
     this.api = this.createApi();
-    this.adminRouter = new AdminHandlers(this.grpcServer, this.grpcSdk, this.api);
     await this.configureRuntime();
     this.updateHealth(HealthCheckStatus.SERVING);
   }
@@ -135,6 +135,16 @@ export default class EmbeddingsModule extends ManagedModule<Config> {
   async onConfig() {
     if (!this.database) return;
     await this.configureRuntime();
+    // After registerModule, so core can resolve this module and routerUrl is set.
+    await this.publishAdminRoutes();
+  }
+
+  private async publishAdminRoutes() {
+    if (!this.api) return;
+    this.adminRouter ??= new AdminHandlers(this.grpcServer, this.grpcSdk, this.api);
+    await this.adminRouter.registerAdminRoutes(
+      moduleServiceUrl(process.env, this.address),
+    );
   }
 
   async onRegister() {
