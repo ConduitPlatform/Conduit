@@ -93,8 +93,6 @@ import {
   assertEmbeddingsJobCaller,
   assertEmbeddingsJobRead,
   assertEmbeddingsJobWrite,
-  resolveFindManyLimit,
-  assertFindManyWithinCap,
   isLargeFindManyResult,
 } from './adapters/utils/index.js';
 import AppConfigSchema, { Config } from './config/index.js';
@@ -587,13 +585,9 @@ export default class DatabaseModule extends ManagedModule<Config> {
         sort = _sort as { [field: string]: -1 | 1 };
       }
       const schemaAdapter = this._activeAdapter.getSchemaModel(call.request.schemaName);
-      const bounded = resolveFindManyLimit(
-        limit,
-        ConfigController.getInstance().config?.queryLimits?.maxFindManyDocuments,
-      );
       const docs = await schemaAdapter.model.findMany(call.request.query, {
         skip,
-        limit: bounded.limit,
+        limit,
         select,
         sort,
         populate,
@@ -602,7 +596,6 @@ export default class DatabaseModule extends ManagedModule<Config> {
         transaction: transactionOf(call),
         readPreference: call.request.readPreference,
       });
-      assertFindManyWithinCap(docs, bounded.cap);
       const result = JSON.stringify(docs);
       if (isLargeFindManyResult(result)) {
         ConduitGrpcSdk.Logger.warn(
