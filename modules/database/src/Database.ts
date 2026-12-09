@@ -1406,7 +1406,7 @@ export default class DatabaseModule extends ManagedModule<Config> {
         delete this._activeAdapter.views[viewName];
         this._activeAdapter.forgetViewAccess(viewName);
         if (this._activeAdapter instanceof MongooseAdapter) {
-          delete this._activeAdapter.mongoose.models[viewName];
+          this._activeAdapter.releaseViewModel(viewName);
         }
       });
     } catch {
