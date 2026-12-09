@@ -143,8 +143,8 @@ export class ResourceHandler {
 
   async getResources(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { search, sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     let query: Query<ResourceDefinition> = {};
     if (!isNil(search)) {
       if (search.match(/^[a-fA-F0-9]{24}$/)) {

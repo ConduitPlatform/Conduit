@@ -93,6 +93,9 @@ import {
   assertEmbeddingsJobCaller,
   assertEmbeddingsJobRead,
   assertEmbeddingsJobWrite,
+  resolveFindManyLimit,
+  assertFindManyWithinCap,
+  isLargeFindManyResult,
 } from './adapters/utils/index.js';
 import AppConfigSchema, { Config } from './config/index.js';
 import { Empty } from './protoTypes/google/protobuf/empty.js';
@@ -584,9 +587,13 @@ export default class DatabaseModule extends ManagedModule<Config> {
         sort = _sort as { [field: string]: -1 | 1 };
       }
       const schemaAdapter = this._activeAdapter.getSchemaModel(call.request.schemaName);
+      const bounded = resolveFindManyLimit(
+        limit,
+        ConfigController.getInstance().config?.queryLimits?.maxFindManyDocuments,
+      );
       const docs = await schemaAdapter.model.findMany(call.request.query, {
         skip,
-        limit,
+        limit: bounded.limit,
         select,
         sort,
         populate,
@@ -595,7 +602,16 @@ export default class DatabaseModule extends ManagedModule<Config> {
         transaction: transactionOf(call),
         readPreference: call.request.readPreference,
       });
-      callback(null, { result: JSON.stringify(docs) });
+      assertFindManyWithinCap(docs, bounded.cap);
+      const result = JSON.stringify(docs);
+      if (isLargeFindManyResult(result)) {
+        ConduitGrpcSdk.Logger.warn(
+          `Large findMany result on ${call.request.schemaName}: ${docs.length} documents, ` +
+            `${Math.round(result.length / (1024 * 1024))}MB serialized, ` +
+            `limit ${isNil(limit) ? 'not set' : limit}`,
+        );
+      }
+      callback(null, { result });
     } catch (err) {
       transactionOf(call)?.recordFailure(err);
       callback(grpcCallbackError(toDatabaseError(err)));
@@ -1388,8 +1404,9 @@ export default class DatabaseModule extends ManagedModule<Config> {
       });
       this.grpcSdk.bus?.subscribe('database:delete:view', async (viewName: string) => {
         delete this._activeAdapter.views[viewName];
+        this._activeAdapter.forgetViewAccess(viewName);
         if (this._activeAdapter instanceof MongooseAdapter) {
-          delete this._activeAdapter.mongoose.models[viewName];
+          this._activeAdapter.releaseViewModel(viewName);
         }
       });
     } catch {

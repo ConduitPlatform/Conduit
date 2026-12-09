@@ -180,6 +180,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     }
     await this.models['Views'].deleteOne({ name: viewName });
     delete this.views[viewName];
+    this.forgetViewAccess(viewName);
     if (!instanceSync) {
       this.publishViewDeletion(viewName);
     }

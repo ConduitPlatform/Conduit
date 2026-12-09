@@ -58,8 +58,8 @@ export class AdminHandlers {
 
   async getRooms(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort, search, populate, users, deleted } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     let query: Query<ChatRoom> = {};
     let identifier, populates;
     if (!isNil(populate)) {
@@ -421,8 +421,8 @@ export class AdminHandlers {
 
   async getRoomInvitations(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { roomId, populate, sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
 
     const room = await ChatRoom.getInstance().findOne({ _id: roomId });
     if (isNil(room)) {
@@ -468,8 +468,8 @@ export class AdminHandlers {
 
   async getMessages(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { senderUser, roomId, populate, sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     const query: Query<ChatMessage> = {
       ...(senderUser ? { senderUser } : {}),
       ...(roomId ? { room: roomId } : {}),
