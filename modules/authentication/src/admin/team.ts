@@ -466,8 +466,8 @@ export class TeamsAdmin {
 
   async getTeams(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { search, sort, parentTeam, populate, realm } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
 
     let query: any = {};
     if (!isNil(search)) {
@@ -723,8 +723,8 @@ export class TeamsAdmin {
 
   async getTeamMembers(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { teamId, search, sort } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
 
     const relations = await requireAuthorization(this.grpcSdk).findRelation({
       resource: 'Team:' + teamId,
@@ -748,8 +748,8 @@ export class TeamsAdmin {
 
   async getTeamInvites(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { teamId } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const team = await Team.getInstance().findOne({ _id: teamId });
     if (!team) {
       throw new ModuleError(errors.TEAM_NOT_FOUND);

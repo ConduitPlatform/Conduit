@@ -42,8 +42,8 @@ export class DocumentsAdmin {
   async getDocuments(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     let { query } = call.request.params;
     const { schemaName, sort } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const schema = this.database.getSchemaModel(schemaName);
     if (isNil(schema)) {
       throw new ModuleError(errors.SCHEMA_NOT_FOUND);
