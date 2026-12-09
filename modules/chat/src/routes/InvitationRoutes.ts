@@ -394,8 +394,9 @@ export class InvitationRoutes {
         },
       )
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-
-    const count = invitations.length;
+    const count = await InvitationToken.getInstance()
+      .countDocuments({ receiver: user._id })
+      .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
     return { invitations, count };
   }
 
@@ -414,7 +415,9 @@ export class InvitationRoutes {
         },
       )
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-    const count = invitations.length;
+    const count = await InvitationToken.getInstance()
+      .countDocuments({ sender: user._id })
+      .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
     return { invitations, count };
   }
 }

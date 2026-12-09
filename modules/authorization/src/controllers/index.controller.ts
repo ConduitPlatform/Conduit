@@ -121,7 +121,7 @@ export class IndexController {
           ...(lastId ? { _id: { $gt: lastId } } : {}),
         },
         {
-          select: 'subject relation resource',
+          select: '_id subject relation resource',
           sort: { _id: 1 },
           limit: IndexController.REINDEX_PAGE_SIZE,
         },

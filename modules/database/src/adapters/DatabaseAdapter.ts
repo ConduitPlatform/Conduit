@@ -319,7 +319,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
   }
 
   /** Drops the access-throttle entry of a deleted view, so the map does not grow with every view ever created. */
-  protected forgetViewAccess(viewName: string) {
+  forgetViewAccess(viewName: string) {
     this.viewAccessTimestamps.delete(viewName);
   }
 

@@ -380,9 +380,9 @@ export class CustomEndpointsAdmin {
   async getSchemasWithCustomEndpoints(
     call: ParsedRouterRequest,
   ): Promise<UnparsedRouterResponse> {
-    const { sort } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    // No default page: the response lists schemas, not endpoints, and carries no count,
+    // so a caller could not tell that a default page had cut the list short.
+    const { sort, skip, limit } = call.request.params;
     const schemaIds: string[] = [];
     const schemaNames: string[] = [];
     let parsedSort: { [key: string]: -1 | 1 } | undefined = undefined;

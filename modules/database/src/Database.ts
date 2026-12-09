@@ -1404,6 +1404,7 @@ export default class DatabaseModule extends ManagedModule<Config> {
       });
       this.grpcSdk.bus?.subscribe('database:delete:view', async (viewName: string) => {
         delete this._activeAdapter.views[viewName];
+        this._activeAdapter.forgetViewAccess(viewName);
         if (this._activeAdapter instanceof MongooseAdapter) {
           delete this._activeAdapter.mongoose.models[viewName];
         }
