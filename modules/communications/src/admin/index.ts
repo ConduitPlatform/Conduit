@@ -481,8 +481,8 @@ export class AdminHandlers {
 
   async getEmails(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     let query: Query<EmailRecord> = {};
     let identifier;
     if (!isNil(call.request.params.search)) {
@@ -525,8 +525,8 @@ export class AdminHandlers {
     call: ParsedRouterRequest,
   ): Promise<UnparsedRouterResponse> {
     const { platform, search, sort, populate } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
 
     let query: any = {};
 
@@ -589,8 +589,8 @@ export class AdminHandlers {
   // SMS management methods
   async getSmsMessages(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     let query: Query<SmsRecord> = {};
     let identifier;
     if (!isNil(call.request.params.search)) {

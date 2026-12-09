@@ -47,6 +47,13 @@ const AppConfigSchema = {
       default: 0,
     },
   },
+  queryLimits: {
+    maxFindManyDocuments: {
+      doc: 'Maximum number of documents a single findMany from another module may return. A larger read fails instead of being loaded into memory. Use 0 for no limit',
+      format: 'Number',
+      default: 0,
+    },
+  },
   realtime: {
     enabled: {
       doc: 'Enable live updates for opted-in schemas',

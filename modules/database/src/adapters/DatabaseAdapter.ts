@@ -318,6 +318,11 @@ export abstract class DatabaseAdapter<T extends Schema> {
     }
   }
 
+  /** Drops the access-throttle entry of a deleted view, so the map does not grow with every view ever created. */
+  protected forgetViewAccess(viewName: string) {
+    this.viewAccessTimestamps.delete(viewName);
+  }
+
   /** Notifies other database instances to drop an authorization view from in-memory caches. */
   protected publishViewDeletion(viewName: string) {
     this.grpcSdk.bus?.publish('database:delete:view', viewName);

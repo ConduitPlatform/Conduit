@@ -543,6 +543,7 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     }
     await this.models['Views'].deleteOne({ name: viewName });
     delete this.views[viewName];
+    this.forgetViewAccess(viewName);
     delete this.mongoose.models[viewName];
     if (!instanceSync) {
       this.publishViewDeletion(viewName);

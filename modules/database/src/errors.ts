@@ -159,6 +159,12 @@ export const errors = defineErrors({
     description:
       'The update matched more documents than can be announced to subscribers. Narrow the filter.',
   },
+  FIND_MANY_LIMIT_EXCEEDED: {
+    grpcCode: status.RESOURCE_EXHAUSTED,
+    message: 'findMany would return too many documents',
+    description:
+      'The query matches more documents than a single read may return. Paginate with skip and limit.',
+  },
   DATABASE_OPERATION_FAILED: {
     grpcCode: status.INTERNAL,
     message: 'Database operation failed',

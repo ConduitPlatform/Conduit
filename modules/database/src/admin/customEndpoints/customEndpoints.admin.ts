@@ -134,8 +134,8 @@ export class CustomEndpointsAdmin {
 
   async getCustomEndpoints(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { schemaName, sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     let identifier,
       query: Query<Indexable> = {};
     if (!isNil(call.request.params.search)) {
@@ -381,8 +381,8 @@ export class CustomEndpointsAdmin {
     call: ParsedRouterRequest,
   ): Promise<UnparsedRouterResponse> {
     const { sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     const schemaIds: string[] = [];
     const schemaNames: string[] = [];
     let parsedSort: { [key: string]: -1 | 1 } | undefined = undefined;

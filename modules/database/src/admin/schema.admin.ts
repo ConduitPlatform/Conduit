@@ -221,8 +221,8 @@ export class SchemaAdmin {
 
   async getSchemasExtensions(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params.skip ?? 0;
+    const limit = call.request.params.limit ?? 25;
     const query = '{}';
     let parsedSort: { [key: string]: -1 | 1 } | undefined = undefined;
     if (sort) {
