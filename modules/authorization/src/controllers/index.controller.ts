@@ -11,6 +11,7 @@ import { QueueController } from './queue.controller.js';
 export class IndexController {
   private static _instance: IndexController;
   private static readonly ENTITY_CHUNK_SIZE = 250;
+  private static readonly REINDEX_PAGE_SIZE = 1000;
 
   private constructor(private readonly grpcSdk: ConduitGrpcSdk) {}
 
@@ -111,15 +112,21 @@ export class IndexController {
         { entityType: resource },
       ],
     });
-    const relations = await Relationship.getInstance().findMany({
-      $or: [
+    // Paged by _id so a resource with many relations is never loaded in one read.
+    let lastId: string | undefined;
+    for (;;) {
+      const relations = await Relationship.getInstance().findMany(
         {
-          subjectType: resource,
+          $or: [{ subjectType: resource }, { resourceType: resource }],
+          ...(lastId ? { _id: { $gt: lastId } } : {}),
         },
-        { resourceType: resource },
-      ],
-    });
-    if (relations.length > 0) {
+        {
+          select: '_id subject relation resource',
+          sort: { _id: 1 },
+          limit: IndexController.REINDEX_PAGE_SIZE,
+        },
+      );
+      if (relations.length === 0) break;
       await QueueController.getInstance().addRelationIndexJob(
         relations.map(r => ({
           subject: r.subject,
@@ -127,6 +134,8 @@ export class IndexController {
           object: r.resource,
         })),
       );
+      if (relations.length < IndexController.REINDEX_PAGE_SIZE) break;
+      lastId = relations[relations.length - 1]._id;
     }
   }
 

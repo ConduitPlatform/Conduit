@@ -381,8 +381,8 @@ export class InvitationRoutes {
 
   async getInvitations(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const invitations = await InvitationToken.getInstance()
       .findMany(
         { receiver: user._id },
@@ -394,15 +394,16 @@ export class InvitationRoutes {
         },
       )
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-
-    const count = invitations.length;
+    const count = await InvitationToken.getInstance()
+      .countDocuments({ receiver: user._id })
+      .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
     return { invitations, count };
   }
 
   async sentInvitations(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const invitations = await InvitationToken.getInstance()
       .findMany(
         { sender: user._id },
@@ -414,7 +415,9 @@ export class InvitationRoutes {
         },
       )
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-    const count = invitations.length;
+    const count = await InvitationToken.getInstance()
+      .countDocuments({ sender: user._id })
+      .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
     return { invitations, count };
   }
 }

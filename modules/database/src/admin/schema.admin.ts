@@ -169,8 +169,8 @@ export class SchemaAdmin {
 
   async getSchemas(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { search, sort, enabled, owner } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
 
     const queryArray: Indexable[] = [
       {
@@ -221,8 +221,8 @@ export class SchemaAdmin {
 
   async getSchemasExtensions(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const query = '{}';
     let parsedSort: { [key: string]: -1 | 1 } | undefined = undefined;
     if (sort) {
@@ -586,8 +586,8 @@ export class SchemaAdmin {
 
   async getPendingSchemas(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { search, sort } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     let query = {};
     if (!isNil(search)) {
       const identifier = escapeStringRegexp(search);
@@ -748,8 +748,8 @@ export class SchemaAdmin {
   }
 
   async exportIndexes(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const query: Indexable = {
       name: { $nin: this.database.systemSchemas },
       $or: [

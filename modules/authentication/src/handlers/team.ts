@@ -420,8 +420,8 @@ export class TeamsHandler implements IAuthenticationStrategy {
   async getTeamMembers(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
     const { teamId, search, sort, populate } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
 
     const allowed = await requireAuthorization(this.grpcSdk).can({
       subject: 'User:' + user._id,
@@ -480,8 +480,8 @@ export class TeamsHandler implements IAuthenticationStrategy {
   async getUserTeams(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
     const { search, sort, populate } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
 
     const relations = await requireAuthorization(this.grpcSdk).findRelation({
       subject: 'User:' + user._id,
@@ -506,8 +506,8 @@ export class TeamsHandler implements IAuthenticationStrategy {
   async getSubTeams(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
     const { teamId, search, sort, populate } = call.request.params;
-    const skip = call.request.params.skip ?? 0;
-    const limit = call.request.params.limit ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
 
     const allowed = await requireAuthorization(this.grpcSdk).can({
       subject: 'User:' + user._id,

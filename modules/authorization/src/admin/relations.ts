@@ -16,6 +16,7 @@ import { errors } from '../errors.js';
 import { RelationsController } from '../controllers/index.js';
 import { isNil } from 'lodash-es';
 import { Relationship } from '../models/index.js';
+import escapeStringRegexp from 'escape-string-regexp';
 
 export class RelationHandler {
   constructor(private readonly grpcSdk: ConduitGrpcSdk) {}
@@ -138,10 +139,17 @@ export class RelationHandler {
 
   async getRelations(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { subjectType, search, resourceType, sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const query: Query<Relationship> = {
-      ...(search ? { computedTuple: { $regex: `.*${search}.*`, $options: 'i' } } : {}),
+      ...(search
+        ? {
+            computedTuple: {
+              $regex: `.*${escapeStringRegexp(search)}.*`,
+              $options: 'i',
+            },
+          }
+        : {}),
       ...(resourceType ? { resourceType } : {}),
       ...(subjectType ? { subjectType } : {}),
     };

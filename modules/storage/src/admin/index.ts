@@ -40,8 +40,8 @@ export class AdminRoutes {
 
   async getFiles(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort, folder, search } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const query: Query<File> = {
       $and: [{ container: call.request.params.container }],
     };
@@ -68,8 +68,8 @@ export class AdminRoutes {
 
   async getFolders(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort, parent, search } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const query: Query<_StorageFolder> = {
       container: call.request.params.container,
     };
@@ -144,8 +144,8 @@ export class AdminRoutes {
 
   async getContainers(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     const containers = await _StorageContainer
       .getInstance()
       .findMany({}, { skip, limit, sort });

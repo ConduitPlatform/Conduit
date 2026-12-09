@@ -104,8 +104,8 @@ export class AdminHandlers {
 
   async listFunctions(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { sort, search } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
     let query: Query<Functions> = {};
     if (!isNil(search)) {
       if (call.request.params.search.match(/^[a-fA-F\d]{24}$/)) {
@@ -205,8 +205,8 @@ export class AdminHandlers {
     call: ParsedRouterRequest,
   ): Promise<UnparsedRouterResponse> {
     const { sort } = call.request.params;
-    const { skip } = call.request.params ?? 0;
-    const { limit } = call.request.params ?? 25;
+    const skip = call.request.params?.skip ?? 0;
+    const limit = call.request.params?.limit ?? 25;
 
     const functionsExecutions = await FunctionExecutions.getInstance().findMany(
       {},
