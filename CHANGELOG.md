@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [0.17.0-alpha.13](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.12...v0.17.0-alpha.13) (2026-12-10)
+
+
+### Bug Fixes
+
+* **authentication:** restrict client-writable user fields ([#1702](https://github.com/ConduitPlatform/Conduit/issues/1702)) ([af73c34](https://github.com/ConduitPlatform/Conduit/commit/af73c34b64cd978496fa4fec16b26c66b4a8cde7))
+* bound list reads that could exhaust the database module's memory ([#1699](https://github.com/ConduitPlatform/Conduit/issues/1699)) ([ec527e8](https://github.com/ConduitPlatform/Conduit/commit/ec527e8ecff3efe908ea14acc76fea29a473a2de))
+* **grpc-sdk:** wait for the Redis subscriber to be ready before SUBSCRIBE ([#1703](https://github.com/ConduitPlatform/Conduit/issues/1703)) ([fcbcd51](https://github.com/ConduitPlatform/Conduit/commit/fcbcd51614ba17f48d728effbe7a03a7f027df5d))
+* **module-tools:** re-fire declared rising peer watches after a peer restarts ([#1695](https://github.com/ConduitPlatform/Conduit/issues/1695)) ([95ba72b](https://github.com/ConduitPlatform/Conduit/commit/95ba72bb46c7367716cc5b904025abe446faecab))
+* **storage:** keep local provider paths inside the storage root and verify scope on update ([#1701](https://github.com/ConduitPlatform/Conduit/issues/1701)) ([412fd90](https://github.com/ConduitPlatform/Conduit/commit/412fd90ab270d425270d3e1eb9e147034de795ee))
+* tighten request validation in authentication and custom endpoints ([#1690](https://github.com/ConduitPlatform/Conduit/issues/1690)) ([be6ef0a](https://github.com/ConduitPlatform/Conduit/commit/be6ef0ad5d09a189822a0d7779bfa5de60ee8f1c))
+
 ## [0.17.0-alpha.12](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.11...v0.17.0-alpha.12) (2026-12-03)
 
 
