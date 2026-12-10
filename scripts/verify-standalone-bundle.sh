@@ -141,12 +141,14 @@ if ! start_redis_for_smoke; then
   exit 1
 fi
 
+SMOKE_KEY="$(openssl rand -hex 16)"
 CORE_LOG="$TMP/core.log"
 CHAT_LOG="$TMP/chat.log"
 
 (
   cd "$ASSEMBLY"
   env REDIS_HOST=127.0.0.1 REDIS_PORT=6379 GRPC_PORT=55152 NODE_ENV=production \
+    MASTER_KEY="$SMOKE_KEY" GRPC_KEY="$SMOKE_KEY" \
     node packages/core/bundle/index.js
 ) >"$CORE_LOG" 2>&1 &
 CORE_PID=$!
@@ -181,7 +183,7 @@ run_with_timeout() {
   fi
 }
 
-run_with_timeout 10 env CONDUIT_SERVER=127.0.0.1:55152 GRPC_PORT=55170 NODE_ENV=production \
+run_with_timeout 10 env CONDUIT_SERVER=127.0.0.1:55152 GRPC_PORT=55170 NODE_ENV=production GRPC_KEY="$SMOKE_KEY" \
   node "$ASSEMBLY/modules/chat/bundle/index.js" >"$CHAT_LOG" 2>&1
 
 if rg -q 'Dynamic require of "fs" is not supported' "$CHAT_LOG" 2>/dev/null; then

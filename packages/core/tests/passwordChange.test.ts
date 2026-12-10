@@ -125,7 +125,7 @@ describe('password change required error', () => {
       errors.ADMIN_PASSWORD_CHANGE_REQUIRED.grpcCode,
       status.PERMISSION_DENIED,
     );
-    let sent: { status?: number; body?: unknown } = {};
+    const sent: { status?: number; body?: unknown } = {};
     const res = {
       status(code: number) {
         sent.status = code;

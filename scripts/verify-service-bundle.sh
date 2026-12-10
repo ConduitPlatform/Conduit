@@ -245,7 +245,7 @@ run_with_timeout() {
 
 SMOKE_ENV=(CONDUIT_SERVER=127.0.0.1:55152)
 if [ "$SERVICE" = "core" ]; then
-  SMOKE_ENV+=(REDIS_HOST=127.0.0.1 REDIS_PORT=6379 GRPC_PORT=55152)
+  SMOKE_ENV+=(REDIS_HOST=127.0.0.1 REDIS_PORT=6379 GRPC_PORT=55152 "MASTER_KEY=$(openssl rand -hex 16)")
 fi
 
 run_with_timeout "$SMOKE_TIMEOUT" env "${SMOKE_ENV[@]}" node "$SMOKE_DIR/bundle/index.js"
