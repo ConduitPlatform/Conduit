@@ -63,9 +63,11 @@ export function resolveUserId(request: Indexable): string | undefined {
   return typeof id === 'string' && id.length > 0 ? id : undefined;
 }
 
-export function actorSubject(request: Indexable): string | undefined {
-  const scope = resolveScope(request);
-  if (isUsableSubject(scope)) return scope;
+export function actorSubject(
+  request: Indexable,
+  verifiedScope?: string,
+): string | undefined {
+  if (isUsableSubject(verifiedScope)) return verifiedScope;
   const userId = resolveUserId(request);
   return userId ? `User:${userId}` : undefined;
 }
