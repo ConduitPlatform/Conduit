@@ -19,6 +19,7 @@ import { authErrors, ConfigController, ModuleError } from '@conduitplatform/modu
 import { errors } from '../errors.js';
 import { assertEmailAllowed } from './emailRestrictions.js';
 import { getConfiguredSdk } from './sessionServices.js';
+import { assertUserData } from './userData.logic.js';
 
 export namespace AuthUtils {
   export function randomToken(size = 64) {
@@ -315,12 +316,7 @@ export namespace AuthUtils {
   }
 
   export function checkUserData(userData: Indexable) {
-    const userKeys = Object.keys(User.getInstance().fields);
-    const userDataKeys = Object.keys(userData);
-    const overwrite = userDataKeys.some(key => userKeys.includes(key));
-    if (overwrite) {
-      throw new ModuleError(errors.USER_DATA_INVALID);
-    }
+    assertUserData(userData, Object.keys(User.getInstance().fields));
   }
 
   export function validateAndNormalizeIdentifier(
