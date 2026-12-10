@@ -28,6 +28,7 @@ export class AdminHandlers {
   private readonly realmsAdmin: RealmsAdmin;
   private readonly signingKeysAdmin: SigningKeysAdmin;
   private readonly routingManager: RoutingManager;
+  private teamsUnavailableWarned = false;
 
   constructor(
     private readonly server: GrpcServer,
@@ -327,6 +328,16 @@ export class AdminHandlers {
     const config: Config = ConfigController.getInstance().config;
     const teamsActivated =
       config.teams.enabled && this.grpcSdk.isAvailable('authorization');
+    if (config.teams.enabled && !teamsActivated) {
+      if (!this.teamsUnavailableWarned) {
+        this.teamsUnavailableWarned = true;
+        ConduitGrpcSdk.Logger.warn(
+          'Teams are enabled but authorization is not available: teams and realms admin routes are omitted until it is up',
+        );
+      }
+    } else {
+      this.teamsUnavailableWarned = false;
+    }
     if (teamsActivated) {
       this.teamsAdmin.declareRoutes(this.routingManager);
       this.realmsAdmin.declareRoutes(this.routingManager);
