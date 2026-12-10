@@ -23,6 +23,8 @@ import {
   isAlreadyMember,
   replaceRoomIdInUri,
 } from '../utils/invitationHelpers.js';
+import { clampPagination } from '../utils/populate.js';
+import { INVITATION_USER_PATHS, projectUsers } from '../utils/userProjection.js';
 import { isNil } from 'lodash-es';
 import { errors } from '../errors.js';
 import { Config } from '../config/index.js';
@@ -381,8 +383,10 @@ export class InvitationRoutes {
 
   async getInvitations(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
-    const skip = call.request.params?.skip ?? 0;
-    const limit = call.request.params?.limit ?? 25;
+    const { skip, limit } = clampPagination(
+      call.request.params?.skip,
+      call.request.params?.limit,
+    );
     const invitations = await InvitationToken.getInstance()
       .findMany(
         { receiver: user._id },
@@ -397,13 +401,22 @@ export class InvitationRoutes {
     const count = await InvitationToken.getInstance()
       .countDocuments({ receiver: user._id })
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-    return { invitations, count };
+    return {
+      invitations: projectUsers(
+        invitations,
+        INVITATION_USER_PATHS,
+        ConfigController.getInstance().config?.publicUserFields,
+      ),
+      count,
+    };
   }
 
   async sentInvitations(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
-    const skip = call.request.params?.skip ?? 0;
-    const limit = call.request.params?.limit ?? 25;
+    const { skip, limit } = clampPagination(
+      call.request.params?.skip,
+      call.request.params?.limit,
+    );
     const invitations = await InvitationToken.getInstance()
       .findMany(
         { sender: user._id },
@@ -418,6 +431,13 @@ export class InvitationRoutes {
     const count = await InvitationToken.getInstance()
       .countDocuments({ sender: user._id })
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-    return { invitations, count };
+    return {
+      invitations: projectUsers(
+        invitations,
+        INVITATION_USER_PATHS,
+        ConfigController.getInstance().config?.publicUserFields,
+      ),
+      count,
+    };
   }
 }

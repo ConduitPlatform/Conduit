@@ -8,18 +8,21 @@ import {
   getConduitCode,
 } from '@conduitplatform/grpc-sdk';
 import { ConfigController } from '@conduitplatform/module-tools';
-import { _StorageContainer, File } from '../models/index.js';
+import { _StorageContainer, _StorageFolder, File } from '../models/index.js';
 import { FileHandlers } from '../handlers/file.js';
+import { storeNewFile } from '../utils/index.js';
 
 const originalConfig = ConfigController.getInstance().config;
 const originalContainerGetInstance =
   _StorageContainer.getInstance.bind(_StorageContainer);
 const originalFileGetInstance = File.getInstance.bind(File);
+const originalFolderGetInstance = _StorageFolder.getInstance.bind(_StorageFolder);
 
 afterEach(() => {
   ConfigController.getInstance().config = originalConfig;
   _StorageContainer.getInstance = originalContainerGetInstance;
   File.getInstance = originalFileGetInstance;
+  _StorageFolder.getInstance = originalFolderGetInstance;
 });
 
 function request(
@@ -240,6 +243,7 @@ describe('gRPC deleteFile id', () => {
               folder: '/',
               name: 'a.txt',
               size: 1,
+              owner: 'u1',
             }
           : null,
       deleteOne: async (query: { _id?: string }) => {
@@ -601,5 +605,412 @@ describe('authz disabled', () => {
       'conduit',
     );
     assert.equal(canCalls, 0);
+  });
+});
+
+describe('file ownership with authorization disabled', () => {
+  function disableAuthz(extra: Record<string, unknown> = {}) {
+    ConfigController.getInstance().config = {
+      authorization: { enabled: false },
+      defaultContainer: 'conduit',
+      ...extra,
+    };
+  }
+  const file = (overrides: Record<string, unknown> = {}) => ({
+    _id: 'f1',
+    isPublic: false,
+    name: 'a.txt',
+    container: 'conduit',
+    folder: '/',
+    size: 1,
+    ...overrides,
+  });
+
+  it('lets the owner read and, with privateFileReadAccess owner, denies other users', async () => {
+    disableAuthz({ privateFileReadAccess: 'owner' });
+    stubModels({ files: [file({ owner: 'u1' })] });
+    const fileHandlers = handlers({});
+    const owned = await fileHandlers.getFile(
+      request({ params: { id: 'f1' }, context: { user: { _id: 'u1' } } }),
+    );
+    assert.equal((owned as { _id: string })._id, 'f1');
+    await assert.rejects(
+      () =>
+        fileHandlers.getFile(
+          request({ params: { id: 'f1' }, context: { user: { _id: 'u2' } } }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && error.code === status.PERMISSION_DENIED,
+    );
+  });
+
+  it('lets other authenticated users read an owned file by default', async () => {
+    disableAuthz();
+    stubModels({ files: [file({ owner: 'u1' })] });
+    const fileHandlers = handlers({});
+    const result = (await fileHandlers.getFile(
+      request({ params: { id: 'f1' }, context: { user: { _id: 'u2' } } }),
+    )) as Record<string, unknown>;
+    assert.equal(result._id, 'f1');
+  });
+
+  it('does not expose the owner in client responses', async () => {
+    disableAuthz();
+    stubModels({
+      files: [file({ owner: 'u1' }), file({ _id: 'f2', owner: 'u1', isPublic: true })],
+    });
+    const fileHandlers = handlers({});
+    for (const id of ['f1', 'f2']) {
+      const result = (await fileHandlers.getFile(
+        request({ params: { id }, context: { user: { _id: 'u1' } } }),
+      )) as Record<string, unknown>;
+      assert.equal(result._id, id);
+      assert.equal('owner' in result, false);
+    }
+  });
+
+  it('keeps system-owned private files away from clients', async () => {
+    disableAuthz();
+    stubModels({ files: [file({ owner: 'system' })] });
+    const fileHandlers = handlers({});
+    await assert.rejects(
+      () =>
+        fileHandlers.getFile(
+          request({ params: { id: 'f1' }, context: { user: { _id: 'u1' } } }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && error.code === status.PERMISSION_DENIED,
+    );
+  });
+
+  it('denies edit and delete for non-owners, including public files', async () => {
+    disableAuthz();
+    stubModels({ files: [file({ owner: 'u1', isPublic: true })] });
+    const fileHandlers = handlers({});
+    for (const call of [
+      () =>
+        fileHandlers.updateFile(
+          request({
+            params: { id: 'f1', data: 'Zg==' },
+            context: { user: { _id: 'u2' } },
+          }),
+        ),
+      () =>
+        fileHandlers.deleteFile(
+          request({ params: { id: 'f1' }, context: { user: { _id: 'u2' } } }),
+        ),
+    ]) {
+      await assert.rejects(
+        call,
+        (error: unknown) =>
+          error instanceof GrpcError && error.code === status.PERMISSION_DENIED,
+      );
+    }
+  });
+
+  it('reads a public file of another owner', async () => {
+    disableAuthz();
+    stubModels({
+      containers: [{ _id: 'c1', name: 'conduit' }],
+      files: [file({ owner: 'u1', isPublic: true })],
+    });
+    const fileHandlers = handlers({});
+    const result = (await fileHandlers
+      .getFileData(request({ params: { id: 'f1' }, context: { user: { _id: 'u2' } } }))
+      .catch(e => e)) as unknown;
+    // storage stub has no get(); the access check itself must not reject
+    assert.ok(!(result instanceof GrpcError && result.code === status.PERMISSION_DENIED));
+  });
+
+  it('follows legacyUnownedFileAccess for files without an owner', async () => {
+    stubModels({ files: [file()] });
+    const fileHandlers = handlers({});
+    const call = () =>
+      fileHandlers.getFile(
+        request({ params: { id: 'f1' }, context: { user: { _id: 'u2' } } }),
+      );
+    disableAuthz();
+    assert.equal(((await call()) as { _id: string })._id, 'f1');
+    // unowned files are read-only for clients
+    await assert.rejects(
+      () =>
+        fileHandlers.deleteFile(
+          request({ params: { id: 'f1' }, context: { user: { _id: 'u2' } } }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && error.code === status.PERMISSION_DENIED,
+    );
+    disableAuthz({ legacyUnownedFileAccess: 'deny' });
+    await assert.rejects(
+      call,
+      (error: unknown) =>
+        error instanceof GrpcError && error.code === status.PERMISSION_DENIED,
+    );
+  });
+
+  it('skips the ownership rule when enforceFileOwnership is false', async () => {
+    disableAuthz({ enforceFileOwnership: false });
+    stubModels({ files: [file({ owner: 'u1' })] });
+    const fileHandlers = handlers({});
+    const result = (await fileHandlers.getFile(
+      request({ params: { id: 'f1' }, context: { user: { _id: 'u2' } } }),
+    )) as { _id: string };
+    assert.equal(result._id, 'f1');
+  });
+
+  it('stamps the creating user as owner', async () => {
+    disableAuthz();
+    let created: Record<string, unknown> | undefined;
+    _StorageContainer.getInstance = (() => ({
+      findOne: async () => ({ _id: 'c1', name: 'conduit', isPublic: false }),
+      findMany: async () => [],
+    })) as unknown as typeof _StorageContainer.getInstance;
+    _StorageFolder.getInstance = (() => ({
+      findOne: async () => null,
+      create: async (doc: Record<string, unknown>) => ({ _id: 'fo1', ...doc }),
+    })) as unknown as typeof _StorageFolder.getInstance;
+    File.getInstance = (() => ({
+      countDocuments: async () => 0,
+      create: async (doc: Record<string, unknown>) => {
+        created = doc;
+        return { _id: 'new', ...doc };
+      },
+      findByIdAndUpdate: async (_id: string, update: Record<string, unknown>) => ({
+        _id: 'new',
+        ...created,
+        ...update,
+      }),
+    })) as unknown as typeof File.getInstance;
+    const fileHandlers = handlers({});
+    await fileHandlers.createFile(
+      request({
+        params: { name: 'a.txt', data: 'Zg==', folder: '/' },
+        context: { user: { _id: 'u1' } },
+      }),
+    );
+    assert.equal(created?.owner, 'u1');
+  });
+});
+
+describe('files created without a user', () => {
+  it('are owned by the system and the owner is not returned', async () => {
+    ConfigController.getInstance().config = {
+      authorization: { enabled: false },
+      defaultContainer: 'conduit',
+    };
+    let created: Record<string, unknown> | undefined;
+    _StorageContainer.getInstance = (() => ({
+      findOne: async () => ({ _id: 'c1', name: 'conduit', isPublic: false }),
+      findMany: async () => [{ name: 'conduit', isPublic: false }],
+    })) as unknown as typeof _StorageContainer.getInstance;
+    File.getInstance = (() => ({
+      create: async (doc: Record<string, unknown>) => {
+        created = doc;
+        return { _id: 'new', ...doc };
+      },
+    })) as unknown as typeof File.getInstance;
+    const storage = { container: () => ({ store: async () => true }) };
+    const stored = await storeNewFile(storage as never, {
+      name: 'a.txt',
+      container: 'conduit',
+      folder: '/',
+      data: 'Zg==',
+    });
+    assert.equal(created?.owner, 'system');
+    assert.equal('owner' in stored, false);
+  });
+});
+
+describe('file size limit', () => {
+  it('rejects oversized base64 data before touching storage', async () => {
+    ConfigController.getInstance().config = {
+      authorization: { enabled: false },
+      defaultContainer: 'conduit',
+      maxFileSize: 3,
+    };
+    stubModels({ containers: [{ _id: 'c1', name: 'conduit' }] });
+    let stores = 0;
+    const fileHandlers = handlers({
+      store: async () => {
+        stores += 1;
+        return true;
+      },
+    });
+    await assert.rejects(
+      () =>
+        fileHandlers.createFile(
+          request({
+            params: { name: 'a.txt', data: 'AAAAAAAA' },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && getConduitCode(error) === 'FILE_TOO_LARGE',
+    );
+    await assert.rejects(
+      () =>
+        fileHandlers.createFileUploadUrl(
+          request({
+            params: { name: 'a.txt', size: 4 },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && getConduitCode(error) === 'FILE_TOO_LARGE',
+    );
+    assert.equal(stores, 0);
+  });
+});
+
+describe('upload URL declared size', () => {
+  const cloudConfig = {
+    authorization: { enabled: false },
+    defaultContainer: 'conduit',
+    provider: 'aws',
+    maxFileSize: 10,
+  };
+
+  function stubForUpload() {
+    stubModels({ containers: [{ _id: 'c1', name: 'conduit' }] });
+    _StorageFolder.getInstance = (() => ({
+      findOne: async () => null,
+      create: async (doc: Record<string, unknown>) => ({ _id: 'fo1', ...doc }),
+    })) as unknown as typeof _StorageFolder.getInstance;
+    const created: Array<Record<string, unknown>> = [];
+    File.getInstance = (() => ({
+      countDocuments: async () => 0,
+      findOne: async () => null,
+      create: async (doc: Record<string, unknown>) => {
+        created.push(doc);
+        return { _id: 'new', ...doc };
+      },
+      findByIdAndUpdate: async (_id: string, update: Record<string, unknown>) => ({
+        _id: 'new',
+        ...created[0],
+        ...update,
+      }),
+    })) as unknown as typeof File.getInstance;
+    return created;
+  }
+
+  it('requires a declared size for cloud providers', async () => {
+    ConfigController.getInstance().config = cloudConfig;
+    const created = stubForUpload();
+    const fileHandlers = handlers({});
+    await assert.rejects(
+      () =>
+        fileHandlers.createFileUploadUrl(
+          request({
+            params: { name: 'a.txt' },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && getConduitCode(error) === 'FILE_SIZE_REQUIRED',
+    );
+    await assert.rejects(
+      () =>
+        fileHandlers.createFileUploadUrl(
+          request({
+            params: { name: 'a.txt', size: 11 },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && getConduitCode(error) === 'FILE_TOO_LARGE',
+    );
+    assert.equal(created.length, 0);
+  });
+
+  it('passes the declared size to the provider', async () => {
+    ConfigController.getInstance().config = cloudConfig;
+    stubForUpload();
+    let received: unknown;
+    const grpcSdk = {
+      databaseProvider: {},
+      authorization: undefined,
+    } as unknown as ConduitGrpcSdk;
+    const storage = {
+      container: () => ({
+        store: async () => true,
+        getUploadUrl: async (_name: string, options?: { size?: number }) => {
+          received = options;
+          return 'https://upload.example/file';
+        },
+      }),
+    };
+    const fileHandlers = new FileHandlers(grpcSdk, storage as never);
+    await fileHandlers.createFileUploadUrl(
+      request({
+        params: { name: 'a.txt', size: 7, folder: '/' },
+        context: { user: { _id: 'u1' } },
+      }),
+    );
+    assert.deepEqual(received, { size: 7 });
+  });
+
+  it('does not require a size for the local provider', async () => {
+    ConfigController.getInstance().config = { ...cloudConfig, provider: 'local' };
+    stubForUpload();
+    const fileHandlers = handlers({});
+    const result = (await fileHandlers.createFileUploadUrl(
+      request({
+        params: { name: 'a.txt', folder: '/' },
+        context: { user: { _id: 'u1' } },
+      }),
+    )) as { url: string };
+    assert.equal(result.url, 'https://upload.example/file');
+  });
+});
+
+describe('container move folder check', () => {
+  it('prepares the destination folder when only the container changes', async () => {
+    ConfigController.getInstance().config = {
+      authorization: { enabled: true },
+      defaultContainer: 'conduit',
+    };
+    stubModels({
+      containers: [
+        { _id: 'c1', name: 'conduit' },
+        { _id: 'c2', name: 'other' },
+      ],
+      files: [
+        {
+          _id: 'f1',
+          isPublic: false,
+          name: 'a.txt',
+          container: 'conduit',
+          folder: 'docs/',
+          size: 1,
+        },
+      ],
+    });
+    const folderDoc = { _id: 'dest', name: 'docs/', container: 'other' };
+    _StorageFolder.getInstance = (() => ({
+      findOne: async (query: { name?: string; container?: string }) =>
+        query.name === folderDoc.name && query.container === folderDoc.container
+          ? folderDoc
+          : null,
+    })) as unknown as typeof _StorageFolder.getInstance;
+    const checks: string[] = [];
+    const fileHandlers = handlers({
+      managed: ['Folder:dest'],
+      can: async input => {
+        checks.push(input.resource);
+        return { allow: input.resource !== 'Folder:dest' };
+      },
+    });
+    await assert.rejects(
+      () =>
+        fileHandlers.updateFile(
+          request({
+            params: { id: 'f1', data: 'Zg==', container: 'other' },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && getConduitCode(error) === 'FOLDER_EDIT_DENIED',
+    );
+    assert.ok(checks.includes('Folder:dest'));
   });
 });

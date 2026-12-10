@@ -96,6 +96,11 @@ export function createFakeRedis() {
       sets.set(key, set);
       return members.length;
     },
+    async srem(key, ...members) {
+      const set = sets.get(key);
+      members.forEach(m => set?.delete(m));
+      return members.length;
+    },
     async smembers(key) {
       return [...(sets.get(key) ?? [])];
     },

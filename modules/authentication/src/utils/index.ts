@@ -7,6 +7,7 @@ import {
   DatabaseOperations,
   Headers,
   Indexable,
+  Query,
   SMS,
 } from '@conduitplatform/grpc-sdk';
 import { Team, Token, User } from '../models/index.js';
@@ -19,7 +20,7 @@ import { authErrors, ConfigController, ModuleError } from '@conduitplatform/modu
 import { errors } from '../errors.js';
 import { assertEmailAllowed } from './emailRestrictions.js';
 import { getConfiguredSdk } from './sessionServices.js';
-import { assertUserData } from './userData.logic.js';
+import { assertUserData, DEFAULT_PROTECTED_USER_FIELDS } from './userData.logic.js';
 
 export namespace AuthUtils {
   export function randomToken(size = 64) {
@@ -110,6 +111,7 @@ export namespace AuthUtils {
     tokenType: string,
     db?: DatabaseOperations,
   ) {
+    if (!dbUserId) throw new ModuleError(errors.USER_ID_REQUIRED);
     // the old tokens are replaced by the new one, or kept when it cannot be created
     const replace = async (ops: DatabaseOperations) => {
       await Token.getInstance().deleteMany(
@@ -172,13 +174,19 @@ export namespace AuthUtils {
     if (!verified.verified) {
       return false;
     }
+    // the code is single use: a token that was already consumed does not verify again
+    const consumed = await Token.getInstance().deleteOne({
+      _id: token._id,
+      tokenType: token.tokenType,
+    });
+    if (consumed.deletedCount === 0) {
+      return false;
+    }
     await Token.getInstance()
       .deleteMany({
-        data: {
-          phone: token.data.phone,
-        },
+        'data.phone': token.data.phone,
         tokenType: token.tokenType,
-      })
+      } as Query<Token>)
       .catch(e => {
         ConduitGrpcSdk.Logger.error(e);
       });
@@ -311,12 +319,45 @@ export namespace AuthUtils {
     return redirectUri;
   }
 
+  /** A six digit one time code from a cryptographically secure source. */
   export function generateOtp(): string {
-    return Math.floor(1000 + Math.random() * 9000).toString();
+    return crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
+  }
+
+  /** Extension fields clients may not write (`userData.protectedFields`). */
+  export function protectedUserFields(): string[] {
+    try {
+      const configured = (
+        ConfigController.getInstance().config as {
+          userData?: { protectedFields?: unknown };
+        }
+      ).userData?.protectedFields;
+      if (Array.isArray(configured)) {
+        return configured.filter((field): field is string => typeof field === 'string');
+      }
+    } catch {
+      // the configuration is not available: use the defaults
+    }
+    return DEFAULT_PROTECTED_USER_FIELDS;
   }
 
   export function checkUserData(userData: Indexable) {
-    assertUserData(userData, Object.keys(User.getInstance().fields));
+    assertUserData(
+      userData,
+      Object.keys(User.getInstance().fields),
+      protectedUserFields(),
+    );
+  }
+
+  let dummyPasswordHash: Promise<string> | undefined;
+
+  /**
+   * Runs a password comparison that always fails, so that logins for unknown accounts
+   * and for accounts without a password take as long as a failed password check.
+   */
+  export async function dummyPasswordCheck(password: string): Promise<void> {
+    dummyPasswordHash ??= bcrypt.hash(crypto.randomBytes(16).toString('hex'), 10);
+    await bcrypt.compare(String(password ?? ''), await dummyPasswordHash);
   }
 
   export function validateAndNormalizeIdentifier(

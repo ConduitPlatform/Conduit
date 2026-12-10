@@ -1,4 +1,9 @@
-import { IStorageProvider, StorageConfig, UrlOptions } from '../../interfaces/index.js';
+import {
+  IStorageProvider,
+  StorageConfig,
+  UploadUrlOptions,
+  UrlOptions,
+} from '../../interfaces/index.js';
 import { Bucket, Storage } from '@google-cloud/storage';
 import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import { SIGNED_URL_EXPIRY_DATE } from '../../constants/expiry.js';
@@ -333,14 +338,10 @@ export class GoogleCloudStorage implements IStorageProvider {
     return this.bucket().file(fileName).publicUrl();
   }
 
-  getUploadUrl(fileName: string): Promise<string | Error> {
+  getUploadUrl(fileName: string, options?: UploadUrlOptions): Promise<string | Error> {
     return this.bucket()
       .file(fileName)
-      .getSignedUrl({
-        version: 'v4',
-        action: 'write',
-        expires: SIGNED_URL_EXPIRY_DATE(),
-      })
+      .getSignedUrl(buildUploadUrlOptions(SIGNED_URL_EXPIRY_DATE(), options?.size))
       .then(([url]) => url);
   }
 
@@ -351,6 +352,19 @@ export class GoogleCloudStorage implements IStorageProvider {
   private folderMarkerKey(name: string): string {
     return `${name}${FOLDER_MARKER_SUFFIX}`;
   }
+}
+
+/**
+ * The v4 signing options of an upload URL. The declared size is not bound into the
+ * signature: a signed `x-goog-content-length-range` header would require every client
+ * to send that header, so the size limit is checked when the URL is requested.
+ */
+export function buildUploadUrlOptions(expires: number | Date | string, _size?: number) {
+  return {
+    version: 'v4' as const,
+    action: 'write' as const,
+    expires,
+  };
 }
 
 function createGoogleStorageClient(options: StorageConfig): Storage {

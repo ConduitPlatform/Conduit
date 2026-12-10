@@ -42,7 +42,7 @@ import {
   REALM_RESOLUTION_ERRORS,
   SESSION_AUTH_ERRORS,
 } from './utils.js';
-import { issuePasswordReset } from './local.logic.js';
+import { isAccountStateError, issuePasswordReset } from './local.logic.js';
 import {
   consumeEmailVerificationCode,
   EMAIL_CODE_TTL_MS,
@@ -541,7 +541,11 @@ export class LocalHandlers implements IAuthenticationStrategy {
     const principal = await resolveSignInPrincipal(realmCtx, { email }, 'local', {
       select: '+hashedPassword',
     });
-    if (isNil(principal)) throw new ModuleError(errors.INVALID_CREDENTIALS);
+    if (isNil(principal)) {
+      // an unknown account answers as slowly as a wrong password
+      await AuthUtils.dummyPasswordCheck(password);
+      throw new ModuleError(errors.INVALID_CREDENTIALS);
+    }
     await authenticateChecks(
       password,
       config,
@@ -572,10 +576,16 @@ export class LocalHandlers implements IAuthenticationStrategy {
         })
       )?.user ?? null;
 
-    if (isNil(user))
-      return 'If the email address is valid, a password reset link will be sent to it.';
-    await issuePasswordReset(this.grpcSdk, user, redirectUri);
-    return 'If the email address is valid, a password reset link will be sent to it.';
+    const message =
+      'If the email address is valid, a password reset link will be sent to it.';
+    if (isNil(user)) return message;
+    try {
+      await issuePasswordReset(this.grpcSdk, user, redirectUri);
+    } catch (e) {
+      // the answer must not depend on the state of the account
+      if (!isAccountStateError(e)) throw e;
+    }
+    return message;
   }
 
   async resetPassword(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -793,9 +803,9 @@ export class LocalHandlers implements IAuthenticationStrategy {
     const user: User | null = await User.getInstance().findOne(
       scopedUserQuery({ email }, realmCtx),
     );
-    if (isNil(user)) throw new ModuleError(errors.USER_NOT_FOUND);
-    if (user.isVerified) throw new ModuleError(errors.USER_ALREADY_VERIFIED);
-    if (user.isAnonymous) throw new ModuleError(errors.ANONYMOUS_USER_NOT_ELIGIBLE);
+    // the answer is the same for unknown, verified, guest and throttled accounts
+    const message = 'Verification code sent';
+    if (isNil(user) || user.isVerified || user.isAnonymous) return message;
 
     const verificationToken: Token | null = await Token.getInstance().findOne(
       {
@@ -804,14 +814,20 @@ export class LocalHandlers implements IAuthenticationStrategy {
       },
       { readPreference: 'primary' },
     );
-    if (!isNil(verificationToken) && AuthUtils.checkResendThreshold(verificationToken)) {
+    if (!isNil(verificationToken)) {
+      try {
+        AuthUtils.checkResendThreshold(verificationToken);
+      } catch (e) {
+        if (isAccountStateError(e)) return message;
+        throw e;
+      }
       await Token.getInstance().deleteMany({
         user: user._id,
         tokenType: TokenType.VERIFICATION_TOKEN,
       });
     }
     await this.handleEmailVerification(user).catch(emailDeliveryFailed);
-    return 'Verification code sent';
+    return message;
   }
 
   async verifyEmailWithCode(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -981,7 +997,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
         email,
         hashedPassword,
         isVerified,
-        ...merge(params.userInvitationExtensionData ?? {}, params.userData ?? {}),
+        ...merge(params.userData ?? {}, params.userInvitationExtensionData ?? {}),
         ...homeRealmFields(realmCtx),
       });
     }
@@ -1085,7 +1101,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
       });
     } else {
       const otp = AuthUtils.generateOtp();
-      const { codeKey, attemptsKey } = emailCodeKeys(user.email);
+      const { codeKey } = emailCodeKeys(user.email);
       await this.emailModule.sendEmail('EmailVerificationWithCode', {
         email: user.email,
         variables: {
@@ -1093,7 +1109,6 @@ export class LocalHandlers implements IAuthenticationStrategy {
           user: safeUser,
         },
       });
-      await this.grpcSdk.state!.clearKey(attemptsKey);
       await this.grpcSdk.state!.setKey(codeKey, otp, EMAIL_CODE_TTL_MS);
     }
   }

@@ -6,3 +6,11 @@ export interface SlackResponse {
     profile: SlackUser;
   };
 }
+
+export interface SlackAuthTestResponse {
+  data: {
+    ok: boolean;
+    user_id?: string;
+    team_id?: string;
+  };
+}

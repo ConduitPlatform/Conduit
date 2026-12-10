@@ -478,7 +478,9 @@ export class TwoFa implements IAuthenticationStrategy {
     if (!verified.verified) {
       throw new ModuleError(errors.CODE_VERIFICATION_FAILED);
     }
-    const phoneNumber = verificationRecord.data?.phoneNumber;
+    // rows issued before the key was standardised stored it as `phone`
+    const phoneNumber =
+      verificationRecord.data?.phoneNumber ?? verificationRecord.data?.phone;
     if (typeof phoneNumber === 'string' && phoneNumber !== '') {
       // the number becomes the login identifier of the user: it must be free in its scope
       await assertIdentifierFreeForUser(
@@ -502,7 +504,7 @@ export class TwoFa implements IAuthenticationStrategy {
       await User.getInstance().findByIdAndUpdate(
         user._id,
         {
-          phoneNumber: verificationRecord.data.phoneNumber,
+          phoneNumber,
           hasTwoFA: true,
         },
         { transaction: db },
@@ -512,7 +514,7 @@ export class TwoFa implements IAuthenticationStrategy {
       'authentication:enableTwofa:user',
       JSON.stringify({
         id: user._id,
-        phoneNumber: verificationRecord.data.phoneNumber,
+        phoneNumber,
       }),
     );
     return '2FA enabled';
@@ -610,7 +612,7 @@ export class TwoFa implements IAuthenticationStrategy {
           user: user._id,
           data: {
             clientId: context.clientId,
-            phone: phoneNumber,
+            phoneNumber,
             verification: verificationSid,
           },
           token: uuid(),

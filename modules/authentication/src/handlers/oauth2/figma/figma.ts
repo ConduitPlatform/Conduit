@@ -31,7 +31,7 @@ export class FigmaHandlers extends OAuth2<FigmaUser, OAuth2Settings> {
     };
 
     const figmaResponse: { data: FigmaUser } = await axios(figmaOptions);
-    if (isNil(figmaResponse.data.email) || isNil(figmaResponse.data.id)) {
+    if (isNil(figmaResponse.data.id)) {
       throw new ModuleError({
         ...errors.OAUTH_PROVIDER_AUTH_FAILED,
         message: 'Authentication with figma failed',

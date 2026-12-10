@@ -27,6 +27,7 @@ import {
   validateAppleClients,
   redirectOnRegistrationNotAllowed,
   resolveOAuthMode,
+  isAppleEmailVerified,
 } from '../utils/index.js';
 import { realmIdOf } from '../../realmRequest.js';
 import { RealmContext, StoredRealmStrategies } from '../../../utils/realm.js';
@@ -139,6 +140,8 @@ export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
   async authorize(call: ParsedRouterRequest) {
     const params = call.request.params;
     const stateToken = await validateStateToken(params.state);
+    const bindingFailure = await this.checkStateBinding(call, stateToken);
+    if (bindingFailure) return bindingFailure;
     // the realm the flow was started for, re-validated at the callback
     let realmCtx: RealmContext | null;
     try {
@@ -198,8 +201,12 @@ export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
 
     const userParams = {
       id: payload.sub!,
-      email: payload.email,
-      data: { ...userData, ...payload.email_verified },
+      // the address is used to match accounts only when Apple attests it
+      email: isAppleEmailVerified(payload.email_verified) ? payload.email : undefined,
+      data: {
+        ...userData,
+        email_verified: isAppleEmailVerified(payload.email_verified),
+      } as AppleUser,
     };
     const redirectUri =
       AuthUtils.validateRedirectUri(stateToken.data.customRedirectUri) ??
@@ -294,8 +301,12 @@ export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
 
     const userParams = {
       id: payload.sub!,
-      email: payload.email,
-      data: { ...userData, ...payload.email_verified },
+      // the address is used to match accounts only when Apple attests it
+      email: isAppleEmailVerified(payload.email_verified) ? payload.email : undefined,
+      data: {
+        ...userData,
+        email_verified: isAppleEmailVerified(payload.email_verified),
+      } as AppleUser,
     };
     if (stateToken.data.discover === true) {
       // the native client is an API client: the answer is the JSON of the discovery

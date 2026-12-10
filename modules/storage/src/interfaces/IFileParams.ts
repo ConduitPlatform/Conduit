@@ -7,4 +7,5 @@ export interface IFileParams {
   isPublic?: boolean;
   mimeType?: string;
   size?: number;
+  owner?: string;
 }

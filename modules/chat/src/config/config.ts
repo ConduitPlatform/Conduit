@@ -21,11 +21,19 @@ export default {
     format: 'Boolean',
     default: false,
   },
+  publicUserFields: {
+    doc: 'User fields (besides _id) returned to clients whenever a user is populated in a chat response',
+    format: 'Array',
+    children: {
+      format: 'String',
+    },
+    default: ['username'],
+  },
   explicit_room_joins: {
     enabled: {
       doc: 'Defines whether users should explicitly accept an invitation before being introduced into a chat room',
       format: 'Boolean',
-      default: false,
+      default: true,
     },
     send_email: {
       doc: 'Defines if the sender should automatically send an invitation e-mail to the user',

@@ -5,6 +5,7 @@ import { GrpcError, getConduitCode } from '@conduitplatform/grpc-sdk';
 import { ConfigController } from '@conduitplatform/module-tools';
 import {
   actorSubject,
+  canAccessUnmanagedFile,
   escapeRegex,
   folderPrefixRegex,
   isAuthzEnabled,
@@ -17,6 +18,7 @@ import {
   resolveFileId,
   resolveScope,
   resolveUserId,
+  SYSTEM_FILE_OWNER,
   rethrowGrpcOrInternal,
 } from '../authz/helpers.js';
 
@@ -178,5 +180,71 @@ describe('authz helpers', () => {
     assert.equal(isMissingRelationError(new Error('No relations found')), true);
     assert.equal(isMissingRelationError(new Error('Relation does not exist')), true);
     assert.equal(isMissingRelationError(new Error('other')), false);
+  });
+});
+
+describe('canAccessUnmanagedFile', () => {
+  it('lets the owner do everything', () => {
+    for (const action of ['read', 'edit', 'delete'] as const) {
+      assert.equal(canAccessUnmanagedFile({ owner: 'u1' }, 'u1', {}, action), true);
+      assert.equal(
+        canAccessUnmanagedFile({ owner: { _id: 'u1' } }, 'u1', {}, action),
+        true,
+      );
+    }
+  });
+
+  it('lets other authenticated users read an owned file by default, never write it', () => {
+    assert.equal(canAccessUnmanagedFile({ owner: 'u1' }, 'u2', {}), true);
+    assert.equal(
+      canAccessUnmanagedFile({ owner: { _id: 'u1' } }, 'u2', {}, 'read'),
+      true,
+    );
+    assert.equal(canAccessUnmanagedFile({ owner: 'u1' }, 'u2', {}, 'edit'), false);
+    assert.equal(canAccessUnmanagedFile({ owner: 'u1' }, 'u2', {}, 'delete'), false);
+  });
+
+  it('limits reads to the owner when privateFileReadAccess is owner', () => {
+    const cfg = { privateFileReadAccess: 'owner' };
+    assert.equal(canAccessUnmanagedFile({ owner: 'u1' }, 'u1', cfg, 'read'), true);
+    assert.equal(canAccessUnmanagedFile({ owner: 'u1' }, 'u2', cfg, 'read'), false);
+  });
+
+  it('keeps system-owned files away from clients', () => {
+    for (const cfg of [{}, { privateFileReadAccess: 'authenticated' }]) {
+      for (const action of ['read', 'edit', 'delete'] as const) {
+        assert.equal(
+          canAccessUnmanagedFile({ owner: SYSTEM_FILE_OWNER }, 'u1', cfg, action),
+          false,
+        );
+      }
+    }
+  });
+
+  it('treats an unowned file as read-only for clients', () => {
+    assert.equal(canAccessUnmanagedFile({}, 'u2', {}), true);
+    assert.equal(
+      canAccessUnmanagedFile({}, 'u2', { legacyUnownedFileAccess: 'authenticated' }),
+      true,
+    );
+    assert.equal(canAccessUnmanagedFile({}, 'u2', {}, 'edit'), false);
+    assert.equal(canAccessUnmanagedFile({}, 'u2', {}, 'delete'), false);
+  });
+
+  it('denies an unowned file when legacy access is deny', () => {
+    assert.equal(
+      canAccessUnmanagedFile({}, 'u2', { legacyUnownedFileAccess: 'deny' }),
+      false,
+    );
+    assert.equal(
+      canAccessUnmanagedFile({ owner: 'u2' }, 'u2', { legacyUnownedFileAccess: 'deny' }),
+      true,
+    );
+  });
+
+  it('allows everything when ownership enforcement is off', () => {
+    const cfg = { enforceFileOwnership: false, legacyUnownedFileAccess: 'deny' };
+    assert.equal(canAccessUnmanagedFile({ owner: 'u1' }, 'u2', cfg, 'delete'), true);
+    assert.equal(canAccessUnmanagedFile({}, 'u2', cfg, 'edit'), true);
   });
 });

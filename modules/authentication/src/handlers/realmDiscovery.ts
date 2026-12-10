@@ -204,7 +204,8 @@ export async function discoverWithPhone(
 
 /**
  * Discovery after an OAuth round trip. The provider proved the identity: the accounts holding
- * its provider id are listed. An account matched only by its email is listed when account
+ * its provider id are listed. The identity carries an email only when the provider attested it
+ * (see the providers), so an unverified address never matches an account. An account matched only by its email is listed when account
  * linking is allowed for its scope: the realm's `accountLinking` for the provider when its
  * home realm sets one, else the global `globalAccountLinking` (a global account always uses
  * the global setting). No account is an empty list, as for the phone.
@@ -235,7 +236,7 @@ export async function discoverWithOAuth(
         : undefined,
       options.globalAccountLinking,
     );
-    if (!oauthAccountListed(match, accountLinking)) continue;
+    if (!oauthAccountListed(match, accountLinking, user.isVerified === true)) continue;
     const accepted = isDiscoveryAccepted({
       active: user.active,
       strategyEnabledAtHome: strategyEnabledAtHome(home.ctx, strategyKey),

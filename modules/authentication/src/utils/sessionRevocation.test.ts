@@ -2,9 +2,13 @@ import { beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccessToken, RefreshToken } from '../models/index.js';
 import { createFakeDatabase } from './fakeDatabase.testutil.js';
-import { createFakeRegistry } from './fakeSession.testutil.js';
+import { createFakeRedis, createFakeRegistry } from './fakeSession.testutil.js';
 import { configureSessionServices, resetSessionServices } from './sessionServices.js';
-import { deleteSessionTokens, purgeAllSessionTokens } from './sessionRevocation.js';
+import {
+  deleteSessionTokens,
+  purgeAllSessionTokens,
+  revokeOtherSessions,
+} from './sessionRevocation.js';
 
 const { table, tables, database } = createFakeDatabase();
 AccessToken.getInstance(database);
@@ -168,5 +172,78 @@ describe('purgeAllSessionTokens (mode switch)', () => {
     fake.state.failing = true;
     assert.equal(await purgeAllSessionTokens('test', new Date(Date.now() + 1000)), 3);
     assert.equal(table('RefreshToken').length, 0);
+  });
+});
+
+describe('revokeOtherSessions', () => {
+  it('keeps the current session and ends the rest of the user', async () => {
+    seed();
+    table('AccessToken').push({
+      _id: 'at1s',
+      user: 'u1',
+      clientId: 'web',
+      session: 'rt1',
+    });
+    table('AccessToken').push({
+      _id: 'at2',
+      user: 'u1',
+      clientId: 'ios',
+      session: 'rt2',
+    });
+    const fake = withRegistry();
+    await revokeOtherSessions('u1', { sessionId: 'rt1', accessTokenId: 'at1' }, 'test');
+    assert.deepEqual(
+      table('RefreshToken').map(r => r._id),
+      ['rt1', 'rt3'],
+    );
+    assert.deepEqual(
+      table('AccessToken')
+        .map(r => r._id)
+        .sort(),
+      ['at1', 'at1s', 'at3'],
+    );
+    assert.deepEqual(fake.calls.revokeMany.flat(), ['rt2']);
+    assert.ok(fake.entries.has('rt1'));
+  });
+
+  it("keeps a current session without a refresh row and ends the user's other sessions", async () => {
+    seed();
+    const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+    const fake = withRegistry();
+    for (const n of [1, 2, 3]) {
+      fake.entries.set(uuid(n), { data: { user: 'u1', clientId: 'web' }, ttlMs: 1000 });
+    }
+    const redis = createFakeRedis();
+    configureSessionServices({ registry: () => fake.registry, redis: () => redis.redis });
+    redis.sets.set('auth_user_sessions_u1', new Set([uuid(1), uuid(2), uuid(3)]));
+    await revokeOtherSessions('u1', { sessionId: uuid(2) }, 'test');
+    assert.deepEqual(fake.calls.revokeMany.flat().sort(), [
+      uuid(1),
+      uuid(3),
+      'rt1',
+      'rt2',
+    ]);
+    assert.ok(fake.entries.has(uuid(2)));
+    assert.ok(!fake.entries.has(uuid(1)));
+    // the kept session stays indexed for later sweeps
+    assert.deepEqual([...(redis.sets.get('auth_user_sessions_u1') ?? [])], [uuid(2)]);
+    assert.deepEqual(
+      table('RefreshToken').map(r => r._id),
+      ['rt3'],
+    );
+  });
+
+  it('ends every session when the current one is unknown', async () => {
+    seed();
+    withRegistry();
+    await revokeOtherSessions('u1', {}, 'test');
+    assert.deepEqual(
+      table('RefreshToken').map(r => r._id),
+      ['rt3'],
+    );
+    assert.deepEqual(
+      table('AccessToken').map(r => r._id),
+      ['at3'],
+    );
   });
 });

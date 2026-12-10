@@ -3,13 +3,18 @@ import {
   ParsedRouterRequest,
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
-import { isNil } from 'lodash-es';
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
 import { SequelizeSchema } from '../../adapters/sequelize-adapter/SequelizeSchema.js';
 import { Doc } from '../../interfaces/index.js';
-import { findSchema, getUpdatedDocument } from './utils.js';
-import { constructSortObj } from '../utils.js';
+import {
+  assertClientPopulate,
+  findSchema,
+  getSortableFields,
+  getUpdatedDocument,
+} from './utils.js';
+import { assertSortableFields, constructSortObj } from '../utils.js';
+import { clampClientPage } from './pagination.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { rethrowDatabaseError } from '../../utils/databaseErrors.js';
 import { errors } from '../../errors.js';
@@ -20,23 +25,26 @@ export class CmsHandlers {
     private readonly database: DatabaseAdapter<MongooseSchema | SequelizeSchema>,
   ) {}
 
-  async getDocuments(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async getDocuments(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { skip, limit, sort, populate, scope } = call.request.params;
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
 
-    let skipNumber = 0,
-      limitNumber = 25;
-    if (!isNil(skip)) {
-      skipNumber = Number.parseInt(skip as string);
-    }
-    if (!isNil(limit)) {
-      limitNumber = Number.parseInt(limit as string);
-    }
+    const { skip: skipNumber, limit: limitNumber } = clampClientPage(skip, limit);
 
     let parsedSort: { [key: string]: -1 | 1 } | undefined = undefined;
     if (sort && sort.length > 0) {
       parsedSort = constructSortObj(sort);
+      assertSortableFields(parsedSort, getSortableFields(model));
     }
+    assertClientPopulate(
+      this.database,
+      schemaName,
+      populate,
+      call.request.context.user?._id,
+    );
     const documentsPromise = model
       .findMany(
         {},
@@ -58,9 +66,18 @@ export class CmsHandlers {
     return { documents, count };
   }
 
-  async getDocumentById(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async getDocumentById(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope, id, populate } = call.request.params;
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
+    assertClientPopulate(
+      this.database,
+      schemaName,
+      populate,
+      call.request.context.user?._id,
+    );
     const document: Doc | undefined = await model
       .findOne(
         { _id: id },
@@ -77,9 +94,12 @@ export class CmsHandlers {
     return document;
   }
 
-  async createDocument(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async createDocument(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
     return model
       .create(call.request.bodyParams, {
         userId: call.request.context.user?._id,
@@ -88,11 +108,14 @@ export class CmsHandlers {
       .catch(rethrowDatabaseError());
   }
 
-  async createManyDocuments(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async createManyDocuments(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
 
     const inputDocuments = call.request.params.docs;
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
     const newDocuments = await model
       .createMany(inputDocuments, {
         userId: call.request.context.user?._id,
@@ -102,10 +125,19 @@ export class CmsHandlers {
     return { docs: newDocuments };
   }
 
-  async updateDocument(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async updateDocument(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
     const { id } = call.request.urlParams;
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
+    assertClientPopulate(
+      this.database,
+      schemaName,
+      call.request.queryParams?.populate,
+      call.request.context.user?._id,
+    );
     return getUpdatedDocument(model, id, false, call.request.bodyParams, {
       userId: call.request.context.user?._id,
       scope,
@@ -115,10 +147,13 @@ export class CmsHandlers {
     });
   }
 
-  async updateManyDocuments(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async updateManyDocuments(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
 
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
     const updatedDocuments: Doc[] = [];
     for (const doc of call.request.params.docs) {
       const updatedDocument = await model
@@ -132,10 +167,19 @@ export class CmsHandlers {
     return { docs: updatedDocuments };
   }
 
-  async patchDocument(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async patchDocument(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
     const { id } = call.request.urlParams;
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
+    assertClientPopulate(
+      this.database,
+      schemaName,
+      call.request.queryParams?.populate,
+      call.request.context.user?._id,
+    );
     return getUpdatedDocument(model, id, true, call.request.bodyParams, {
       userId: call.request.context.user?._id,
       scope,
@@ -145,10 +189,13 @@ export class CmsHandlers {
     });
   }
 
-  async patchManyDocuments(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async patchManyDocuments(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
 
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
     const updatedDocuments: Doc[] = [];
     for (const doc of call.request.params.docs) {
       const updatedDocument = await model
@@ -162,10 +209,13 @@ export class CmsHandlers {
     return { docs: updatedDocuments };
   }
 
-  async deleteDocument(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+  async deleteDocument(
+    call: ParsedRouterRequest,
+    schemaName: string,
+  ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
     const { id } = call.request.urlParams;
-    const model = findSchema(call, this.database);
+    const model = findSchema(schemaName, this.database);
     await model
       .deleteOne(
         { _id: id },

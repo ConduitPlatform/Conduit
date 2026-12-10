@@ -432,6 +432,7 @@ export class AdminHandlers {
     }
     const updated = [];
     for (const element of externalTemplates) {
+      if (!element.id) continue;
       const templateDocument = await EmailTemplate.getInstance()
         .findOne({
           externalId: element.id,

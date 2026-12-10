@@ -1174,7 +1174,8 @@ export default class Authentication extends ManagedModule<Config> {
     const request = createParsedRouterRequest(call.request);
     try {
       const team = (await new TeamsAdmin(this.grpcSdk).getTeam(request)) as
-        models.Team | undefined;
+        | models.Team
+        | undefined;
       if (!team) {
         return callback(grpcCallbackError(errors.TEAM_NOT_FOUND));
       }
@@ -1378,6 +1379,10 @@ export default class Authentication extends ManagedModule<Config> {
     const { email, teamId } = call.request;
 
     try {
+      // only email-bound invitations are removed here
+      if (!email || !teamId) {
+        return callback(grpcCallbackError(errors.TEAM_INVITE_NOT_FOUND));
+      }
       const deletedToken = await Token.getInstance().deleteOne({
         'data.teamId': teamId,
         'data.email': email,

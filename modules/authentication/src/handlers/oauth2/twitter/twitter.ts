@@ -32,7 +32,7 @@ export class TwitterHandlers extends OAuth2<TwitterUser, OAuth2Settings> {
   }
 
   constructScopes(scopes: string[]): string {
-    return scopes.join('%20');
+    return scopes.join(' ');
   }
 
   makeRequest(data: AuthParams, settings: OAuth2Settings = this.settings) {

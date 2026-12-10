@@ -54,6 +54,18 @@ const AppConfigSchema = {
       default: false,
     },
   },
+  cms: {
+    maxPageSize: {
+      doc: 'Maximum number of documents returned per page by client-facing CMS and custom endpoint reads',
+      format: 'Number',
+      default: 100,
+    },
+    populatableModuleSchemas: {
+      doc: 'Names of module-owned schemas (e.g. User) that client-facing reads may populate. Defaults to an empty list (no module-owned schema can be populated)',
+      format: 'Array',
+      default: [] as string[],
+    },
+  },
   transactions: {
     maxDurationMs: {
       doc: 'Maximum lifetime in milliseconds of a transaction opened by a module. A transaction still open after this is rolled back',

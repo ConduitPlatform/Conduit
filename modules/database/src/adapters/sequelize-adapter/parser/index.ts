@@ -1,6 +1,10 @@
 import { ParsedQuery } from '../../../interfaces/index.js';
 import { Indexable } from '@conduitplatform/grpc-sdk';
-import { Op, WhereOptions } from 'sequelize';
+import { literal, Op, WhereOptions } from 'sequelize';
+import {
+  escapeSqlLikePattern,
+  normalizeLikePattern,
+} from '../../../utils/likePattern.js';
 import { cloneDeep, isArray, isBoolean, isNil, isNumber, isString } from 'lodash-es';
 import { SequelizeSchema } from '../SequelizeSchema.js';
 import { preprocessQuery } from '../utils/pathUtils.js';
@@ -32,6 +36,16 @@ function constructOrArray(value: any) {
     );
   }
   return orArray;
+}
+
+// Only `%` stays a wildcard; `_` and `\` match literally. Postgres and MySQL use
+// backslash as the default LIKE escape character, SQLite needs an explicit clause.
+function likeValue(value: unknown, dialect: string) {
+  const escaped = escapeSqlLikePattern(normalizeLikePattern(value));
+  if (dialect === 'sqlite') {
+    return literal(`'${escaped.replace(/'/g, "''")}' ESCAPE '\\'`);
+  }
+  return escaped;
 }
 
 function matchOperation(
@@ -88,13 +102,13 @@ function matchOperation(
     case '$and':
       return arrayHandler(schema, value, dialect, relations);
     case '$like':
-      return { [Op.like]: value };
+      return { [Op.like]: likeValue(value, dialect) };
     case '$ilike':
       if (dialect === 'postgres') {
-        return { [Op.iLike]: value };
+        return { [Op.iLike]: likeValue(value, dialect) };
       } else {
         // fall back to case-sensitive $like
-        return { [Op.like]: value };
+        return { [Op.like]: likeValue(value, dialect) };
       }
     default:
       return value;

@@ -12,6 +12,7 @@ import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import { randomUUID } from 'node:crypto';
 import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
+import { SYSTEM_FILE_OWNER } from '../constants/owner.js';
 
 export async function streamToBuffer(readableStream: any): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -182,15 +183,72 @@ export async function resolvePublicFileAccessUrl(
   return applyCdnHost(rawUrl, file.container) ?? rawUrl;
 }
 
+export function getMaxFileSize(): number {
+  const value = ConfigController.getInstance().config?.maxFileSize;
+  return typeof value === 'number' && value > 0 ? value : 52428800;
+}
+
+export function assertSizeWithinLimit(bytes: number): void {
+  if (bytes > getMaxFileSize()) {
+    throw new ModuleError(errors.FILE_TOO_LARGE);
+  }
+}
+
+export function assertDeclaredSizeWithinLimit(size?: number | null): void {
+  if (typeof size === 'number') {
+    assertSizeWithinLimit(size);
+  }
+}
+
+/**
+ * Cloud providers cannot check the size of an upload that goes straight to the bucket, so
+ * their upload URLs are generated for a declared size. The local provider checks the
+ * request itself.
+ */
+export function requiresDeclaredUploadSize(): boolean {
+  const config = ConfigController.getInstance().config;
+  const provider = config?.provider;
+  return (
+    typeof provider === 'string' &&
+    provider !== 'local' &&
+    typeof config?.maxFileSize === 'number' &&
+    config.maxFileSize > 0
+  );
+}
+
+/** The size to sign into an upload URL: declared, within `maxFileSize`, when required. */
+export function assertUploadSizeDeclared(size?: number | null): void {
+  assertDeclaredSizeWithinLimit(size);
+  if (requiresDeclaredUploadSize() && (typeof size !== 'number' || !(size >= 0))) {
+    throw new ModuleError(errors.FILE_SIZE_REQUIRED);
+  }
+}
+
+/** Upper bound of the decoded size of a base64 string, without decoding it. */
+export function base64DecodedSize(data: string): number {
+  let padding = 0;
+  if (data.endsWith('==')) padding = 2;
+  else if (data.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+}
+
+export function assertBase64WithinLimit(data?: string | null): void {
+  if (typeof data === 'string') {
+    assertSizeWithinLimit(base64DecodedSize(data));
+  }
+}
+
 export async function storeNewFile(
   storageProvider: IStorageProvider,
   params: IFileParams,
 ): Promise<File> {
-  const { name, alias, data, container, folder, mimeType, isPublic } = params;
+  const { name, alias, data, container, folder, mimeType, isPublic, owner } = params;
   // Validate file privacy against container settings
   await validateFilePrivacy(container, isPublic);
+  assertBase64WithinLimit(data as string);
   const buffer = Buffer.from(data as string, 'base64');
   const size = buffer.byteLength;
+  assertSizeWithinLimit(size);
   const fileName = getStorageFileKey(folder, name);
   await storageProvider.container(container).store(fileName, buffer, isPublic);
 
@@ -204,6 +262,7 @@ export async function storeNewFile(
     container: container,
     size,
     isPublic,
+    owner: owner ?? SYSTEM_FILE_OWNER,
   });
   const refs = await resolveFileReferences(storageProvider, {
     container,
@@ -223,24 +282,27 @@ export async function _createFileUploadUrl(
   storageProvider: IStorageProvider,
   params: IFileParams,
 ): Promise<{ file: File; url: string }> {
-  const { name, alias, container, folder, mimeType, isPublic, size } = params;
+  const { name, alias, container, folder, mimeType, isPublic, size, owner } = params;
   // Validate file privacy against container settings
   await validateFilePrivacy(container, isPublic);
+  assertUploadSizeDeclared(size);
+  const declaredSize = size ?? 0;
   const fileName = getStorageFileKey(folder, name);
   await storageProvider
     .container(container)
     .store(fileName, Buffer.from('PENDING UPLOAD'), isPublic);
 
   ConduitGrpcSdk.Metrics?.increment('files_total');
-  ConduitGrpcSdk.Metrics?.increment('storage_size_bytes_total', size);
+  ConduitGrpcSdk.Metrics?.increment('storage_size_bytes_total', declaredSize);
   const file = await File.getInstance().create({
     name,
     alias,
     mimeType,
-    size,
+    size: declaredSize,
     folder: folder,
     container: container,
     isPublic,
+    owner: owner ?? SYSTEM_FILE_OWNER,
   });
   const refs = await resolveFileReferences(storageProvider, {
     container,
@@ -255,7 +317,7 @@ export async function _createFileUploadUrl(
       : file;
   const uploadUrl = (await storageProvider
     .container(container)
-    .getUploadUrl(fileName)) as string;
+    .getUploadUrl(fileName, { size: declaredSize })) as string;
   return {
     file: await sanitizeFileForResponse(storedFile),
     url: uploadUrl,
@@ -269,6 +331,7 @@ export async function _updateFile(
 ): Promise<File> {
   const { name, alias, data, folder, container, mimeType } = params;
   await validateFilePrivacy(container, file.isPublic);
+  assertSizeWithinLimit((data as Buffer).byteLength);
   const onlyDataUpdate =
     name === file.name && folder === file.folder && container === file.container;
   await storageProvider
@@ -309,6 +372,7 @@ export async function _updateFileUploadUrl(
 ): Promise<{ file: File; url: string }> {
   const { name, alias, folder, container, mimeType, size } = params;
   await validateFilePrivacy(container, file.isPublic);
+  assertUploadSizeDeclared(size);
   const refs = await resolveFileReferences(storageProvider, {
     container,
     folder,
@@ -355,7 +419,9 @@ export async function _updateFileUploadUrl(
   if (!isNil(size)) updateFileMetrics(file.size, size!);
   const uploadUrl = (await storageProvider
     .container(container)
-    .getUploadUrl(getStorageFileKey(folder, name))) as string;
+    .getUploadUrl(getStorageFileKey(folder, name), {
+      size: size ?? file.size,
+    })) as string;
   return { file: await sanitizeFileForResponse(updatedFile!), url: uploadUrl };
 }
 
@@ -445,6 +511,41 @@ export const constructDispositionHeader = (
   return `${disposition}; filename="${quotedName}"; filename*=UTF-8''${encodedName}`;
 };
 
+const ACTIVE_CONTENT_TYPES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'text/xml',
+  'application/xml',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+]);
+
+/** Content types a browser may render or execute when opened inline. */
+export function isActiveContentType(mimeType?: string | null): boolean {
+  if (!mimeType) return false;
+  const base = mimeType.split(';')[0].trim().toLowerCase();
+  return ACTIVE_CONTENT_TYPES.has(base) || base.endsWith('+xml');
+}
+
+/**
+ * Like constructDispositionHeader, but active content types are always served as an
+ * attachment so they are not rendered in the storage origin.
+ */
+export function constructServedDispositionHeader(
+  fileName: string,
+  mimeType: string | undefined,
+  options?: UrlOptions,
+): string | undefined {
+  if (isActiveContentType(mimeType)) {
+    return constructDispositionHeader(fileName, { ...options, download: true });
+  }
+  return constructDispositionHeader(fileName, options);
+}
+
 /**
  * Replaces the authority of a URL without rebuilding the path or query.
  * Only the authority is replaced (case-insensitively, whatever its spelling), so a
@@ -510,12 +611,23 @@ export function stripPrivateContainerUrls<T extends Pick<File, 'url' | 'sourceUr
   return sanitized;
 }
 
-export async function sanitizeFileForResponse(file: File): Promise<File> {
-  const [sanitized] = await sanitizeFilesForResponse([file]);
+export interface ResponseOptions {
+  /** Keep the internal `owner` field (admin responses only). */
+  includeOwner?: boolean;
+}
+
+export async function sanitizeFileForResponse(
+  file: File,
+  options: ResponseOptions = {},
+): Promise<File> {
+  const [sanitized] = await sanitizeFilesForResponse([file], options);
   return sanitized;
 }
 
-export async function sanitizeFilesForResponse(files: File[]): Promise<File[]> {
+export async function sanitizeFilesForResponse(
+  files: File[],
+  options: ResponseOptions = {},
+): Promise<File[]> {
   if (files.length === 0) {
     return files;
   }
@@ -531,7 +643,15 @@ export async function sanitizeFilesForResponse(files: File[]): Promise<File[]> {
     containers.map(container => [container.name, container.isPublic ?? false]),
   );
 
-  return files.map(file =>
-    stripPrivateContainerUrls(file, containerIsPublic.get(file.container) ?? false),
-  );
+  return files.map(file => {
+    const stripped = stripPrivateContainerUrls(
+      file,
+      containerIsPublic.get(file.container) ?? false,
+    );
+    if (options.includeOwner) {
+      return stripped;
+    }
+    const { owner: _owner, ...rest } = stripped as File;
+    return rest as File;
+  });
 }

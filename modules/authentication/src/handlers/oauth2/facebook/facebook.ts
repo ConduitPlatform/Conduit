@@ -76,7 +76,7 @@ export class FacebookHandlers extends OAuth2<FacebookUser, OAuth2Settings> {
       'https://graph.facebook.com/v13.0/me',
       facebookOptions,
     );
-    if (isNil(facebookResponse.data.email) || isNil(facebookResponse.data.id)) {
+    if (isNil(facebookResponse.data.id)) {
       throw new ModuleError({
         ...errors.OAUTH_PROVIDER_AUTH_FAILED,
         message: 'Authentication with facebook failed',
