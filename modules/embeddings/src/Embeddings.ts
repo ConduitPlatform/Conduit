@@ -32,10 +32,7 @@ import {
   parseEmbeddingJobData,
   type EmbeddingJobData,
 } from './utils/embeddingJobs.js';
-import {
-  assertGrpcKeyRequirement,
-  callerModuleName,
-} from './utils/productionSecurity.js';
+import { callerModuleName } from './utils/productionSecurity.js';
 import {
   normalizeEmbeddingsConfig,
   resolveProviderModelName,
@@ -116,25 +113,24 @@ export default class EmbeddingsModule extends ManagedModule<Config> {
   }
 
   async onServerStart() {
-    assertGrpcKeyRequirement(process.env);
     await this.awaitPeersFromManifest();
     this.database = this.grpcSdk.database!;
     await this.registerSchemas();
     this.queueController = QueueController.getInstance(this.grpcSdk);
     this.api = this.createApi();
-    this.adminRouter = new AdminHandlers(this.grpcServer, this.grpcSdk, this.api);
     await this.configureRuntime();
     this.updateHealth(HealthCheckStatus.SERVING);
   }
 
   async preConfig(config: Config) {
-    assertGrpcKeyRequirement(process.env);
     return normalizeEmbeddingsConfig(config);
   }
 
   async onConfig() {
     if (!this.database) return;
     await this.configureRuntime();
+    // onConfig runs after registerModule, so core can resolve this module's URL by name.
+    this.adminRouter ??= new AdminHandlers(this.grpcServer, this.grpcSdk, this.api);
   }
 
   async onRegister() {

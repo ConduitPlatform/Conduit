@@ -73,7 +73,12 @@ export default class Functions extends ManagedModule<Config> {
     moduleName: string,
     serving: boolean,
   ): void {
-    if (moduleName !== 'router' || !serving || this.isRunning) return;
+    if (moduleName !== 'router' || !serving) return;
+    if (this.isRunning) {
+      // router came back after a restart: register the function routes with it again
+      void this.functionsController.refreshRoutes();
+      return;
+    }
     this.isRunning = true;
     this.functionsController = new FunctionController(this.grpcServer, this.grpcSdk);
     this.adminRouter = new AdminHandlers(

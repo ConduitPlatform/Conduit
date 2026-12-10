@@ -329,6 +329,7 @@ export class RealmHandlers {
     const session = params.session;
     const picked = selectLinkSource({
       proof: proof?.data ?? null,
+      proofSupplied: !!params.proofToken,
       clientId: params.clientId,
       sourceRealm: named,
       now,

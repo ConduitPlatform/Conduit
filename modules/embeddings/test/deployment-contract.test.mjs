@@ -91,16 +91,14 @@ test('docs stay default-off and do not claim a published embeddings image', () =
   assert.match(composeSource, /profiles: \['embeddings'\]/);
 });
 
-test('compose maps container GRPC_PORT through EMBEDDINGS_GRPC_PORT', () => {
+test('compose maps container GRPC_PORT through EMBEDDINGS_GRPC_PORT without publishing it', () => {
   assert.match(composeSource, /GRPC_PORT: '\$\{EMBEDDINGS_GRPC_PORT:-55165\}'/);
   assert.match(
     composeSource,
     /SERVICE_URL: 'conduit-embeddings:\$\{EMBEDDINGS_GRPC_PORT:-55165\}'/,
   );
-  assert.match(
-    composeSource,
-    /'\$\{EMBEDDINGS_GRPC_PORT:-55165\}:\$\{EMBEDDINGS_GRPC_PORT:-55165\}'/,
-  );
+  assert.match(composeSource, /expose:\n\s+- '\$\{EMBEDDINGS_GRPC_PORT:-55165\}'/);
+  assert.doesNotMatch(composeSource, /'\$\{EMBEDDINGS_GRPC_PORT:-55165\}:/);
 });
 
 test('PR CI runs compose render and target discovery', () => {

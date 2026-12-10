@@ -29,6 +29,7 @@ export function changePasswordRoute() {
         errors.ADMIN_NOT_FOUND,
         errors.OLD_AND_NEW_PASSWORD_REQUIRED,
         errors.INCORRECT_PASSWORD,
+        errors.NEW_PASSWORD_SAME_AS_OLD,
       ],
     },
     new ConduitRouteReturnDefinition('ChangePassword', {
@@ -37,7 +38,7 @@ export function changePasswordRoute() {
     async (req: ConduitRouteParameters) => {
       const { oldPassword, newPassword } = req.params!;
       const admin = await Admin.getInstance().findOne(
-        { _id: req.context!.admin },
+        { _id: req.context!.admin._id },
         {
           select: '+password',
         },
@@ -49,6 +50,9 @@ export function changePasswordRoute() {
       if (isNil(oldPassword) || isNil(newPassword)) {
         throw new ModuleError(errors.OLD_AND_NEW_PASSWORD_REQUIRED);
       }
+      if (newPassword === oldPassword) {
+        throw new ModuleError(errors.NEW_PASSWORD_SAME_AS_OLD);
+      }
 
       const hashRounds = ConfigController.getInstance().config.auth.hashRounds;
       const passwordsMatch = await compare(oldPassword, admin.password);
@@ -58,6 +62,7 @@ export function changePasswordRoute() {
       }
       await Admin.getInstance().findByIdAndUpdate(admin._id, {
         password: await hash(newPassword, hashRounds ?? 11),
+        passwordChangeRequired: false,
       });
       return { message: 'OK' };
     },

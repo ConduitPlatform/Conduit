@@ -86,6 +86,10 @@ describe('request field resolution', () => {
         context: { user: { _id: 'u1' } },
         queryParams: { scope: 'Team:t1' },
       }),
+      'User:u1',
+    );
+    assert.equal(
+      actorSubject({ context: { user: { _id: 'u1' } } }, 'Team:t1'),
       'Team:t1',
     );
   });

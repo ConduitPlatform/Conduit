@@ -92,6 +92,7 @@ export default class Storage extends ManagedModule<Config> {
       (ConfigController.getInstance().config.cdnConfiguration ?? {}) as CdnConfiguration,
   );
   private fileUriMigrationRan: boolean = false;
+  private authzDisabledWarned: boolean = false;
   private _storageAuthzResourceDispose: (() => void) | null = null;
   private refreshAppRoutesTimeout: NodeJS.Timeout | null = null;
 
@@ -265,6 +266,12 @@ export default class Storage extends ManagedModule<Config> {
       } else {
         this._storageAuthzResourceDispose?.();
         this._storageAuthzResourceDispose = null;
+        if (!this.authzDisabledWarned) {
+          this.authzDisabledWarned = true;
+          ConduitGrpcSdk.Logger.warn(
+            'Storage authorization is disabled (config key authorization.enabled); per-file ownership checks are skipped. Enable it to restrict access to non-public files.',
+          );
+        }
       }
       if (this.storageProvider?.dispose) {
         await this.storageProvider.dispose();

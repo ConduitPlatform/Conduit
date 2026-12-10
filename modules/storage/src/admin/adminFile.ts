@@ -14,6 +14,7 @@ import {
   _updateFile,
   _updateFileUploadUrl,
   applyCdnHost,
+  assertValidFileName,
   normalizeFolderPath,
   resolvePublicFileAccessUrl,
   sanitizeFileForResponse,
@@ -302,6 +303,9 @@ export class AdminFileHandlers {
 
   private async validateFilenameAndContainer(call: ParsedRouterRequest, file: File) {
     const { name, folder, container } = call.request.params;
+    if (!isNil(name)) {
+      assertValidFileName(name);
+    }
     const newName = name ?? file.name;
     const newContainer = container ?? file.container;
     if (newContainer !== file.container) {

@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [0.17.0-alpha.12](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.11...v0.17.0-alpha.12) (2026-12-03)
+
+
+### Features
+
+* **grpc-sdk:** per-deployment redis key and channel prefix ([#1674](https://github.com/ConduitPlatform/Conduit/issues/1674)) ([36b3457](https://github.com/ConduitPlatform/Conduit/commit/36b34574c9bdbf2720ab239d30685de4cd4fd2df))
+
+
+### Bug Fixes
+
+* **core:** disconnect the Redis client in the readiness check ([#1694](https://github.com/ConduitPlatform/Conduit/issues/1694)) ([e439a20](https://github.com/ConduitPlatform/Conduit/commit/e439a20382d668c1b2b847be818632886f0678fc))
+* **embeddings:** register admin routes after the module is registered ([#1697](https://github.com/ConduitPlatform/Conduit/issues/1697)) ([021872f](https://github.com/ConduitPlatform/Conduit/commit/021872fc699cf19e42df508713fe2e8db7fa3369))
+
 ## [0.17.0-alpha.11](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.10...v0.17.0-alpha.11) (2026-11-17)
 
 

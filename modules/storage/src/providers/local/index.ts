@@ -79,6 +79,7 @@ export class LocalStorage implements IStorageProvider {
   private _httpBaseUrl: string;
   private _httpServer: Server | null = null;
   private _signingSecret: Buffer;
+  private _realRoot?: string;
 
   constructor(options?: StorageConfig) {
     this._activeContainer = '';
@@ -306,6 +307,40 @@ export class LocalStorage implements IStorageProvider {
     return timingSafeEqual(expected, provided);
   }
 
+  private resolvePath(key?: string): string {
+    const root = resolve(this._storagePath);
+    const containerPath = resolve(root, this._activeContainer);
+    const target =
+      key === undefined || key === this._activeContainer
+        ? containerPath
+        : resolve(containerPath, key);
+    if (!containerPath.startsWith(root + sep) || !isWithinRoot(containerPath, target)) {
+      throw new Error('Path is outside the storage root');
+    }
+    let existing = target;
+    for (;;) {
+      try {
+        lstatSync(existing);
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+        existing = dirname(existing);
+      }
+    }
+    let realExisting: string;
+    try {
+      realExisting = realpathSync(existing);
+    } catch {
+      throw new Error('Path is outside the storage root');
+    }
+    this._realRoot ??= realpathSync(root);
+    if (!isWithinRoot(this._realRoot, realExisting)) {
+      throw new Error('Path is outside the storage root');
+    }
+    return target;
+  }
+
   async dispose(): Promise<void> {
     if (!this._httpServer) return;
     const server = this._httpServer;
@@ -316,12 +351,13 @@ export class LocalStorage implements IStorageProvider {
     });
   }
 
-  getUploadUrl(fileName: string): Promise<string | Error> {
+  async getUploadUrl(fileName: string): Promise<string | Error> {
     if (!this._httpServer?.listening) {
-      return Promise.reject(new Error('Local storage server is not running'));
+      throw new Error('Local storage server is not running');
     }
+    this.resolvePath(fileName);
     const relativePath = `${this._activeContainer}/${fileName}`;
-    return Promise.resolve(this.signUrl(relativePath, 'PUT'));
+    return this.signUrl(relativePath, 'PUT');
   }
 
   deleteContainer(name: string): Promise<boolean | Error> {
@@ -330,15 +366,9 @@ export class LocalStorage implements IStorageProvider {
 
   deleteFolder(name: string): Promise<boolean | Error> {
     const self = this;
-    let path = self._storagePath + '/' + self._activeContainer + '/';
-
-    if (name !== self._activeContainer) {
-      path += name;
-    }
-
     return new Promise(function (res, reject) {
       try {
-        rmSync(resolve(path), { recursive: true });
+        rmSync(self.resolvePath(name), { recursive: true });
         ConduitGrpcSdk.Metrics?.decrement('folders_total');
         ConduitGrpcSdk.Metrics?.decrement('containers_total');
         res(true);
@@ -348,34 +378,25 @@ export class LocalStorage implements IStorageProvider {
     });
   }
 
-  get(fileName: string): Promise<Buffer | Error> {
-    const self = this;
-    let path = self._storagePath + '/' + self._activeContainer + '/';
-
-    if (fileName !== self._activeContainer) {
-      path += fileName;
-    }
-    if (!existsSync(resolve(path))) {
-      return new Promise(function (res, reject) {
-        reject(new Error('File does not exist'));
-      });
+  async get(fileName: string): Promise<Buffer | Error> {
+    const path = this.resolvePath(fileName);
+    if (!existsSync(path)) {
+      throw new Error('File does not exist');
     }
     return new Promise(function (res, reject) {
-      readFile(resolve(path), function (err, data) {
+      readFile(path, function (err, data) {
         if (err) reject(err);
         else res(data);
       });
     });
   }
 
-  store(fileName: string, data: any, _isPublic?: boolean): Promise<boolean | Error> {
-    const self = this;
-    let path = self._storagePath + '/' + self._activeContainer + '/';
-
-    if (fileName !== self._activeContainer) {
-      path += fileName;
-    }
-    const resolvedPath = resolve(path);
+  async store(
+    fileName: string,
+    data: any,
+    _isPublic?: boolean,
+  ): Promise<boolean | Error> {
+    const resolvedPath = this.resolvePath(fileName);
     mkdirSync(dirname(resolvedPath), { recursive: true });
     return new Promise(function (res, reject) {
       writeFile(resolvedPath, data, function (err) {
@@ -388,27 +409,21 @@ export class LocalStorage implements IStorageProvider {
   }
 
   async createFolder(name: string): Promise<boolean | Error> {
-    const self = this;
-    let path = self._storagePath + '/' + self._activeContainer;
-    mkdirSync(resolve(path), { recursive: true });
-    if (self._activeContainer !== name) {
-      path = self._storagePath + '/' + self._activeContainer + '/' + name;
-      mkdirSync(resolve(path), { recursive: true });
+    const containerPath = this.resolvePath();
+    const path = this.resolvePath(name);
+    mkdirSync(containerPath, { recursive: true });
+    if (path !== containerPath) {
+      mkdirSync(path, { recursive: true });
     }
     ConduitGrpcSdk.Metrics?.increment('folders_total');
     ConduitGrpcSdk.Metrics?.increment('containers_total');
     return true;
   }
 
-  folderExists(name: string): Promise<boolean | Error> {
-    const self = this;
-    let path = self._storagePath + '/' + self._activeContainer + '/';
-
-    if (name !== self._activeContainer) {
-      path += name;
-    }
+  async folderExists(name: string): Promise<boolean | Error> {
+    const path = this.resolvePath(name);
     return new Promise(function (res) {
-      access(resolve(path), function (err) {
+      access(path, function (err) {
         if (err) res(false);
         else res(true);
       });
@@ -417,12 +432,8 @@ export class LocalStorage implements IStorageProvider {
 
   delete(fileName: string): Promise<boolean | Error> {
     const self = this;
-    let path = self._storagePath + '/' + self._activeContainer + '/';
-    if (fileName !== self._activeContainer) {
-      path += fileName;
-    }
     return new Promise(function (res, reject) {
-      unlink(resolve(path), function (err) {
+      unlink(self.resolvePath(fileName), function (err) {
         if (err) reject(err);
         else {
           res(true);
@@ -433,13 +444,8 @@ export class LocalStorage implements IStorageProvider {
 
   exists(fileName: string): Promise<boolean | Error> {
     const self = this;
-    let path = self._storagePath + '/' + self._activeContainer + '/';
-
-    if (fileName !== self._activeContainer) {
-      path += fileName;
-    }
     return new Promise(function (res) {
-      if (!existsSync(resolve(path))) {
+      if (!existsSync(self.resolvePath(fileName))) {
         res(false);
       } else {
         res(true);
@@ -447,23 +453,28 @@ export class LocalStorage implements IStorageProvider {
     });
   }
 
-  getPublicUrl(fileName: string, _containerIsPublic?: boolean): Promise<string | Error> {
+  async getPublicUrl(
+    fileName: string,
+    _containerIsPublic?: boolean,
+  ): Promise<string | Error> {
     if (!this._httpServer?.listening) {
-      return Promise.reject(new Error('Local storage server is not running'));
+      throw new Error('Local storage server is not running');
     }
+    this.resolvePath(fileName);
     const relativePath = `${this._activeContainer}/${fileName}`;
-    return Promise.resolve(this.signUrl(relativePath, 'GET'));
+    return this.signUrl(relativePath, 'GET');
   }
 
-  getSignedUrl(fileName: string, options?: UrlOptions): Promise<string | Error> {
+  async getSignedUrl(fileName: string, options?: UrlOptions): Promise<string | Error> {
     if (!this._httpServer?.listening) {
-      return Promise.reject(new Error('Local storage server is not running'));
+      throw new Error('Local storage server is not running');
     }
+    this.resolvePath(fileName);
     const relativePath = `${this._activeContainer}/${fileName}`;
     const extraParams = new URLSearchParams();
     if (options?.download) extraParams.set('download', 'true');
     if (options?.fileName) extraParams.set('fileName', options.fileName);
-    return Promise.resolve(this.signUrl(relativePath, 'GET', extraParams));
+    return this.signUrl(relativePath, 'GET', extraParams);
   }
 
   container(name: string): IStorageProvider {
@@ -472,7 +483,7 @@ export class LocalStorage implements IStorageProvider {
   }
 
   containerExists(name: string): Promise<boolean | Error> {
-    return this.folderExists(name);
+    return this.container(name).folderExists(name);
   }
 
   createContainer(name: string, _isPublic?: boolean): Promise<boolean | Error> {

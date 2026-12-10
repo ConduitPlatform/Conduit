@@ -1,4 +1,4 @@
-import { isNil } from 'lodash-es';
+import { isEmpty, isNil } from 'lodash-es';
 import moment from 'moment';
 import {
   ConduitGrpcSdk,
@@ -49,6 +49,7 @@ import {
 } from '../utils/sessionServices.js';
 import { isSyntheticSid } from './tokenClaims.logic.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
+import { pickUserExtensionData } from '../utils/userData.logic.js';
 import getToken = AuthUtils.getToken;
 
 export class CommonHandlers implements IAuthenticationStrategy {
@@ -394,7 +395,16 @@ export class CommonHandlers implements IAuthenticationStrategy {
     const { user } = call.request.context;
     const { userData } = call.request.bodyParams;
     AuthUtils.checkUserData(userData);
-    const updatedUser = await User.getInstance().findByIdAndUpdate(user._id, userData);
+    const picked = pickUserExtensionData(
+      userData,
+      Object.keys(User.getInstance().fields),
+    );
+    if (isEmpty(picked)) {
+      throw new ModuleError(errors.USER_DATA_INVALID);
+    }
+    const updatedUser = await User.getInstance().findByIdAndUpdate(user._id, {
+      $set: picked,
+    });
     return updatedUser!;
   }
 

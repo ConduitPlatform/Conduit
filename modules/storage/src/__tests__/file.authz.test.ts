@@ -59,12 +59,22 @@ function stubModels(args: {
   File.getInstance = (() => ({
     findOne: async (query: { _id?: string }) =>
       args.files?.find(doc => doc._id === query._id) ?? null,
+    findByIdAndUpdate: async (id: string, update: Record<string, unknown>) => ({
+      ...args.files?.find(doc => doc._id === id),
+      ...update,
+    }),
     deleteOne: async () => undefined,
   })) as unknown as typeof File.getInstance;
 }
 
 function handlers(authz: {
-  can?: (input: { actions: string[]; resource: string }) => Promise<{ allow: boolean }>;
+  can?: (input: {
+    subject: string;
+    actions: string[];
+    resource: string;
+  }) => Promise<{ allow: boolean }>;
+  createRelation?: (input: { subject: string; resource: string }) => Promise<void>;
+  store?: () => Promise<boolean>;
   deleteAllRelations?: () => Promise<void>;
   findRelation?: (input: { resource: string }) => Promise<{
     relations: Array<{ relation: string }>;
@@ -78,7 +88,7 @@ function handlers(authz: {
     authorization: {
       can: authz.can ?? (async () => ({ allow: true })),
       deleteAllRelations: authz.deleteAllRelations ?? (async () => undefined),
-      createRelation: async () => undefined,
+      createRelation: authz.createRelation ?? (async () => undefined),
       findRelation:
         authz.findRelation ??
         (async ({ resource }: { resource: string }) => {
@@ -91,8 +101,10 @@ function handlers(authz: {
   } as unknown as ConduitGrpcSdk;
   const storage = {
     container: () => ({
+      store: authz.store ?? (async () => true),
       delete: async () => true,
       getSignedUrl: async () => 'https://signed.example/file',
+      getUploadUrl: async () => 'https://upload.example/file',
     }),
   };
   return new FileHandlers(grpcSdk, storage as never);
@@ -134,7 +146,7 @@ describe('safe user access', () => {
         {
           _id: 'file-1',
           isPublic: false,
-          name: 'secret.txt',
+          name: 'a.txt',
           container: 'conduit',
           folder: '/',
         },
@@ -259,20 +271,167 @@ describe('scope and team', () => {
     });
     await assert.rejects(
       () =>
-        fileHandlers.fileAccessCheck(
-          'create',
+        fileHandlers.createFile(
           request({
-            params: { scope: 'Team:t1' },
+            params: { name: 'a.txt', data: 'Zg==', scope: 'Team:t1' },
             queryParams: { scope: 'Team:t1' },
             context: { user: { _id: 'u1' } },
-          }).request,
-          undefined,
-          'conduit',
+          }),
         ),
       (error: unknown) =>
         error instanceof GrpcError &&
         error.code === status.PERMISSION_DENIED &&
         getConduitCode(error) === 'SCOPE_CREATE_FILE_DENIED',
+    );
+  });
+});
+
+describe('scope on update', () => {
+  const ownedFile = {
+    _id: 'f1',
+    isPublic: false,
+    name: 'a.txt',
+    container: 'conduit',
+    folder: '/',
+    size: 1,
+  };
+
+  function enableAuthz() {
+    ConfigController.getInstance().config = {
+      authorization: { enabled: true },
+      defaultContainer: 'conduit',
+    };
+    stubModels({ containers: [{ _id: 'c1', name: 'conduit' }], files: [ownedFile] });
+  }
+
+  it('denies a PATCH with a scope the caller cannot edit before touching storage', async () => {
+    enableAuthz();
+    let stores = 0;
+    const relations: string[] = [];
+    const fileHandlers = handlers({
+      can: async input => ({ allow: input.resource !== 'Team:t1' }),
+      createRelation: async input => {
+        relations.push(input.subject);
+      },
+      store: async () => {
+        stores += 1;
+        return true;
+      },
+    });
+    for (const call of [
+      () =>
+        fileHandlers.updateFile(
+          request({
+            params: { id: 'f1', data: 'Zg==' },
+            queryParams: { scope: 'Team:t1' },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+      () =>
+        fileHandlers.updateFileUploadUrl(
+          request({
+            params: { id: 'f1', folder: 'shared' },
+            queryParams: { scope: 'Team:t1' },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+    ]) {
+      await assert.rejects(
+        call,
+        (error: unknown) =>
+          error instanceof GrpcError &&
+          getConduitCode(error) === 'SCOPE_CREATE_FILE_DENIED',
+      );
+    }
+    assert.equal(stores, 0);
+    assert.deepEqual(relations, []);
+  });
+
+  it('checks the scope as the caller and makes the verified scope an owner', async () => {
+    enableAuthz();
+    const checks: string[] = [];
+    const relations: Array<{ subject: string; resource: string }> = [];
+    const fileHandlers = handlers({
+      can: async input => {
+        checks.push(`${input.subject}->${input.resource}`);
+        return { allow: true };
+      },
+      createRelation: async input => {
+        relations.push({ subject: input.subject, resource: input.resource });
+      },
+    });
+    await fileHandlers.updateFile(
+      request({
+        params: { id: 'f1', data: 'Zg==' },
+        queryParams: { scope: 'Team:t1' },
+        context: { user: { _id: 'u1' } },
+      }),
+    );
+    assert.ok(checks.includes('User:u1->Team:t1'));
+    assert.deepEqual(relations, [{ subject: 'Team:t1', resource: 'File:f1' }]);
+  });
+
+  it('checks the upload-url scope as the caller and makes the verified scope an owner', async () => {
+    enableAuthz();
+    const checks: string[] = [];
+    const relations: Array<{ subject: string; resource: string }> = [];
+    const fileHandlers = handlers({
+      can: async input => {
+        checks.push(`${input.subject}->${input.resource}`);
+        return { allow: true };
+      },
+      createRelation: async input => {
+        relations.push({ subject: input.subject, resource: input.resource });
+      },
+    });
+    const result = (await fileHandlers.updateFileUploadUrl(
+      request({
+        params: { id: 'f1' },
+        queryParams: { scope: 'Team:t1' },
+        context: { user: { _id: 'u1' } },
+      }),
+    )) as { url: string };
+    assert.equal(result.url, 'https://upload.example/file');
+    assert.ok(checks.includes('User:u1->Team:t1'));
+    assert.deepEqual(relations, [{ subject: 'Team:t1', resource: 'File:f1' }]);
+  });
+
+  it('keeps the no-scope PATCH unchanged', async () => {
+    enableAuthz();
+    const checks: string[] = [];
+    const relations: string[] = [];
+    const fileHandlers = handlers({
+      can: async input => {
+        checks.push(input.resource);
+        return { allow: true };
+      },
+      createRelation: async input => {
+        relations.push(input.subject);
+      },
+    });
+    await fileHandlers.updateFile(
+      request({
+        params: { id: 'f1', data: 'Zg==' },
+        context: { user: { _id: 'u1' } },
+      }),
+    );
+    assert.deepEqual(checks, ['File:f1']);
+    assert.deepEqual(relations, []);
+  });
+
+  it('rejects a PATCH name with a path separator', async () => {
+    enableAuthz();
+    const fileHandlers = handlers({});
+    await assert.rejects(
+      () =>
+        fileHandlers.updateFile(
+          request({
+            params: { id: 'f1', data: 'Zg==', name: '../a.txt' },
+            context: { user: { _id: 'u1' } },
+          }),
+        ),
+      (error: unknown) =>
+        error instanceof GrpcError && getConduitCode(error) === 'INVALID_FILE_NAME',
     );
   });
 });

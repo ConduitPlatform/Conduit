@@ -11,13 +11,21 @@
 #    Otherwise, simply update the env values with any available port.
 # 3. Specify at least '--profile mongodb' or '--profile postgres'
 #    If you're going to use PostgreSQL, swap out 'DB_CONN_URI' in the '.env' file
-# 4. Embeddings is opt-in and disabled by default. Enabling the profile requires
-#    exporting a non-empty GRPC_KEY (production images refuse to start without it).
+# 4. CORE_MASTER_KEY and GRPC_KEY are required and have no defaults. Generate each one
+#    with 'openssl rand -hex 32' and set it in '.env' (or export it) before starting.
+#    GRPC_KEY is needed in every environment for modules to identify themselves;
+#    core and every module refuse to start in production without it.
+# 5. Module gRPC ports are internal to the compose network and are not published.
+#    Published on all interfaces: admin API (ADMIN_HTTP_PORT/ADMIN_SOCKET_PORT),
+#    admin UI (UI_PORT), client API (CLIENT_HTTP_PORT/CLIENT_SOCKET_PORT).
+#    Published on 127.0.0.1 only: Redis, MongoDB/PostgreSQL, Prometheus, Loki.
+# 6. On first start, core generates a random initial 'admin' password and prints it
+#    once to its logs ('docker logs conduit', and Loki). You must change it on first login.
+# 7. Embeddings is opt-in and disabled by default.
 #    The embeddings image tag is not published until a compatible release exists.
 #
-# Examples:
+# Examples (with a non-empty GRPC_KEY and CORE_MASTER_KEY set):
 # docker compose --profile mongodb up
-# export GRPC_KEY='replace-with-a-non-empty-key'
 # docker compose --profile mongodb --profile embeddings up
 # ----------------------------------------------------------------------------------------------
 
@@ -35,21 +43,23 @@ services:
       - redis
       - prometheus
       - loki
+    expose:
+      - '${CORE_GRPC_PORT:-55152}'
     ports:
-      - '${CORE_GRPC_PORT:-55152}:${CORE_GRPC_PORT:-55152}'
       - '${ADMIN_HTTP_PORT:-3030}:3030'
       - '${ADMIN_SOCKET_PORT:-3031}:3031'
     environment:
       REDIS_HOST: 'conduit-redis'
       REDIS_PORT: '${REDIS_PORT:-6379}'
       REDIS_KEY_PREFIX: '${REDIS_KEY_PREFIX:-}'
-      MASTER_KEY: '${CORE_MASTER_KEY:-M4ST3RK3Y}'
+      MASTER_KEY: '${CORE_MASTER_KEY:?set CORE_MASTER_KEY (openssl rand -hex 32)}'
+      GRPC_PORT: '${CORE_GRPC_PORT:-55152}'
       ADMIN_HTTP_PORT: '${ADMIN_HTTP_PORT:-3030}'
       ADMIN_SOCKET_PORT: '${ADMIN_SOCKET_PORT:-3031}'
       __DEFAULT_HOST_URL: '${ADMIN_DEFAULT_HOST_URL:-http://localhost:3030}'
       METRICS_PORT: '9091'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
     networks:
       default:
         aliases:
@@ -68,7 +78,7 @@ services:
       - '${UI_PORT:-8080}:8080'
     environment:
       CONDUIT_URL: 'http://conduit:3030'
-      MASTER_KEY: '${CORE_MASTER_KEY:-M4ST3RK3Y}'
+      MASTER_KEY: '${CORE_MASTER_KEY:?set CORE_MASTER_KEY (openssl rand -hex 32)}'
       PROMETHEUS_URL: 'http://conduit-prometheus:9090'
       LOKI_URL: 'http://conduit-loki:3100'
 
@@ -92,15 +102,15 @@ services:
       mongo-init-replica:
         condition: service_completed_successfully
         required: false
-    ports:
-      - '${DB_GRPC_PORT:-55160}:${DB_GRPC_PORT:-55160}'
+    expose:
+      - '${DB_GRPC_PORT:-55160}'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-database:${DB_GRPC_PORT:-55160}'
-      GRPC_PORT: '55160'
+      GRPC_PORT: '${DB_GRPC_PORT:-55160}'
       METRICS_PORT: '9092'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
       DB_TYPE: '${DB_TYPE:-mongodb}'
       DB_CONN_URI: '${DB_CONN_URI:-mongodb://conduit:pass@conduit-mongo:27017/conduit?authSource=admin&replicaSet=rs0}'
     networks:
@@ -119,18 +129,19 @@ services:
       - database
       - prometheus
       - loki
+    expose:
+      - '${ROUTER_GRPC_PORT:-55161}'
     ports:
-      - '${ROUTER_GRPC_PORT:-55161}:${ROUTER_GRPC_PORT:-55161}'
       - '${CLIENT_HTTP_PORT:-3000}:3000'
       - '${CLIENT_SOCKET_PORT:-3001}:3001'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-router:${ROUTER_GRPC_PORT:-55161}'
-      GRPC_PORT: '55161'
+      GRPC_PORT: '${ROUTER_GRPC_PORT:-55161}'
       __DEFAULT_HOST_URL: '${CLIENT_DEFAULT_HOST_URL:-http://localhost:3000}'
       METRICS_PORT: '9093'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
       CLIENT_HTTP_PORT: '${CLIENT_HTTP_PORT:-3000}'
       CLIENT_SOCKET_PORT: '${CLIENT_SOCKET_PORT:-3001}'
     networks:
@@ -149,15 +160,15 @@ services:
       - database
       - prometheus
       - loki
-    ports:
-      - '${AUTHN_GRPC_PORT:-55162}:${AUTHN_GRPC_PORT:-55162}'
+    expose:
+      - '${AUTHN_GRPC_PORT:-55162}'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-authentication:${AUTHN_GRPC_PORT:-55162}'
-      GRPC_PORT: '55162'
+      GRPC_PORT: '${AUTHN_GRPC_PORT:-55162}'
       METRICS_PORT: '9094'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
     networks:
       default:
         aliases:
@@ -174,15 +185,15 @@ services:
       - database
       - prometheus
       - loki
-    ports:
-      - '${AUTHZ_GRPC_PORT:-55162}:${AUTHZ_GRPC_PORT:-55169}'
+    expose:
+      - '${AUTHZ_GRPC_PORT:-55169}'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-authorization:${AUTHZ_GRPC_PORT:-55169}'
-      GRPC_PORT: '55169'
+      GRPC_PORT: '${AUTHZ_GRPC_PORT:-55169}'
       METRICS_PORT: '9191'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
     networks:
       default:
         aliases:
@@ -202,15 +213,15 @@ services:
       - router
       - prometheus
       - loki
-    ports:
-      - '${CHAT_GRPC_PORT:-55163}:${CHAT_GRPC_PORT:-55163}'
+    expose:
+      - '${CHAT_GRPC_PORT:-55163}'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-chat:${CHAT_GRPC_PORT:-55163}'
-      GRPC_PORT: '55163'
+      GRPC_PORT: '${CHAT_GRPC_PORT:-55163}'
       METRICS_PORT: '9095'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
     networks:
       default:
         aliases:
@@ -227,15 +238,15 @@ services:
       - database
       - prometheus
       - loki
-    ports:
-      - '${COMMS_GRPC_PORT:-55164}:${COMMS_GRPC_PORT:-55164}'
+    expose:
+      - '${COMMS_GRPC_PORT:-55164}'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-communications:${COMMS_GRPC_PORT:-55164}'
-      GRPC_PORT: '55164'
+      GRPC_PORT: '${COMMS_GRPC_PORT:-55164}'
       METRICS_PORT: '9096'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
     networks:
       default:
         aliases:
@@ -253,15 +264,15 @@ services:
       - database
       - prometheus
       - loki
-    ports:
-      - '${EMBEDDINGS_GRPC_PORT:-55165}:${EMBEDDINGS_GRPC_PORT:-55165}'
+    expose:
+      - '${EMBEDDINGS_GRPC_PORT:-55165}'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-embeddings:${EMBEDDINGS_GRPC_PORT:-55165}'
       GRPC_PORT: '${EMBEDDINGS_GRPC_PORT:-55165}'
       METRICS_PORT: '9192'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
     networks:
       default:
         aliases:
@@ -279,15 +290,15 @@ services:
       - router
       - prometheus
       - loki
-    ports:
-      - '${STORAGE_GRPC_PORT:-55168}:${STORAGE_GRPC_PORT:-55168}'
+    expose:
+      - '${STORAGE_GRPC_PORT:-55168}'
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-storage:${STORAGE_GRPC_PORT:-55168}'
-      GRPC_PORT: '55168'
+      GRPC_PORT: '${STORAGE_GRPC_PORT:-55168}'
       METRICS_PORT: '9190'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY}'
+      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
     networks:
       default:
         aliases:
@@ -301,14 +312,14 @@ services:
     image: 'docker.io/library/redis:7.0.2'
     restart: unless-stopped
     ports:
-      - '${REDIS_PORT:-6379}:6379'
+      - '127.0.0.1:${REDIS_PORT:-6379}:6379'
 
   mongodb:
     container_name: 'conduit-mongo'
     image: 'docker.io/library/mongo:4.4.15'
     restart: unless-stopped
     ports:
-      - '${DB_PORT:-27017}:27017'
+      - '127.0.0.1:${DB_PORT:-27017}:27017'
     environment:
       MONGO_INITDB_DATABASE: 'conduit'
       MONGO_INITDB_ROOT_USERNAME: '${DB_USER:-conduit}'
@@ -356,7 +367,7 @@ services:
     image: 'docker.io/library/postgres:14.4'
     restart: unless-stopped
     ports:
-      - '${DB_PORT:-5432}:5432'
+      - '127.0.0.1:${DB_PORT:-5432}:5432'
     environment:
       POSTGRES_DB: 'conduit'
       POSTGRES_USER: '${DB_USER:-conduit}'
@@ -377,7 +388,7 @@ services:
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
     ports:
-      - '${PROMETHEUS_PORT:-9090}:9090'
+      - '127.0.0.1:${PROMETHEUS_PORT:-9090}:9090'
     networks:
       default:
         aliases:
@@ -391,7 +402,7 @@ services:
     container_name: 'conduit-loki'
     restart: unless-stopped
     ports:
-      - '${LOKI_PORT:-3100}:3100'
+      - '127.0.0.1:${LOKI_PORT:-3100}:3100'
     networks:
       default:
         aliases:

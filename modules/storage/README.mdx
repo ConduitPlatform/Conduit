@@ -29,4 +29,4 @@ Private files are not allowed in public containers.
 |   `CONDUIT_SERVER`   | Conduit Core's address and port                      |   True   |  `0.0.0.0:55152`   |
 |     `SERVICE_URL`    | This should be where this service listens on. If behind a LB it should point to the LB's IP/DNS  |   False   |  `0.0.0.0:55190`   |
 |     `GRPC_PORT`      | The port number the gRPC server will listen to                      |  False   |  `55190`           |
-|     `GRPC_KEY`       | Specifying a secret enables gRPC signed request protection (**use across modules**) |   False  | `someRandomSecret` |
+|     `GRPC_KEY`       | Shared secret used to sign module gRPC calls (**use across modules**). Required for modules to work; startup is refused without it when `NODE_ENV=production` |   True   | `someRandomSecret` |

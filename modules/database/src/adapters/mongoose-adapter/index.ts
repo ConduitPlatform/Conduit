@@ -535,6 +535,16 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     return this.views[viewName];
   }
 
+  /**
+   * Removes a view's compiled model. The model is registered on the connection as well as
+   * on the mongoose instance, so deleting the key from `mongoose.models` alone keeps it alive.
+   */
+  releaseViewModel(viewName: string) {
+    if (this.mongoose.models[viewName]) {
+      this.mongoose.connection.deleteModel(viewName);
+    }
+  }
+
   async deleteView(viewName: string, instanceSync = false): Promise<void> {
     if (this.views[viewName]) {
       await this.views[viewName].model.collection.drop().catch((e: Error) => {
@@ -543,7 +553,8 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     }
     await this.models['Views'].deleteOne({ name: viewName });
     delete this.views[viewName];
-    delete this.mongoose.models[viewName];
+    this.forgetViewAccess(viewName);
+    this.releaseViewModel(viewName);
     if (!instanceSync) {
       this.publishViewDeletion(viewName);
     }

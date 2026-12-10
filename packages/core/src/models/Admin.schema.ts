@@ -22,6 +22,11 @@ const schema: ConduitModel = {
     required: true,
     default: false,
   },
+  passwordChangeRequired: {
+    type: TYPE.Boolean,
+    default: false,
+    required: false,
+  },
   createdAt: TYPE.Date,
   updatedAt: TYPE.Date,
 };
@@ -48,6 +53,7 @@ export class Admin extends ConduitActiveSchema<Admin> {
   updatedAt!: Date;
   hasTwoFA?: boolean;
   isSuperAdmin!: boolean;
+  passwordChangeRequired?: boolean;
 
   private constructor(database: DatabaseProvider) {
     super(database, Admin.name, schema, modelOptions, collectionName);

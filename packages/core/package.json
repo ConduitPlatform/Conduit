@@ -13,6 +13,7 @@
     "start:bundle": "node bundle/index.js",
     "lint": "eslint src",
     "test": "npx tsc -p tsconfig.test.json && node --test dist-test/admin/realtime/*.test.js",
+    "test:readiness": "npx tsc -p tsconfig.test.json && node --test dist-test/health/*.test.js",
     "prebuild": "npm run generateTypes",
     "build": "rimraf dist && tsc",
     "generateTypes": "sh build.sh",

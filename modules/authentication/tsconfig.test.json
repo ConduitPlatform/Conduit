@@ -87,7 +87,7 @@
     "src/admin/user.logic.test.ts",
     "src/admin/user.handlers.test.ts",
     "src/handlers/local.logic.test.ts",
-    "src/utils/checkUserData.test.ts",
+    "src/utils/userData.logic.test.ts",
     "src/constants/index.ts",
     "src/errors.ts",
     "src/data/disposable-email-domains.json"
