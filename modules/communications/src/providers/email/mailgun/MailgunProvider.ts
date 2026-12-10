@@ -1,5 +1,6 @@
 import { to } from 'await-to-js';
-import { createTransport, SentMessageInfo } from 'nodemailer';
+import { createTransport } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 import { Options } from 'nodemailer/lib/mailer/index.js';
 import { initialize as initializeMailgun } from './mailgun.js';
 import { MailgunConfig } from './mailgun.config.js';

@@ -3,6 +3,7 @@ export * from './DeleteEmailTemplate.js';
 export * from './EmailBuilder.js';
 export * from './EmailOptions.js';
 export * from './EmailSendTransport.js';
+export * from './SentMessageInfo.js';
 export * from './Template.js';
 export * from './TemplateDocument.js';
 export * from './TemplateOptions.js';
