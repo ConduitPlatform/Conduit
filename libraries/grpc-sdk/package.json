@@ -45,7 +45,7 @@
     "nice-grpc": "^2.1.17",
     "nice-grpc-client-middleware-retry": "^3.1.16",
     "prom-client": "^15.1.3",
-    "protobufjs": "^8.7.2",
+    "protobufjs": "^8.8.0",
     "winston": "^3.19.0",
     "winston-loki": "^6.1.7"
   },

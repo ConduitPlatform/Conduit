@@ -14,13 +14,15 @@ export function wrapGrpcFunctions(
   noAuth: boolean = false,
 ) {
   const grpcKey = process.env.GRPC_KEY;
+  const verify = grpcKey && !noAuth ? createVerifier({ key: grpcKey }) : undefined;
   const wrappedFunctions: { [name: string]: Function } = {};
   Object.keys(functions).forEach(name => {
     wrappedFunctions[name] = (call: any, callback: any) => {
       ConduitGrpcSdk.Metrics?.increment('internal_grpc_requests_total');
       postponeRestart();
-      if (grpcKey && !noAuth) {
-        const verify = createVerifier({ key: grpcKey });
+      // module-name is only trusted when derived from a verified grpc-token.
+      call.metadata.remove('module-name');
+      if (verify) {
         const grpcToken = call.metadata.get('grpc-token')[0];
         if (!grpcToken) {
           return throwError(

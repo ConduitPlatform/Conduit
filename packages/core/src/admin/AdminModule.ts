@@ -1,4 +1,4 @@
-import { isNaN, isNil } from 'lodash-es';
+import { isNaN } from 'lodash-es';
 import {
   ConduitGrpcSdk,
   ConduitRouteActions,
@@ -13,7 +13,12 @@ import {
   RegisterAdminRouteRequest_PathDefinition,
   SocketPushRequest,
 } from '../interfaces/index.js';
-import { hashPassword } from './utils/auth.js';
+import { comparePasswords, hashPassword } from './utils/auth.js';
+import {
+  ensureInitialAdmin,
+  flagDefaultAdminPassword,
+  INITIAL_ADMIN_USERNAME,
+} from './utils/initialAdmin.js';
 import AdminConfigRawSchema from './config/index.js';
 import AppConfigSchema, { Config as ConfigSchema } from './config/index.js';
 import * as middleware from './middleware/index.js';
@@ -549,28 +554,31 @@ export default class AdminModule {
     // Only handle admin-specific database operations
     this.scheduleMiddlewareApply();
     this.databaseHandled = true;
-    models.Admin.getInstance()
-      .findOne({ username: 'admin' })
-      .then(async existing => {
-        if (isNil(existing)) {
-          const hashRounds = ConfigController.getInstance().config.auth.hashRounds;
-          return hashPassword('admin', hashRounds);
-        }
-        return Promise.resolve(null);
-      })
-      .then((result: string | null) => {
-        if (!isNil(result)) {
-          return models.Admin.getInstance().create({
-            username: 'admin',
-            password: result,
-            isSuperAdmin: true,
-          });
-        }
-      })
-      .catch(e => ConduitGrpcSdk.Logger.log(e));
+    this.bootstrapAdmin().catch(e => ConduitGrpcSdk.Logger.error(e));
     this.registerAdminRoutes();
     this.highAvailability().catch(() => {
       ConduitGrpcSdk.Logger.error('Failed to recover state');
+    });
+  }
+
+  private async bootstrapAdmin() {
+    const admins = models.Admin.getInstance();
+    const logger = ConduitGrpcSdk.Logger;
+    const created = await ensureInitialAdmin({
+      countAdmins: () => admins.countDocuments({}),
+      hashPassword: password =>
+        hashPassword(password, ConfigController.getInstance().config.auth.hashRounds),
+      createAdmin: admin => admins.create(admin),
+      logger,
+    });
+    if (created) return;
+    await flagDefaultAdminPassword({
+      findDefaultAdmin: () =>
+        admins.findOne({ username: INITIAL_ADMIN_USERNAME }, { select: '+password' }),
+      comparePasswords,
+      requirePasswordChange: adminId =>
+        admins.findByIdAndUpdate(adminId, { passwordChangeRequired: true }),
+      logger,
     });
   }
 

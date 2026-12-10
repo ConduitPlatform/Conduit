@@ -5,11 +5,12 @@ import { Admin, AdminApiToken } from '../../models/index.js';
 import { verifyToken, comparePasswords } from '../utils/auth.js';
 import { isDev } from '../utils/middleware.js';
 import { ConduitRequest } from '@conduitplatform/hermes';
-import { gql } from 'graphql-tag';
 import { ConfigController } from '@conduitplatform/module-tools';
 import { realtimeTicketForbiddenOnHttp } from '../realtime/ticket.js';
 import { errors } from '../../errors.js';
 import { sendError, sendInternalError } from '../utils/errorResponse.js';
+import { graphQlRootFields } from '../utils/passwordChange.js';
+import { admitAdmin } from '../utils/admitAdmin.js';
 
 const excludedRestRoutes = ['/ready', '/live', '/login', '/config/modules'];
 const excludedGqlOperations = [
@@ -35,11 +36,12 @@ async function requestExcluded(req: ConduitRequest, configManager: any) {
     req.body.query &&
     typeof req.body.query === 'string'
   ) {
-    const operations: string[] = gql(
-      req.body.query,
-      // @ts-ignore
-    ).definitions[0].selectionSet.selections.map(sel => sel.name.value);
-    return !operations.some(op => !excludedGqlOperations.includes(op));
+    const fields = graphQlRootFields(req.body.query);
+    return (
+      !!fields &&
+      fields.length > 0 &&
+      fields.every(field => excludedGqlOperations.includes(field.name))
+    );
   }
   return false;
 }
@@ -78,14 +80,12 @@ async function handleApiToken(
           sendError(res, errors.ADMIN_TOKEN_OWNER_NOT_FOUND);
           return;
         }
+        if (!admitAdmin(admin, req, res, next)) return;
 
         // Update lastUsedAt (fire and forget)
         AdminApiToken.getInstance()
           .findByIdAndUpdate(candidate._id, { lastUsedAt: new Date() })
           .catch(() => {});
-
-        req.conduit!.admin = admin;
-        next();
         return;
       }
     }
@@ -131,8 +131,7 @@ async function handleJwtToken(
       sendError(res, errors.ADMIN_TOKEN_OWNER_NOT_FOUND);
       return;
     }
-    req.conduit!.admin = admin;
-    next();
+    admitAdmin(admin, req, res, next);
   } catch (error) {
     ConduitGrpcSdk.Logger.error(error as Error);
     sendInternalError(res);

@@ -132,27 +132,26 @@ export type LinkSource = {
 /**
  * Which account a link is for, or null (INVALID_LINK_PROOF). `sourceRealm` is the named source
  * realm id (null for the global scope), or undefined when none was named.
- *  - a proof token wins: its live entry for the named source realm (global when none was named),
- *    issued to the same client as the link request;
+ *  - a supplied proof token decides alone: its live entry for the named source realm (global
+ *    when none was named), issued to the same client as the link request; an unknown, expired or
+ *    unusable proof is null;
  *  - else an authenticated session: fully authorized, not anonymous, and whose home realm is the
  *    named source realm (any home when none was named).
  */
 export function selectLinkSource(params: {
   proof?: { entries?: unknown; expiresAt?: unknown; clientId?: unknown } | null;
+  proofSupplied?: boolean;
   clientId: string | null | undefined;
   sourceRealm: string | null | undefined;
   now: number;
   session: LinkSession | null;
 }): LinkSource | null {
   const sourceRealmId = params.sourceRealm ?? null;
-  if (params.proof) {
-    const use = decideLinkProofUse(
-      params.proof,
-      sourceRealmId,
-      params.now,
-      params.clientId,
-    );
-    if (use) return { flow: 'proof', userId: use.userId, sourceRealmId };
+  if (params.proofSupplied || params.proof) {
+    const use = params.proof
+      ? decideLinkProofUse(params.proof, sourceRealmId, params.now, params.clientId)
+      : null;
+    return use ? { flow: 'proof', userId: use.userId, sourceRealmId } : null;
   }
   const session = params.session;
   if (!session || session.anonymous || !session.authorized) return null;
