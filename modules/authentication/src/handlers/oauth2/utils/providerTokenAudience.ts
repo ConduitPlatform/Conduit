@@ -73,6 +73,11 @@ export async function assertFacebookTokenAudience(
       },
     })
     .catch(error => {
+      // Facebook answers 4xx for a token it cannot read
+      const status = error?.response?.status;
+      if (typeof status === 'number' && status >= 400 && status < 500) {
+        throw new ModuleError(errors.OAUTH_PROVIDER_AUTH_FAILED);
+      }
       throw new ModuleError(errors.OAUTH_PROVIDER_REQUEST_FAILED, error?.message);
     });
   const data = response?.data?.data;

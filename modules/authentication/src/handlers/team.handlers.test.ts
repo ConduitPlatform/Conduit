@@ -1,4 +1,4 @@
-import { beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import { ConfigController } from '@conduitplatform/module-tools';
@@ -16,7 +16,12 @@ type Rel = { subject: string; resource: string; relation: string };
 // Authorization client stub: `can` answers from `allowed`, relations live in `relations`.
 function setAuthorization(grpcSdk: { authorization?: unknown }, allowed: string[]) {
   const relations: Rel[] = [];
-  const state = { allowed: new Set(allowed), relations };
+  const state = {
+    allowed: new Set(allowed),
+    relations,
+    calls: [] as string[],
+    failCreate: false,
+  };
   grpcSdk.authorization = {
     can: async ({ actions }: { actions: string[] }) => ({
       allow: actions.every(action => state.allowed.has(action)),
@@ -50,6 +55,15 @@ function setAuthorization(grpcSdk: { authorization?: unknown }, allowed: string[
         }
       }
     },
+    deleteRelation: async ({ subject, resource, relation }: Rel) => {
+      state.calls.push('delete:' + relation);
+      for (let i = relations.length - 1; i >= 0; i--) {
+        const r = relations[i];
+        if (r.subject === subject && r.resource === resource && r.relation === relation) {
+          relations.splice(i, 1);
+        }
+      }
+    },
     createRelation: async ({
       subject,
       resource,
@@ -59,6 +73,8 @@ function setAuthorization(grpcSdk: { authorization?: unknown }, allowed: string[
       resource: string;
       relation: string;
     }) => {
+      state.calls.push('create:' + relation);
+      if (state.failCreate) throw new Error('create failed');
       relations.push({ subject, resource, relation });
     },
   };
@@ -278,6 +294,30 @@ describe('modifyMembersRoles', () => {
     );
   });
 
+  it('writes the new role before removing the old one', async () => {
+    const authz = setAuthorization(grpcSdk, ['edit', 'deleteOwners']);
+    authz.relations.push({ subject: 'User:target', resource, relation: 'member' });
+    await handler.modifyMembersRoles(
+      request('owner', { teamId: TEAM, members: ['target'], role: 'editAll' }),
+    );
+    assert.deepEqual(authz.calls, ['create:editAll', 'delete:member']);
+  });
+
+  it('keeps the current role when writing the new one fails', async () => {
+    const authz = setAuthorization(grpcSdk, ['edit', 'deleteOwners']);
+    authz.relations.push({ subject: 'User:target', resource, relation: 'member' });
+    authz.failCreate = true;
+    await assert.rejects(
+      handler.modifyMembersRoles(
+        request('owner', { teamId: TEAM, members: ['target'], role: 'editAll' }),
+      ),
+    );
+    assert.deepEqual(
+      authz.relations.map(r => r.relation),
+      ['member'],
+    );
+  });
+
   it('rejects a role outside the team relations', async () => {
     const authz = setAuthorization(grpcSdk, ['edit']);
     authz.relations.push({ subject: 'User:owner', resource, relation: 'owner' });
@@ -286,6 +326,64 @@ describe('modifyMembersRoles', () => {
         request('owner', { teamId: TEAM, members: ['target'], role: 'root' }),
       ),
       { conduitCode: 'REQUEST_INVALID' },
+    );
+  });
+});
+
+describe('addUserToTeam invitation checks', () => {
+  function storeInvite(role: string, inviter?: string) {
+    table('Token').push({
+      _id: 'tok-inv',
+      tokenType: 'TEAM_INVITE_TOKEN',
+      token: 'inv',
+      data: { teamId: TEAM, role },
+      ...(inviter ? { user: inviter } : {}),
+    });
+  }
+  const invitee = { _id: 'target' } as any;
+  // addUserToTeam is a no-op until the handler has been validated
+  const state = handler as unknown as { initialized: boolean };
+  beforeEach(() => {
+    state.initialized = true;
+  });
+  afterEach(() => {
+    state.initialized = false;
+  });
+
+  it('rejects an invitation whose stored role is not a team relation', async () => {
+    setAuthorization(grpcSdk, []);
+    storeInvite('root', 'editor');
+    await assert.rejects(handler.addUserToTeam(invitee, 'inv'), {
+      conduitCode: 'REQUEST_INVALID',
+    });
+  });
+
+  it('rejects an owner invitation issued by a user who cannot grant that role', async () => {
+    const authz = setAuthorization(grpcSdk, ['invite']);
+    storeInvite('owner', 'editor');
+    await assert.rejects(handler.addUserToTeam(invitee, 'inv'), {
+      conduitCode: 'TEAM_PERMISSION_DENIED',
+    });
+    assert.deepEqual(authz.relations, []);
+  });
+
+  it('accepts an owner invitation issued by an owner', async () => {
+    const authz = setAuthorization(grpcSdk, ['deleteOwners']);
+    storeInvite('owner', 'owner');
+    await handler.addUserToTeam(invitee, 'inv');
+    assert.deepEqual(
+      authz.relations.map(r => r.relation),
+      ['owner'],
+    );
+  });
+
+  it('accepts an owner invitation with no inviter (issued by an admin)', async () => {
+    const authz = setAuthorization(grpcSdk, []);
+    storeInvite('owner');
+    await handler.addUserToTeam(invitee, 'inv');
+    assert.deepEqual(
+      authz.relations.map(r => r.relation),
+      ['owner'],
     );
   });
 });

@@ -182,11 +182,9 @@ export class RestController extends ConduitRouter {
       } catch (err) {
         return self.handleError(res)(err as Error);
       }
-      // undeclared bodies do not contribute params on GET/DELETE
-      const ignoreBody =
-        !route.input.bodyParams &&
-        (route.input.action === ConduitRouteActions.GET ||
-          route.input.action === ConduitRouteActions.DELETE);
+      // a body the route does not declare is never validated, so it does not contribute
+      // params (handlers can still read it from bodyParams)
+      const ignoreBody = !route.input.bodyParams;
       context.params = {
         ...(ignoreBody ? {} : context.bodyParams),
         ...context.queryParams,

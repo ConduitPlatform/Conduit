@@ -151,6 +151,16 @@ describe('assertFacebookTokenAudience', () => {
     );
   });
 
+  it('treats a 4xx answer from Facebook as an authentication failure', async () => {
+    mock.method(axios, 'get', async () => {
+      throw Object.assign(new Error('bad request'), { response: { status: 400 } });
+    });
+    await assert.rejects(
+      assertFacebookTokenAudience('user-token', 'app-1', 'secret'),
+      authFailed,
+    );
+  });
+
   it('maps a request failure to a provider request error', async () => {
     mock.method(axios, 'get', async () => {
       throw new Error('boom');

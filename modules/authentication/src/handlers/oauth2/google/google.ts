@@ -30,6 +30,7 @@ export class GoogleHandlers extends OAuth2<GoogleUser, OAuth2Settings> {
   private readonly jwksClient = jwksRsa({
     jwksUri: 'https://www.googleapis.com/oauth2/v3/certs',
     cache: true,
+    rateLimit: true,
   });
 
   constructor(grpcSdk: ConduitGrpcSdk, config: { google: ProviderConfig }) {
@@ -50,6 +51,8 @@ export class GoogleHandlers extends OAuth2<GoogleUser, OAuth2Settings> {
         details.providerClientId ?? '',
         kid => this.jwksClient.getSigningKey(kid),
       );
+      // an unverified email is not used to match an account: the user is then matched
+      // by their Google id
       return {
         id: claims.sub as string,
         email: claims.email_verified === true ? (claims.email as string) : undefined,
@@ -97,7 +100,8 @@ export class GoogleHandlers extends OAuth2<GoogleUser, OAuth2Settings> {
         description: `Login/register with Google by providing a token from the client. Optional mode: "both" (default, login and register) or "signIn" (existing users only; invitation tokens still register).`,
         bodyParams: {
           id_token: ConduitString.Required,
-          access_token: ConduitString.Required,
+          // unused: identity comes from id_token (kept so existing clients stay valid)
+          access_token: ConduitString.Optional,
           expires_in: ConduitString.Optional,
           invitationToken: ConduitString.Optional,
           captchaToken: ConduitString.Optional,

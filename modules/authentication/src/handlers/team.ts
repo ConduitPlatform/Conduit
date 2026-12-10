@@ -171,6 +171,17 @@ export class TeamsHandler implements IAuthenticationStrategy {
     if (!team) {
       throw new ModuleError(errors.TEAM_NOT_FOUND);
     }
+    // invitations issued before roles were checked at creation are checked here; a
+    // user-issued owner invitation needs an inviter who can grant that role
+    assertTeamRole(inviteToken.data.role);
+    if (inviteToken.user) {
+      await assertCanGrantOwnerRole(
+        this.grpcSdk,
+        'User:' + String(inviteToken.user),
+        String(team._id),
+        inviteToken.data.role,
+      );
+    }
     // a team inside a realm: writes the realm membership (guest policy applies) first
     // (client path: an existing user is never re-homed, a new registration through an
     // invite already got the realm as home from the registration)
@@ -791,7 +802,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
     await assertCanGrantOwnerRole(this.grpcSdk, 'User:' + user._id, teamId, role);
 
     // current relations are read before any change, so a denied request writes nothing
-    const existing: { member: string; isOwner: boolean }[] = [];
+    const existing: { member: string; isOwner: boolean; relations: string[] }[] = [];
     for (const member of members) {
       const relation = await requireAuthorization(this.grpcSdk).findRelation({
         subject: 'User:' + member,
@@ -803,6 +814,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
       existing.push({
         member: String(member),
         isOwner: relation.relations.some(r => r.relation === 'owner'),
+        relations: relation.relations.map(r => r.relation),
       });
     }
     // changing an existing owner requires the permission that removing one does
@@ -818,16 +830,24 @@ export class TeamsHandler implements IAuthenticationStrategy {
     }
 
     try {
-      for (const { member } of existing) {
-        await requireAuthorization(this.grpcSdk).deleteAllRelations({
-          subject: 'User:' + member,
-          resource: 'Team:' + teamId,
-        });
-        await requireAuthorization(this.grpcSdk).createRelation({
-          subject: 'User:' + member,
-          resource: 'Team:' + teamId,
-          relation: role,
-        });
+      // the new role is written before the old ones are removed, so a failure midway
+      // never leaves a member without a role
+      for (const { member, relations } of existing) {
+        if (!relations.includes(role)) {
+          await requireAuthorization(this.grpcSdk).createRelation({
+            subject: 'User:' + member,
+            resource: 'Team:' + teamId,
+            relation: role,
+          });
+        }
+        for (const relation of relations) {
+          if (relation === role) continue;
+          await requireAuthorization(this.grpcSdk).deleteRelation({
+            subject: 'User:' + member,
+            resource: 'Team:' + teamId,
+            relation,
+          });
+        }
       }
     } finally {
       // roles are token claims: drop the cached ones (also after a partial failure)
