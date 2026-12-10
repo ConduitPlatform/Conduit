@@ -32,10 +32,7 @@ import {
   parseEmbeddingJobData,
   type EmbeddingJobData,
 } from './utils/embeddingJobs.js';
-import {
-  assertGrpcKeyRequirement,
-  callerModuleName,
-} from './utils/productionSecurity.js';
+import { callerModuleName } from './utils/productionSecurity.js';
 import {
   normalizeEmbeddingsConfig,
   resolveProviderModelName,
@@ -116,7 +113,6 @@ export default class EmbeddingsModule extends ManagedModule<Config> {
   }
 
   async onServerStart() {
-    assertGrpcKeyRequirement(process.env);
     await this.awaitPeersFromManifest();
     this.database = this.grpcSdk.database!;
     await this.registerSchemas();
@@ -127,7 +123,6 @@ export default class EmbeddingsModule extends ManagedModule<Config> {
   }
 
   async preConfig(config: Config) {
-    assertGrpcKeyRequirement(process.env);
     return normalizeEmbeddingsConfig(config);
   }
 

@@ -1,11 +1,9 @@
 import { NextFunction, Response } from 'express';
-import { isNil } from 'lodash-es';
-// Removed ConduitCommons import - now using configManager directly
 import { isDev } from '../utils/middleware.js';
 import { ConduitRequest, isSocketHandshake } from '@conduitplatform/hermes';
-import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import { errors } from '../../errors.js';
 import { sendError } from '../utils/errorResponse.js';
+import { isValidMasterKey } from '../utils/masterKey.js';
 
 export function getAdminMiddleware(configManager: any) {
   return async function adminMiddleware(
@@ -40,17 +38,7 @@ export function getAdminMiddleware(configManager: any) {
     ) {
       return next();
     }
-    const masterKey = req.headers.masterkey;
-    if (
-      (!process.env.MASTER_KEY || process.env.MASTER_KEY.length === 0) &&
-      (!process.env.masterkey || process.env.masterkey.length === 0)
-    ) {
-      ConduitGrpcSdk.Logger.warn(
-        '!Security issue!: Master key not set, defaulting to insecure string',
-      );
-    }
-    const master = process.env.MASTER_KEY ?? 'M4ST3RK3Y';
-    if (isNil(masterKey) || masterKey !== master)
+    if (!isValidMasterKey(req.headers.masterkey, process.env.MASTER_KEY))
       return sendError(res, errors.ADMIN_MASTER_KEY_INVALID);
     next();
   };

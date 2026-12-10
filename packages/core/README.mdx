@@ -33,8 +33,8 @@ to find out more about Conduit's internals.
 |  `ADMIN_HTTP_PORT`  | Port to be used by admin REST and GrahpQL APIs             |  False   |    `3030`   |
 | `ADMIN_SOCKET_PORT` | Port to be used by admin WebSockets API                    |  False   |    `3030`   |
 |     `GRPC_PORT`      | The port number the gRPC server will listen to                      |  False   |  `55190`           |
-|    `MASTER_KEY`     | Master Secret                                              |  False   | `M4ST3RK3Y` |
-|     `GRPC_KEY`      | Specifying a secret enables gRPC signed request protection |  False   | `someRandomSecret` |
+|    `MASTER_KEY`     | Master Secret (generate with `openssl rand -hex 32`)       |   True   | `3f9c...e1a7` |
+|     `GRPC_KEY`      | Shared secret modules use to identify themselves over gRPC (**use across modules**). Modules cannot register without it; startup is refused without it when `NODE_ENV=production` |   True   | `someRandomSecret` |
 | `SERVICE_MONITOR_INTERVAL_MS` | Service discovery monitor interval in ms (default: 30000) |  False   | `5000` |
 | `SERVICE_RECONN_RETRIES` | Reconnection attempts before removal of offline services (default: 5) |  False   | `5` |
 | `SERVICE_RECONN_INIT_MS` | Initial delay for linear backoff reconnection to offline services in ms (default: 250) | False | `125` |

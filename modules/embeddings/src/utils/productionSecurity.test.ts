@@ -1,20 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { assertGrpcKeyRequirement } from './productionSecurity.js';
+import { Metadata } from '@grpc/grpc-js';
+import { callerModuleName } from './productionSecurity.js';
 
-describe('production GRPC_KEY requirement', () => {
-  it('requires GRPC_KEY when NODE_ENV is production', () => {
-    assert.throws(
-      () => assertGrpcKeyRequirement({ NODE_ENV: 'production' }),
-      /GRPC_KEY is required/,
-    );
-    assert.doesNotThrow(() =>
-      assertGrpcKeyRequirement({ NODE_ENV: 'production', GRPC_KEY: 'secret' }),
-    );
+describe('callerModuleName', () => {
+  it('returns the module-name metadata value', () => {
+    const metadata = new Metadata();
+    metadata.set('module-name', 'database');
+    assert.equal(callerModuleName(metadata), 'database');
   });
 
-  it('does not require GRPC_KEY outside production', () => {
-    assert.doesNotThrow(() => assertGrpcKeyRequirement({ NODE_ENV: 'test' }));
-    assert.doesNotThrow(() => assertGrpcKeyRequirement({ NODE_ENV: 'development' }));
+  it('returns undefined when module-name is absent', () => {
+    assert.equal(callerModuleName(new Metadata()), undefined);
+    assert.equal(callerModuleName(undefined), undefined);
   });
 });

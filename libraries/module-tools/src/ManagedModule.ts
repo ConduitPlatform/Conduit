@@ -11,6 +11,7 @@ import {
   SetConfigResponse,
 } from '@conduitplatform/grpc-sdk';
 import {
+  assertGrpcKeyConfigured,
   initializeSdk,
   merge,
   parseBusJson,
@@ -73,6 +74,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
   }
 
   async start() {
+    assertGrpcKeyConfigured();
     await this.grpcSdk.initialize();
     this.initialize(this.serviceAddress, this.servicePort);
     try {

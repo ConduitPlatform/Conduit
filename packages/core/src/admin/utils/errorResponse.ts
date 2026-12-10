@@ -1,6 +1,6 @@
 import type { Response } from 'express';
 import { toErrorResponse } from '@conduitplatform/hermes';
-import { ModuleErrorDefinition } from '@conduitplatform/grpc-sdk';
+import type { ModuleErrorDefinition } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
 
 /** Answers an express-level admin middleware failure with the standard error body. */

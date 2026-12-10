@@ -8,6 +8,14 @@ version is more flexible and scalable.
 The standalone version is using pm2 to spin up the services in a single container. While the microservices version is
 using docker-compose to spin up the services in separate containers.
 
+Both versions require `CORE_MASTER_KEY` and `GRPC_KEY` to be set in `docker/.env` (or exported) before starting.
+Generate each one with `openssl rand -hex 32`. `GRPC_KEY` is needed in every environment for modules to identify
+themselves to core; startup is refused without it when `NODE_ENV=production` (the default in the images).
+On first start, core creates an `admin` user with a random password that is printed once to its container logs
+(`docker logs conduit`, and Loki when it is deployed); you will be asked to change it on first login.
+Module gRPC ports are internal to the compose network and are not published to the host. Redis, the database,
+Prometheus and Loki are published on `127.0.0.1` only.
+
 ## Standalone
 
 To run the standalone version:
@@ -27,7 +35,7 @@ To run the microservices version:
 3. `docker-compose up` or `docker-compose up -d` to run in detached mode.
 
 - Open the admin panel in your browser at [http://localhost:8080](http://localhost:8080)
-- Open the router in your browser at [http://localhost:8081](http://localhost:8081)
+- The client API (router) is available at [http://localhost:3000](http://localhost:3000)
 - You can inject `--profile {profile_name}` command on compose to configure more services
   (`mongodb` / `postgres` for the database engine, `embeddings` for the embeddings module).
   Embeddings stays omitted until you pass `--profile embeddings` **and** export a

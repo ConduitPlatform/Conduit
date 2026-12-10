@@ -8,6 +8,7 @@ import {
   type FindOneOptions,
 } from '@conduitplatform/grpc-sdk';
 import {
+  ConduitBoolean,
   ConduitString,
   ConfigController,
   ModuleError,
@@ -34,6 +35,7 @@ export function getLoginRoute() {
     },
     new ConduitRouteReturnDefinition('Login', {
       token: ConduitString.Required,
+      passwordChangeRequired: ConduitBoolean.Required,
     }),
     async (req: ConduitRouteParameters) => {
       const { username, password } = req.params!;
@@ -52,6 +54,7 @@ export function getLoginRoute() {
       if (!passwordsMatch) {
         throw new ModuleError(errors.INVALID_ADMIN_CREDENTIALS);
       }
+      const passwordChangeRequired = admin.passwordChangeRequired === true;
       if (admin.hasTwoFA) {
         const secret = await AdminTwoFactorSecret.getInstance().findOne(
           { adminId: admin._id },
@@ -66,7 +69,7 @@ export function getLoginRoute() {
           tokenSecret,
           60,
         );
-        return { token };
+        return { token, passwordChangeRequired };
       }
       const authConfig = ConfigController.getInstance().config.auth;
       const { tokenSecret, tokenExpirationTime } = authConfig;
@@ -75,7 +78,7 @@ export function getLoginRoute() {
         tokenSecret,
         tokenExpirationTime,
       );
-      return { token };
+      return { token, passwordChangeRequired };
     },
   );
 }

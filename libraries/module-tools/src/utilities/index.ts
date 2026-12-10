@@ -10,3 +10,4 @@ export * from './accessTokenVerifier.js';
 export * from './accessTokenVerifier.logic.js';
 export * from './busMessage.js';
 export * from './authErrors.js';
+export * from './grpcKey.js';
