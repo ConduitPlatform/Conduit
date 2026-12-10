@@ -7,7 +7,7 @@ import {
 import { Template } from '../interfaces/Template.js';
 import { EmailBuilderClass } from './EmailBuilderClass.js';
 import { Indexable } from '@conduitplatform/grpc-sdk';
-import { SentMessageInfo } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 
 export abstract class EmailProviderClass {
   _transport?: Mail;
@@ -32,7 +32,7 @@ export abstract class EmailProviderClass {
 
   abstract getMessageId(info: SentMessageInfo): string | undefined;
 
-  sendEmail(mailOptions: Mail.Options) {
+  sendEmail(mailOptions: Mail.Options): Promise<SentMessageInfo> | undefined {
     return this._transport?.sendMail(mailOptions);
   }
 }

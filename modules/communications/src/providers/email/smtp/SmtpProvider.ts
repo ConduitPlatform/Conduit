@@ -1,6 +1,7 @@
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../../errors.js';
-import { createTransport, SentMessageInfo } from 'nodemailer';
+import { createTransport } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 import { Options } from 'nodemailer/lib/mailer/index.js';
 import {
   DeleteEmailTemplate,

@@ -1,6 +1,7 @@
 import { EmailProviderClass } from '../models/EmailProviderClass.js';
 import { SendGridConfig } from './sendgrid.config.js';
-import { createTransport, SentMessageInfo } from 'nodemailer';
+import { createTransport } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 import { Client } from '@sendgrid/client';
 import { initialize as initializeSendgrid } from './sendgrid.js';
 import { SendgridMailBuilder } from './sendgridMailBuilder.js';

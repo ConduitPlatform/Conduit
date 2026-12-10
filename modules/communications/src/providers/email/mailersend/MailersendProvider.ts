@@ -1,7 +1,8 @@
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../../errors.js';
 import { MailersendConfig } from './mailersend.config.js';
-import { createTransport, SentMessageInfo } from 'nodemailer';
+import { createTransport } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 import { EmailParams, MailerSend, Recipient, Sender } from 'mailersend';
 import Mail, { Options } from 'nodemailer/lib/mailer/index.js';
 import { Indexable } from '@conduitplatform/grpc-sdk';

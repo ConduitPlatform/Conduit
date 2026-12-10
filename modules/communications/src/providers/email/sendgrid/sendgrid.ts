@@ -1,5 +1,6 @@
 import { Client } from '@sendgrid/client';
-import type { SentMessageInfo, Transport } from 'nodemailer';
+import type { Transport } from 'nodemailer';
+import type { SentMessageInfo } from '../interfaces/index.js';
 import { SendGridConfig } from './sendgrid.config.js';
 
 type SendgridMailMessage = Parameters<Transport<SentMessageInfo>['send']>[0];
