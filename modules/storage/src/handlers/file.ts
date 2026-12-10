@@ -14,6 +14,7 @@ import {
   _updateFile,
   _updateFileUploadUrl,
   applyCdnHost,
+  assertValidFileName,
   normalizeFolderPath,
   resolvePublicFileAccessUrl,
   sanitizeFileForResponse,
@@ -70,6 +71,7 @@ export class FileHandlers {
     request: ParsedRouterRequest['request'],
     file?: File,
     container?: string,
+    scope?: string,
   ) {
     const userId = resolveUserId(request);
     if (!userId) {
@@ -79,18 +81,7 @@ export class FileHandlers {
       return;
     }
 
-    const scope = resolveScope(request);
     if (action === 'create') {
-      if (scope) {
-        const allowed = await this.grpcSdk.authorization?.can({
-          subject: `User:${userId}`,
-          actions: ['edit'],
-          resource: scope,
-        });
-        if (!allowed || !allowed.allow) {
-          throw new ModuleError(errors.SCOPE_CREATE_FILE_DENIED);
-        }
-      }
       if (container && !isDefaultContainer(container)) {
         const containerDoc = await _StorageContainer.getInstance().findOne({
           name: container,
@@ -147,9 +138,10 @@ export class FileHandlers {
       throw new ModuleError(errors.FILE_ACCESS_NOT_PUBLIC);
     }
     const usedContainer = await this.resolveClientContainer(container);
-    await this.fileAccessCheck('create', call.request, undefined, usedContainer);
+    const scope = await this.verifiedScope(call.request, userId);
+    await this.fileAccessCheck('create', call.request, undefined, usedContainer, scope);
     const folder = resolveClientFolder(call.request.params.folder, userId);
-    await this.prepareClientFolder(call, usedContainer, folder, isPublic);
+    await this.prepareClientFolder(call, usedContainer, folder, isPublic, scope);
     const validatedName = await validateName(name, folder, usedContainer);
     try {
       const file = await storeNewFile(this.storageProvider, {
@@ -161,10 +153,7 @@ export class FileHandlers {
         isPublic,
         mimeType,
       });
-      await createFileRelations(this.grpcSdk, file, {
-        scope: resolveScope(call.request),
-        userId,
-      });
+      await createFileRelations(this.grpcSdk, file, { scope, userId });
       return file;
     } catch (e) {
       rethrowGrpcOrInternal(e);
@@ -178,9 +167,10 @@ export class FileHandlers {
       throw new ModuleError(errors.FILE_ACCESS_NOT_PUBLIC);
     }
     const usedContainer = await this.resolveClientContainer(container);
-    await this.fileAccessCheck('create', call.request, undefined, usedContainer);
+    const scope = await this.verifiedScope(call.request, userId);
+    await this.fileAccessCheck('create', call.request, undefined, usedContainer, scope);
     const folder = resolveClientFolder(call.request.params.folder, userId);
-    await this.prepareClientFolder(call, usedContainer, folder, isPublic);
+    await this.prepareClientFolder(call, usedContainer, folder, isPublic, scope);
     const validatedName = await validateName(name, folder, usedContainer);
     try {
       const { file, url } = await _createFileUploadUrl(this.storageProvider, {
@@ -192,10 +182,7 @@ export class FileHandlers {
         size,
         mimeType,
       });
-      await createFileRelations(this.grpcSdk, file, {
-        scope: resolveScope(call.request),
-        userId,
-      });
+      await createFileRelations(this.grpcSdk, file, { scope, userId });
       return { file, url };
     } catch (e) {
       rethrowGrpcOrInternal(e);
@@ -208,10 +195,16 @@ export class FileHandlers {
     if (isNil(found)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
+    const userId = resolveUserId(call.request);
+    if (!userId) {
+      throw new ModuleError(errors.FILE_ACCESS_NOT_PUBLIC);
+    }
     await this.fileAccessCheck('edit', call.request, found);
+    const scope = await this.verifiedScope(call.request, userId);
     const { name, folder, container } = await this.validateFilenameAndContainer(
       call,
       found,
+      scope,
     );
     try {
       const result = await _updateFileUploadUrl(this.storageProvider, found, {
@@ -222,9 +215,7 @@ export class FileHandlers {
         mimeType: mimeType ?? found.mimeType,
         size,
       });
-      await updateFileRelations(this.grpcSdk, found, result.file, {
-        scope: resolveScope(call.request),
-      });
+      await updateFileRelations(this.grpcSdk, found, result.file, { scope });
       return result;
     } catch (e) {
       rethrowGrpcOrInternal(e);
@@ -237,10 +228,16 @@ export class FileHandlers {
     if (isNil(found)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
+    const userId = resolveUserId(call.request);
+    if (!userId) {
+      throw new ModuleError(errors.FILE_ACCESS_NOT_PUBLIC);
+    }
     await this.fileAccessCheck('edit', call.request, found);
+    const scope = await this.verifiedScope(call.request, userId);
     const { name, folder, container } = await this.validateFilenameAndContainer(
       call,
       found,
+      scope,
     );
     try {
       const updated = (await _updateFile(this.storageProvider, found, {
@@ -251,9 +248,7 @@ export class FileHandlers {
         data: Buffer.from(data, 'base64'),
         mimeType: mimeType ?? found.mimeType,
       })) as File;
-      await updateFileRelations(this.grpcSdk, found, updated, {
-        scope: resolveScope(call.request),
-      });
+      await updateFileRelations(this.grpcSdk, found, updated, { scope });
       return updated;
     } catch (e) {
       rethrowGrpcOrInternal(e);
@@ -359,13 +354,33 @@ export class FileHandlers {
     return name;
   }
 
+  private async verifiedScope(
+    request: ParsedRouterRequest['request'],
+    userId: string,
+  ): Promise<string | undefined> {
+    const scope = resolveScope(request);
+    if (!scope || !isAuthzEnabled()) {
+      return undefined;
+    }
+    const allowed = await this.grpcSdk.authorization?.can({
+      subject: `User:${userId}`,
+      actions: ['edit'],
+      resource: scope,
+    });
+    if (!allowed || !allowed.allow) {
+      throw new ModuleError(errors.SCOPE_CREATE_FILE_DENIED);
+    }
+    return scope;
+  }
+
   private async prepareClientFolder(
     call: ParsedRouterRequest,
     container: string,
     folder: string,
     isPublic?: boolean,
+    scope?: string,
   ) {
-    const subject = actorSubject(call.request);
+    const subject = actorSubject(call.request, scope);
     if (folder !== '/') {
       const userId = resolveUserId(call.request);
       if (!userId) {
@@ -382,17 +397,24 @@ export class FileHandlers {
     });
   }
 
-  private async validateFilenameAndContainer(call: ParsedRouterRequest, file: File) {
+  private async validateFilenameAndContainer(
+    call: ParsedRouterRequest,
+    file: File,
+    scope?: string,
+  ) {
     const { name, folder, container } = call.request.params;
+    if (!isNil(name)) {
+      assertValidFileName(name);
+    }
     const newName = name ?? file.name;
     const newContainer = container ?? file.container;
     if (newContainer !== file.container) {
       await this.resolveClientContainer(newContainer);
-      await this.fileAccessCheck('create', call.request, undefined, newContainer);
+      await this.fileAccessCheck('create', call.request, undefined, newContainer, scope);
     }
     const newFolder = isNil(folder) ? file.folder : normalizeFolderPath(folder);
     if (newFolder !== file.folder) {
-      await this.prepareClientFolder(call, newContainer, newFolder, file.isPublic);
+      await this.prepareClientFolder(call, newContainer, newFolder, file.isPublic, scope);
     }
     const isDataUpdate =
       newName === file.name &&

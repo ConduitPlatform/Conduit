@@ -53,6 +53,18 @@ export const errors = defineErrors({
     message: 'Folder name may not be empty',
     description: 'The folder name resolves to the root path. Provide a non-empty name.',
   },
+  INVALID_FOLDER_PATH: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid folder path',
+    description:
+      'Folder paths may not contain ".." segments, backslashes or NUL bytes, and may start with at most one "/".',
+  },
+  INVALID_FILE_NAME: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid file name',
+    description:
+      'File names may not contain "/", backslashes or NUL bytes, and may not be "." or "..".',
+  },
   PRIVATE_FILE_IN_PUBLIC_CONTAINER: {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'Files in public containers must be public',

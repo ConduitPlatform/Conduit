@@ -46,9 +46,31 @@ export async function getAwsAccountId(config: StorageConfig) {
   return userId;
 }
 
+function hasUnsafePathChars(value: string): boolean {
+  return value.includes('\\') || value.includes('\0');
+}
+
+function hasParentSegment(value: string): boolean {
+  return value.split('/').includes('..');
+}
+
 export function normalizeFolderPath(folderPath?: string) {
   if (!folderPath || folderPath.trim() === '' || folderPath.trim() === '/') return '/';
-  return `${path.normalize(folderPath.trim()).replace(/^\/|\/$/g, '')}/`;
+  const trimmed = folderPath.trim();
+  if (hasUnsafePathChars(trimmed) || hasParentSegment(trimmed) || /^\/\//.test(trimmed)) {
+    throw new ModuleError(errors.INVALID_FOLDER_PATH);
+  }
+  const normalized = `${path.normalize(trimmed).replace(/^\/|\/$/g, '')}/`;
+  if (normalized.startsWith('/') || hasParentSegment(normalized)) {
+    throw new ModuleError(errors.INVALID_FOLDER_PATH);
+  }
+  return normalized;
+}
+
+export function assertValidFileName(name: string) {
+  if (name.includes('/') || hasUnsafePathChars(name) || name === '.' || name === '..') {
+    throw new ModuleError(errors.INVALID_FILE_NAME);
+  }
 }
 
 export function getNestedPaths(inputPath: string): string[] {
@@ -354,6 +376,7 @@ export async function validateName(
   if (!name) {
     return randomUUID();
   }
+  assertValidFileName(name);
   const config = ConfigController.getInstance().config;
   const extension = path.extname(name);
   const escapedExtension = extension.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
