@@ -238,32 +238,24 @@ describe('selectLinkSource', () => {
     }
   });
 
-  it('refuses a proof from another client, but a session of the client still stands', () => {
-    assert.equal(
-      selectLinkSource({
-        proof: linkProof('client-1'),
-        clientId: 'client-2',
-        sourceRealm: 'r-acme',
-        now: LINK_NOW,
-        session: null,
-      }),
-      null,
-    );
-    assert.deepEqual(
-      selectLinkSource({
-        proof: linkProof('client-1'),
-        clientId: 'client-2',
-        sourceRealm: 'r-acme',
-        now: LINK_NOW,
-        session: acmeSession,
-      }),
-      { flow: 'session', userId: 'session-user', sourceRealmId: 'r-acme' },
-    );
+  it('refuses a proof issued to a different client', () => {
+    for (const session of [null, acmeSession]) {
+      assert.equal(
+        selectLinkSource({
+          proof: linkProof('client-1'),
+          clientId: 'client-2',
+          sourceRealm: 'r-acme',
+          now: LINK_NOW,
+          session,
+        }),
+        null,
+      );
+    }
   });
 
-  it('falls back to the session when the proof has expired', () => {
+  it('refuses an expired proof', () => {
     const expired = LINK_NOW + 10 * 60 * 1000;
-    assert.deepEqual(
+    assert.equal(
       selectLinkSource({
         proof: linkProof(),
         clientId: 'client-1',
@@ -271,7 +263,21 @@ describe('selectLinkSource', () => {
         now: expired,
         session: acmeSession,
       }),
-      { flow: 'session', userId: 'session-user', sourceRealmId: 'r-acme' },
+      null,
+    );
+  });
+
+  it('refuses a supplied proof token that was not found', () => {
+    assert.equal(
+      selectLinkSource({
+        proof: null,
+        proofSupplied: true,
+        clientId: 'client-1',
+        sourceRealm: 'r-acme',
+        now: LINK_NOW,
+        session: acmeSession,
+      }),
+      null,
     );
   });
 
