@@ -15,6 +15,7 @@ import AppConfigSchema from './config/index.js';
 import CoreConfigSchema from './config/config.js';
 import { ServerWritableStream } from '@grpc/grpc-js';
 import ConfigManager from './ConfigManager.js';
+import { retryUntilSuccess } from './utils/retryUntilSuccess.js';
 import convict from 'convict';
 import { fileURLToPath } from 'node:url';
 
@@ -121,10 +122,23 @@ export class GrpcServer {
     this._initialized = true;
     this.serviceHealthState = HealthCheckStatus.SERVING;
 
+    // The database can be registered (e.g. recovered from Redis state) before its
+    // address resolves. A failed attempt must not be final: until initializeModels
+    // succeeds, the first config sync never runs and every module config call waits
+    // out the waitForDbSync timeout.
     this._grpcSdk
       .waitForExistence('database')
-      .then(async () => {
-        await this.configManager.initializeModels();
+      .then(() =>
+        retryUntilSuccess(() => this.configManager.initializeModels(), {
+          onRetry: (attempt, err, delayMs) => {
+            const reason = err instanceof Error ? err.message : String(err);
+            ConduitGrpcSdk.Logger.warn(
+              `Database model initialization failed (attempt ${attempt}), retrying in ${delayMs}ms: ${reason}`,
+            );
+          },
+        }),
+      )
+      .then(() => {
         this.adminModule.handleDatabase();
       })
       .catch(err => {
