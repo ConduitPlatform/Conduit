@@ -182,8 +182,11 @@ export class RestController extends ConduitRouter {
       } catch (err) {
         return self.handleError(res)(err as Error);
       }
+      // a body the route does not declare is never validated, so it does not contribute
+      // params (handlers can still read it from bodyParams)
+      const ignoreBody = !route.input.bodyParams;
       context.params = {
-        ...context.bodyParams,
+        ...(ignoreBody ? {} : context.bodyParams),
         ...context.queryParams,
         ...context.urlParams,
       };
