@@ -37,7 +37,7 @@ sh <(curl -s https://getconduit.dev/bootstrap)
 Once your deployment is ready, your web browser will automatically redirect you to your administration dashboard.<br />
 Depending on your environment, it may take a few seconds for the page to become responsive.
 
-Default Credentials: `admin`/`admin`.<br />
+Initial Credentials: username `admin`, with a random password printed once to the core container logs (`docker logs conduit`). You will be asked to change it on first login.<br />
 Once logged-in, you may check out your APIs' generated route documentation through the `Swagger` and `GraphQL` elements.
 
 <p align="center"><a href="https://getconduit.dev/docs/cli">Find out more regarding Conduit's CLI</a></p>

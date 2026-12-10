@@ -48,6 +48,12 @@ export const errors = defineErrors({
     message: 'Authentication required',
     description: 'The request must be made by an authenticated admin',
   },
+  ADMIN_PASSWORD_CHANGE_REQUIRED: {
+    grpcCode: status.PERMISSION_DENIED,
+    message: 'Password change required',
+    description:
+      'The admin must change their password via change-password before continuing',
+  },
 
   // Admin login and two-factor authentication
   USERNAME_AND_PASSWORD_REQUIRED: {
@@ -106,6 +112,11 @@ export const errors = defineErrors({
     grpcCode: status.INVALID_ARGUMENT,
     message: 'Incorrect Password',
     description: 'The old password does not match the current one',
+  },
+  NEW_PASSWORD_SAME_AS_OLD: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'New password must differ from the old one',
+    description: 'Choose a new password that is different from the current one',
   },
   API_TOKEN_NOT_FOUND: {
     grpcCode: status.NOT_FOUND,

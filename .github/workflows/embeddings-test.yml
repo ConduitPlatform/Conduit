@@ -104,6 +104,7 @@ jobs:
       - name: Render compose with embeddings profile
         working-directory: docker
         env:
+          CORE_MASTER_KEY: ci-nonempty-master-key
           GRPC_KEY: ci-nonempty-grpc-key
         run: |
           docker compose --profile mongodb --profile embeddings config --services > /tmp/compose-embeddings-services.txt
@@ -114,6 +115,9 @@ jobs:
 
       - name: Render compose without embeddings profile
         working-directory: docker
+        env:
+          CORE_MASTER_KEY: ci-nonempty-master-key
+          GRPC_KEY: ci-nonempty-grpc-key
         run: |
           docker compose --profile mongodb config --services > /tmp/compose-default-services.txt
           if grep -qx 'embeddings' /tmp/compose-default-services.txt; then
