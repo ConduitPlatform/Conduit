@@ -20,7 +20,7 @@ import type { ConduitPeersManifest } from './utilities/conduitPeers.js';
 import { convictConfigParser } from './utilities/convictConfigParser.js';
 import { reconcileStoredModuleConfig } from './utilities/reconcileModuleConfig.js';
 import { restoreRedactedSecrets } from './utilities/redactSensitiveConfig.js';
-import { peerTransitionsToFire, type PeerEdge } from './utilities/peerTransitions.js';
+import { mergePeerEdges, replayPeerEvents } from './utilities/peerTransitions.js';
 import { RoutingManager } from './routing/index.js';
 import { RoutingController } from './routing/RoutingController.js';
 
@@ -208,27 +208,41 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     const watch = manifest?.peers?.watch;
     if (!watch?.length) return;
     this.validateDeclaredPeerNames(watch.map(w => w.module));
-    const edgeByModule: Record<string, PeerEdge> = {};
-    for (const entry of watch) edgeByModule[entry.module] = entry.edge ?? 'rising';
-    // watch both edges so a peer going down is recorded; otherwise a rising-only peer
-    // stays "up" in _lastPeerBatchStates and its later restarts never fire
-    const specs = watch.map(entry => ({ module: entry.module, edge: 'both' as const }));
-    const dispose = this.grpcSdk.watchPeers(
-      specs,
-      statuses => {
-        const { fire, next } = peerTransitionsToFire(
-          this._lastPeerBatchStates,
-          statuses,
-          edgeByModule,
-        );
-        this._lastPeerBatchStates = next;
-        for (const [mod, s] of fire) {
-          this.onDeclaredPeerConnectionUpdate(mod, s);
-        }
-      },
-      { debounceMs: 100, syncInitialState: true },
+    const edgeByModule = mergePeerEdges(watch);
+    // Watch both edges and replay every event in order: a rising-only peer must be
+    // recorded as down before its next rise can fire, and a down/up pair that lands
+    // inside one debounce window must not collapse into "still up".
+    const pending: [string, boolean][] = [];
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      timer = null;
+      const { fire, next } = replayPeerEvents(
+        this._lastPeerBatchStates,
+        pending.splice(0),
+        edgeByModule,
+      );
+      this._lastPeerBatchStates = next;
+      for (const [mod, s] of fire) {
+        this.onDeclaredPeerConnectionUpdate(mod, s);
+      }
+    };
+    const disposers = Object.keys(edgeByModule).map(mod =>
+      this.grpcSdk.watchPeer(
+        mod,
+        serving => {
+          pending.push([mod, serving]);
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(flush, 100);
+        },
+        { edge: 'both', syncInitialState: true },
+      ),
     );
-    this._declaredPeerWatchDisposers.push(dispose);
+    this._declaredPeerWatchDisposers.push(() => {
+      for (const d of disposers) d();
+      if (timer) clearTimeout(timer);
+      timer = null;
+      pending.length = 0;
+    });
   }
 
   protected disposeDeclaredPeerWatches(): void {

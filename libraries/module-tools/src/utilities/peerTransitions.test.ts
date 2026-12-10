@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { peerTransitionsToFire, type PeerEdge } from './peerTransitions.ts';
+import {
+  mergePeerEdges,
+  peerTransitionsToFire,
+  replayPeerEvents,
+  type PeerEdge,
+} from './peerTransitions.ts';
 
 function run(
   batches: Record<string, boolean>[],
@@ -57,5 +62,48 @@ describe('peerTransitionsToFire', () => {
       ['authorization', true],
       ['email', true],
     ]);
+  });
+});
+
+describe('replayPeerEvents', () => {
+  it('fires a rising peer again when it goes down and up in one flush', () => {
+    const { fire, next } = replayPeerEvents(
+      { authorization: true },
+      [
+        ['authorization', false],
+        ['authorization', true],
+      ],
+      { authorization: 'rising' },
+    );
+    assert.deepEqual(fire, [['authorization', true]]);
+    assert.deepEqual(next, { authorization: true });
+  });
+
+  it('ignores repeated events that do not change state', () => {
+    const { fire } = replayPeerEvents(
+      {},
+      [
+        ['router', true],
+        ['router', true],
+      ],
+      { router: 'rising' },
+    );
+    assert.deepEqual(fire, [['router', true]]);
+  });
+});
+
+describe('mergePeerEdges', () => {
+  it('defaults to rising', () => {
+    assert.deepEqual(mergePeerEdges([{ module: 'router' }]), { router: 'rising' });
+  });
+
+  it('watches both edges when a peer is listed with different edges', () => {
+    const edges = mergePeerEdges([
+      { module: 'authentication', edge: 'rising' },
+      { module: 'authentication', edge: 'falling' },
+      { module: 'router', edge: 'rising' },
+      { module: 'router', edge: 'rising' },
+    ]);
+    assert.deepEqual(edges, { authentication: 'both', router: 'rising' });
   });
 });
