@@ -107,16 +107,27 @@ export class EventBus {
 
     let inFlight = this._subscribeInFlight.get(channelName);
     if (!inFlight) {
-      inFlight = new Promise<void>((resolve, reject) => {
-        this._clientSubscriber.subscribe(this.redisChannel(channelName), err => {
-          if (err) {
-            reject(err);
+      const redisSubscribe = () =>
+        new Promise<void>((resolve, reject) => {
+          // every subscriber left while we waited for the connection
+          if (this._shuttingDown || !this._channelCallbacks.has(channelName)) {
+            resolve();
             return;
           }
-          this._redisSubscribedChannels.add(channelName);
-          resolve();
+          this._clientSubscriber.subscribe(this.redisChannel(channelName), err => {
+            if (err) {
+              reject(err);
+              return;
+            }
+            this._redisSubscribedChannels.add(channelName);
+            resolve();
+          });
         });
-      }).finally(() => {
+      inFlight = (
+        this.subscriberReady()
+          ? redisSubscribe()
+          : this.waitForSubscriber().then(redisSubscribe)
+      ).finally(() => {
         this._subscribeInFlight.delete(channelName);
       });
       this._subscribeInFlight.set(channelName, inFlight);
@@ -140,6 +151,33 @@ export class EventBus {
       .catch((err: Error) => {
         getLogger().error(`EventBus publish failed for ${channelName}: ${err.message}`);
       });
+  }
+
+  /**
+   * ioredis writes SUBSCRIBE while the connection is still in the handshake
+   * ('connect') because the command carries the 'loading' flag. The ready check
+   * then sends INFO on a connection already in subscriber mode, which fails.
+   * SUBSCRIBE must wait for 'ready'; ioredis resubscribes by itself on reconnects.
+   */
+  private subscriberReady(): boolean {
+    const status = (this._clientSubscriber as { status?: string }).status;
+    return status === undefined || status === 'ready';
+  }
+
+  private waitForSubscriber(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const client = this._clientSubscriber;
+      const onReady = () => {
+        client.off('end', onEnd);
+        resolve();
+      };
+      const onEnd = () => {
+        client.off('ready', onReady);
+        reject(new Error('Redis subscriber connection closed'));
+      };
+      client.once('ready', onReady);
+      client.once('end', onEnd);
+    });
   }
 
   private redisChannel(channelName: string): string {

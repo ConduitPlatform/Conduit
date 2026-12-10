@@ -40,6 +40,25 @@ class FakeRedis {
 
   quit() {}
 
+  status?: string;
+  once(event: string, listener: Listener) {
+    const wrapped: Listener = (...args) => {
+      this.off(event, wrapped);
+      listener(...args);
+    };
+    this.on(event, wrapped);
+  }
+
+  off(event: string, listener: Listener) {
+    this.handlers[event] = (this.handlers[event] ?? []).filter(l => l !== listener);
+  }
+
+  emit(event: string) {
+    for (const listener of [...(this.handlers[event] ?? [])]) {
+      listener('', '');
+    }
+  }
+
   emitMessage(channel: string, message: string) {
     for (const listener of this.handlers.message ?? []) {
       listener(channel, message);
@@ -61,6 +80,29 @@ function createBus() {
 }
 
 describe('EventBus', () => {
+  it('waits for the subscriber to be ready before sending SUBSCRIBE', async () => {
+    const { bus, sub } = createBus();
+    sub.status = 'connect';
+    const ack = bus.subscribeAck('router:config:update', () => {});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sub.subscribed.size, 0);
+    sub.status = 'ready';
+    sub.emit('ready');
+    await ack;
+    assert.deepEqual([...sub.subscribed], ['router:config:update']);
+  });
+
+  it('skips SUBSCRIBE when every subscriber left before ready', async () => {
+    const { bus, sub } = createBus();
+    sub.status = 'connect';
+    const ack = bus.subscribeAck('router:config:update', () => {}, 'sub-a');
+    bus.unsubscribe('sub-a');
+    sub.status = 'ready';
+    sub.emit('ready');
+    await ack;
+    assert.equal(sub.subscribed.size, 0);
+  });
+
   it('fires once after deactivate/reactivate on the same channel', () => {
     const { bus, sub } = createBus();
     let count = 0;
