@@ -1,7 +1,8 @@
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../../errors.js';
 import { randomUUID } from 'crypto';
-import { createTransport, SentMessageInfo } from 'nodemailer';
+import { createTransport } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 import Mail, { Options } from 'nodemailer/lib/mailer/index.js';
 import { ConduitGrpcSdk, Indexable } from '@conduitplatform/grpc-sdk';
 import {
@@ -20,11 +21,9 @@ function formatRecipients(to: Mail.Options['to']): string {
   if (!to) return '';
   if (typeof to === 'string') return to;
   if (Array.isArray(to)) {
-    return to
-      .map(recipient => (typeof recipient === 'string' ? recipient : recipient.address))
-      .join(', ');
+    return to.map(recipient => formatRecipients(recipient)).join(', ');
   }
-  return to.address;
+  return to.address ?? '';
 }
 
 export class MockEmailProvider extends EmailProviderClass {

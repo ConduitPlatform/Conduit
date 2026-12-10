@@ -1,5 +1,5 @@
 import Mail from 'nodemailer/lib/mailer/index.js';
-import { SentMessageInfo } from 'nodemailer';
+import { SentMessageInfo } from './interfaces/index.js';
 import { MailgunConfig } from './mailgun/mailgun.config.js';
 import { isEmpty, isNil } from 'lodash-es';
 import { MandrillConfig } from './mandrill/mandrill.config.js';

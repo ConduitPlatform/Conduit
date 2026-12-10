@@ -1,4 +1,5 @@
-import { createTransport, SentMessageInfo } from 'nodemailer';
+import { createTransport } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 import { EmailProviderClass } from '../models/EmailProviderClass.js';
 import { MandrillConfig } from './mandrill.config.js';
 import { Template } from '../interfaces/Template.js';

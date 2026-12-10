@@ -1,4 +1,5 @@
-import { createTransport, SentMessageInfo } from 'nodemailer';
+import { createTransport } from 'nodemailer';
+import { SentMessageInfo } from '../interfaces/index.js';
 import { AmazonSesConfig } from './amazonSes.config.js';
 import { Options } from 'nodemailer/lib/mailer/index.js';
 import { AmazonSesBuilder } from './amazonSesBuilder.js';
