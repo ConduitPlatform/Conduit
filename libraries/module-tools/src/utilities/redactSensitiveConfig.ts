@@ -1,5 +1,11 @@
 const WELL_KNOWN_SECRET_KEYS =
-  /^(apiKey|api_key|password|secret|privateKey|private_key)$/i;
+  /(secret|password|passphrase|private_?key|api_?key|access_?key|account_?key|signing_?key|auth_?token|credential|connection_?string|token$)/i;
+
+const NON_SECRET_KEY_SUFFIX = /(Id|ID|Url|URL|Uri|URI|Endpoint|Region)$/;
+
+function isSecretKeyName(key: string) {
+  return WELL_KNOWN_SECRET_KEYS.test(key) && !NON_SECRET_KEY_SUFFIX.test(key);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -36,16 +42,19 @@ export function containsRedactedMarker(value: unknown): boolean {
 }
 
 export function redactSensitiveConfig<T>(config: T, schema?: unknown): T {
+  if (Array.isArray(config)) {
+    return config.map(item => redactSensitiveConfig(item, schema)) as T;
+  }
   if (!isRecord(config)) return config;
-  const redacted = Array.isArray(config) ? [...config] : { ...config };
+  const redacted = { ...config };
   const node = unwrapSchema(schema);
   for (const [key, value] of Object.entries(redacted as Record<string, unknown>)) {
     const childSchema = isRecord(node) ? node[key] : undefined;
-    if (isSensitiveLeaf(childSchema) || WELL_KNOWN_SECRET_KEYS.test(key)) {
+    if (isSensitiveLeaf(childSchema) || isSecretKeyName(key)) {
       if (typeof value === 'string' && value.length > 0) {
         (redacted as Record<string, unknown>)[key] = REDACTED_MARKER;
+        continue;
       }
-      continue;
     }
     if (isRecord(value) || Array.isArray(value)) {
       (redacted as Record<string, unknown>)[key] = redactSensitiveConfig(
@@ -69,7 +78,7 @@ export function restoreRedactedSecrets<T>(incoming: T, current: T, schema?: unkn
   for (const [key, value] of Object.entries(restored)) {
     const childSchema = isRecord(node) ? node[key] : undefined;
     const currentValue = current[key];
-    if (isSensitiveLeaf(childSchema) || WELL_KNOWN_SECRET_KEYS.test(key)) {
+    if (isSensitiveLeaf(childSchema) || isSecretKeyName(key)) {
       if (
         value === REDACTED_MARKER &&
         typeof currentValue === 'string' &&
@@ -77,8 +86,8 @@ export function restoreRedactedSecrets<T>(incoming: T, current: T, schema?: unkn
         currentValue !== REDACTED_MARKER
       ) {
         restored[key] = currentValue;
+        continue;
       }
-      continue;
     }
     if (
       (isRecord(value) || Array.isArray(value)) &&

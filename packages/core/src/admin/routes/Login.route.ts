@@ -1,7 +1,14 @@
 import { Admin, AdminTwoFactorSecret } from '../../models/index.js';
 import { isNil } from 'lodash-es';
-import { comparePasswords, signToken } from '../utils/auth.js';
+import { randomBytes } from 'node:crypto';
 import {
+  adminTokenClaims,
+  comparePasswords,
+  hashPassword,
+  signToken,
+} from '../utils/auth.js';
+import {
+  ConduitGrpcSdk,
   ConduitRouteActions,
   ConduitRouteParameters,
   ConduitRouteReturnDefinition,
@@ -15,13 +22,29 @@ import {
 } from '@conduitplatform/module-tools';
 import { ConduitRoute } from '@conduitplatform/hermes';
 import { errors } from '../../errors.js';
+import {
+  getThrottleStore,
+  loginFailureKey,
+  registerAttempt,
+} from '../utils/loginThrottle.js';
 
-export function getLoginRoute() {
+// compared against for unknown usernames so the response time is the same
+let dummyPasswordHash: Promise<string> | undefined;
+function getDummyPasswordHash() {
+  dummyPasswordHash ??= hashPassword(
+    randomBytes(24).toString('base64url'),
+    ConfigController.getInstance().config.auth.hashRounds,
+  );
+  return dummyPasswordHash;
+}
+
+export function getLoginRoute(grpcSdk: ConduitGrpcSdk) {
   return new ConduitRoute(
     {
       path: '/login',
       action: ConduitRouteActions.POST,
       mcp: false,
+      rateLimit: { maxRequests: 10, resetInterval: 60 },
       description: `Login endpoint for admin users.`,
       bodyParams: {
         username: ConduitString.Required,
@@ -31,6 +54,7 @@ export function getLoginRoute() {
         errors.USERNAME_AND_PASSWORD_REQUIRED,
         errors.INVALID_ADMIN_CREDENTIALS,
         errors.ADMIN_TWO_FA_NOT_CONFIGURED,
+        errors.ADMIN_LOGIN_THROTTLED,
       ],
     },
     new ConduitRouteReturnDefinition('Login', {
@@ -43,17 +67,22 @@ export function getLoginRoute() {
         throw new ModuleError(errors.USERNAME_AND_PASSWORD_REQUIRED);
       }
 
+      const store = getThrottleStore(grpcSdk);
+      const failKey = loginFailureKey(String(username), req.clientIp);
+      await registerAttempt(store, failKey);
+
       const admin = await Admin.getInstance().findOne(
         { username },
         { select: '+password' },
       );
-      if (isNil(admin)) {
+      const passwordsMatch = await comparePasswords(
+        password,
+        isNil(admin) ? await getDummyPasswordHash() : admin.password,
+      );
+      if (isNil(admin) || !passwordsMatch) {
         throw new ModuleError(errors.INVALID_ADMIN_CREDENTIALS);
       }
-      const passwordsMatch = await comparePasswords(password, admin.password);
-      if (!passwordsMatch) {
-        throw new ModuleError(errors.INVALID_ADMIN_CREDENTIALS);
-      }
+      await store.del(failKey);
       const passwordChangeRequired = admin.passwordChangeRequired === true;
       if (admin.hasTwoFA) {
         const secret = await AdminTwoFactorSecret.getInstance().findOne(
@@ -65,7 +94,7 @@ export function getLoginRoute() {
         const authConfig = ConfigController.getInstance().config.auth;
         const { tokenSecret } = authConfig;
         const token = signToken(
-          { id: admin._id.toString(), twoFaRequired: true },
+          { ...adminTokenClaims(admin), twoFaRequired: true },
           tokenSecret,
           60,
         );
@@ -73,11 +102,7 @@ export function getLoginRoute() {
       }
       const authConfig = ConfigController.getInstance().config.auth;
       const { tokenSecret, tokenExpirationTime } = authConfig;
-      const token = signToken(
-        { id: admin._id.toString() },
-        tokenSecret,
-        tokenExpirationTime,
-      );
+      const token = signToken(adminTokenClaims(admin), tokenSecret, tokenExpirationTime);
       return { token, passwordChangeRequired };
     },
   );

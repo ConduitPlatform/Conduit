@@ -18,8 +18,8 @@ keyfile is generated on first start into the `mongo-keyfile` volume.
 Both versions also require `CORE_MASTER_KEY` and `GRPC_KEY` to be set in `docker/.env` (or exported) before starting.
 Generate each one with `openssl rand -hex 32`. `GRPC_KEY` is needed in every environment for modules to identify
 themselves to core; startup is refused without it when `NODE_ENV=production` (the default in the images).
-On first start, core creates an `admin` user with a random password that is printed once to its container logs
-(`docker logs conduit`, and Loki when it is deployed); you will be asked to change it on first login.
+On first start, core creates an `admin` user with a random password that is printed once to its container stdout
+(`docker logs conduit`) and not to the application log; you will be asked to change it on first login.
 Module gRPC ports are internal to the compose network and are not published to the host. Redis, the database,
 Prometheus and Loki are published on `127.0.0.1` only.
 

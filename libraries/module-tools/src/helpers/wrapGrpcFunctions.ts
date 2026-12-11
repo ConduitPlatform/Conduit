@@ -6,7 +6,10 @@ import { hasDebugInfo, toGrpcStatus } from './toGrpcStatus.js';
 interface JWT {
   moduleName: string;
   iat: number;
+  exp?: number;
 }
+
+const warnedNonExpiringCallers = new Set<string>();
 
 export function wrapGrpcFunctions(
   functions: { [name: string]: Function },
@@ -14,7 +17,10 @@ export function wrapGrpcFunctions(
   noAuth: boolean = false,
 ) {
   const grpcKey = process.env.GRPC_KEY;
-  const verify = grpcKey && !noAuth ? createVerifier({ key: grpcKey }) : undefined;
+  const verify =
+    grpcKey && !noAuth
+      ? createVerifier({ key: grpcKey, clockTolerance: 30_000 })
+      : undefined;
   const wrappedFunctions: { [name: string]: Function } = {};
   Object.keys(functions).forEach(name => {
     wrappedFunctions[name] = (call: any, callback: any) => {
@@ -22,6 +28,14 @@ export function wrapGrpcFunctions(
       postponeRestart();
       // module-name is only trusted when derived from a verified grpc-token.
       call.metadata.remove('module-name');
+      if (!grpcKey && !noAuth) {
+        return throwError(
+          callback,
+          'GRPC_KEY is not configured',
+          status.PERMISSION_DENIED,
+          call,
+        );
+      }
       if (verify) {
         const grpcToken = call.metadata.get('grpc-token')[0];
         if (!grpcToken) {
@@ -34,6 +48,17 @@ export function wrapGrpcFunctions(
         }
         try {
           const jwt: JWT = verify(grpcToken);
+          if (jwt.exp === undefined) {
+            if (process.env.GRPC_REQUIRE_TOKEN_EXPIRY === 'true') {
+              throw new Error('gRPC protection token has no expiry');
+            }
+            if (!warnedNonExpiringCallers.has(jwt.moduleName)) {
+              warnedNonExpiringCallers.add(jwt.moduleName);
+              ConduitGrpcSdk.Logger.warn(
+                `Module '${jwt.moduleName}' sent a gRPC token without an expiry. Upgrade it, then set GRPC_REQUIRE_TOKEN_EXPIRY=true to reject such tokens`,
+              );
+            }
+          }
           call.metadata.set('module-name', jwt.moduleName);
         } catch {
           return throwError(

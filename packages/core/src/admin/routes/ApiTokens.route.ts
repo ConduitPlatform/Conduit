@@ -1,8 +1,11 @@
 import crypto from 'crypto';
 import { AdminApiToken } from '../../models/index.js';
-import { hashPassword } from '../utils/auth.js';
+import { hashPassword, requireReauthentication } from '../utils/auth.js';
+import { getThrottleStore } from '../utils/loginThrottle.js';
+import { resolveApiTokenExpiry } from '../utils/apiTokenExpiry.js';
 import { ConduitRoute } from '@conduitplatform/hermes';
 import {
+  ConduitGrpcSdk,
   ConduitRouteActions,
   ConduitRouteParameters,
   ConduitRouteReturnDefinition,
@@ -29,7 +32,7 @@ function generateRandomToken(bytes: number = 32): string {
  * Creates a new API token for the authenticated admin.
  * The plaintext token is only returned once during creation.
  */
-export function createApiTokenRoute() {
+export function createApiTokenRoute(grpcSdk: ConduitGrpcSdk) {
   return new ConduitRoute(
     {
       path: '/api-tokens',
@@ -39,7 +42,15 @@ export function createApiTokenRoute() {
       bodyParams: {
         name: ConduitString.Required,
         expiresInDays: ConduitNumber.Optional,
+        password: ConduitString.Optional,
+        code: ConduitString.Optional,
       },
+      errors: [
+        errors.ADMIN_REAUTH_FAILED,
+        errors.ADMIN_REAUTH_NOT_ALLOWED_FOR_API_TOKEN,
+        errors.API_TOKEN_EXPIRY_TOO_LONG,
+        errors.ADMIN_LOGIN_THROTTLED,
+      ],
     },
     new ConduitRouteReturnDefinition('CreateApiToken', {
       id: ConduitString.Required,
@@ -50,16 +61,19 @@ export function createApiTokenRoute() {
     }),
     async (req: ConduitRouteParameters) => {
       const admin = req.context!.admin;
-      const { name, expiresInDays } = req.params!;
+      const { name, expiresInDays, password, code } = req.params!;
+      const expiresAt = resolveApiTokenExpiry(expiresInDays);
+      await requireReauthentication(
+        getThrottleStore(grpcSdk),
+        req.context as any,
+        { password, code },
+        req.clientIp,
+      );
 
       // Generate token: cdt_<random-base64url>
       const rawToken = `cdt_${generateRandomToken(32)}`;
       const hashedToken = await hashPassword(rawToken);
       const tokenPrefix = rawToken.substring(0, 12); // "cdt_xxxxxxxx"
-
-      const expiresAt = expiresInDays
-        ? new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000)
-        : undefined;
 
       const apiToken = await AdminApiToken.getInstance().create({
         name,

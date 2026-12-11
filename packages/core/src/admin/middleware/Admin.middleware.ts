@@ -1,6 +1,6 @@
-import { NextFunction, Response } from 'express';
+import type { NextFunction, Response } from 'express';
 import { isDev } from '../utils/middleware.js';
-import { ConduitRequest, isSocketHandshake } from '@conduitplatform/hermes';
+import { type ConduitRequest, isSocketHandshake } from '@conduitplatform/hermes';
 import { errors } from '../../errors.js';
 import { sendError } from '../utils/errorResponse.js';
 import { isValidMasterKey } from '../utils/masterKey.js';
@@ -12,8 +12,8 @@ export function getAdminMiddleware(configManager: any) {
     next: NextFunction,
   ) {
     // Excluded routes
-    const graphQlCheck =
-      req.originalUrl.indexOf('/graphql') === 0 && req.method === 'GET';
+    // GraphQL explorer page only: a query string would execute an operation
+    const graphQlCheck = req.method === 'GET' && req.originalUrl === '/graphql';
     if (
       (req.originalUrl.indexOf('/swagger') === 0 ||
         req.originalUrl.indexOf('/reference') === 0 ||

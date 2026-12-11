@@ -37,4 +37,13 @@ describe('admin master key', () => {
     assert.throws(() => assertMasterKeyConfigured({ masterkey: key }), message);
     assert.doesNotThrow(() => assertMasterKeyConfigured({ MASTER_KEY: key }));
   });
+
+  it('rejects the historical default key in any letter case', () => {
+    for (const value of ['M4ST3RK3Y', 'm4st3rk3y', ' M4st3rK3y ']) {
+      assert.throws(
+        () => assertMasterKeyConfigured({ MASTER_KEY: value }),
+        /well-known default/,
+      );
+    }
+  });
 });

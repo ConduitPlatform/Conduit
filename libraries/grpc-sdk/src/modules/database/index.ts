@@ -238,15 +238,15 @@ export class DatabaseProvider
   }
 
   deleteOne<T>(schemaName: string, query: Query<T>, options?: AuthzOptions) {
-    return this.client!.deleteOne(queryRequest(schemaName, query, options)).then(res =>
-      JSON.parse(res.result),
-    );
+    return this.client!.deleteOne(
+      queryRequest(schemaName, query, options, 'writeFilter'),
+    ).then(res => JSON.parse(res.result));
   }
 
   deleteMany<T>(schemaName: string, query: Query<T>, options?: AuthzOptions) {
-    return this.client!.deleteMany(queryRequest(schemaName, query, options)).then(res =>
-      JSON.parse(res.result),
-    );
+    return this.client!.deleteMany(
+      queryRequest(schemaName, query, options, 'writeFilter'),
+    ).then(res => JSON.parse(res.result));
   }
 
   countDocuments<T>(
@@ -254,9 +254,9 @@ export class DatabaseProvider
     query: Query<T>,
     options?: CountDocumentsOptions,
   ): Promise<number> {
-    return this.client!.countDocuments(queryRequest(schemaName, query, options)).then(
-      res => JSON.parse(res.result),
-    );
+    return this.client!.countDocuments(
+      queryRequest(schemaName, query, options, 'readFilter'),
+    ).then(res => JSON.parse(res.result));
   }
 
   /** Whether the connected database can run transactions (SQL, or MongoDB with a replica set). */

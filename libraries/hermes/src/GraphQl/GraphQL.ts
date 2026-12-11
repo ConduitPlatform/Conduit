@@ -79,6 +79,7 @@ export class GraphQLController extends ConduitRouter {
     const server = new ApolloServer({
       typeDefs: this.typeDefs,
       resolvers: this.resolvers,
+      persistedQueries: false,
       //todo look into
       // @ts-ignore
       plugins: [cookiePlugin],
@@ -90,7 +91,16 @@ export class GraphQLController extends ConduitRouter {
           const context = (req as any).conduit || {};
           const headers = req.headers;
           const cookies = req.cookies || {};
-          return { context, headers, cookies, setCookie: [], removeCookie: [], res };
+          const remoteAddress = req.socket?.remoteAddress;
+          return {
+            context,
+            headers,
+            remoteAddress,
+            cookies,
+            setCookie: [],
+            removeCookie: [],
+            res,
+          };
         },
       });
       if (prevServer && prevServer !== server) {
@@ -374,7 +384,7 @@ export class GraphQLController extends ConduitRouter {
       args = self.shouldPopulate(args, info);
       context.path = route.input.path;
       let hashKey: string;
-      const ip = extractClientIp(context.headers);
+      const ip = extractClientIp(context.headers, context.remoteAddress);
       return self
         .preHandle(route.input, context, ip)
         .then(() => {
@@ -472,7 +482,7 @@ export class GraphQLController extends ConduitRouter {
     ) => {
       args = self.shouldPopulate(args, info);
       context.path = route.input.path;
-      const ip = extractClientIp(context.headers);
+      const ip = extractClientIp(context.headers, context.remoteAddress);
       return self
         .preHandle(route.input, context, ip)
         .then(() => {

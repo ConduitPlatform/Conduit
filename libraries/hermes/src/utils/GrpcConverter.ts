@@ -11,6 +11,7 @@ import {
   ConduitRouteParameters,
   ConduitRouteReturnDefinition,
   Indexable,
+  refreshGrpcToken,
 } from '@conduitplatform/grpc-sdk';
 import {
   ConduitMiddleware,
@@ -88,16 +89,20 @@ function createHandlers(
 ) {
   const finalRoutes: (ConduitRoute | ConduitMiddleware | ConduitSocket)[] = [];
 
+  const createMetadata = () => {
+    const metadata = new Metadata();
+    const token = refreshGrpcToken(grpcToken);
+    if (token) {
+      metadata.add('grpc-token', token);
+    }
+    return metadata;
+  };
   routes.forEach(r => {
     let route;
-    const metadata = new Metadata();
-    if (grpcToken) {
-      metadata.add('grpc-token', grpcToken);
-    }
     if (instanceOfSocketProtoDescription(r)) {
-      route = createHandlerForSocket(r, client, metadata, moduleName);
+      route = createHandlerForSocket(r, client, createMetadata, moduleName);
     } else {
-      route = createHandlerForRoute(r as RouteT, client, metadata, moduleName);
+      route = createHandlerForRoute(r as RouteT, client, createMetadata, moduleName);
     }
 
     if (route != undefined) {
@@ -111,7 +116,7 @@ function createHandlers(
 function createHandlerForRoute(
   route: { options: Indexable; returns?: Indexable; grpcFunction: string },
   client: any,
-  metadata: Metadata,
+  createMetadata: () => Metadata,
   moduleName?: string,
 ) {
   const handler = (req: ConduitRouteParameters) => {
@@ -129,12 +134,16 @@ function createHandlerForRoute(
       rawBody: req.rawBody ?? Buffer.alloc(0),
     };
     return new Promise((resolve, reject) => {
-      client.route(request, metadata, (err: Error, result: Indexable | string) => {
-        if (err) {
-          return reject(err);
-        }
-        resolve(result);
-      });
+      client.route(
+        request,
+        createMetadata(),
+        (err: Error, result: Indexable | string) => {
+          if (err) {
+            return reject(err);
+          }
+          resolve(result);
+        },
+      );
     });
   };
 
@@ -161,12 +170,10 @@ function createHandlerForRoute(
 
   // Skip module prefix for 'communications' to maintain backward compatibility
   if (moduleName && moduleName !== 'communications') {
-    if (
-      !(
-        options.path.startsWith(`/${moduleName}/`) ||
-        options.path.startsWith(`/hook/${moduleName}/`)
-      )
-    ) {
+    if (!(
+      options.path.startsWith(`/${moduleName}/`) ||
+      options.path.startsWith(`/hook/${moduleName}/`)
+    )) {
       if (
         options.path.startsWith(`/hook`) &&
         !options.path.startsWith(`/hook/${moduleName}/`)
@@ -192,7 +199,7 @@ function createHandlerForRoute(
 function createHandlerForSocket(
   socket: SocketProtoDescription,
   client: Indexable,
-  metadata: Metadata,
+  createMetadata: () => Metadata,
   moduleName?: string,
 ) {
   const eventHandlers = new Map<string, ConduitSocketEvent>();
@@ -210,7 +217,7 @@ function createHandlerForSocket(
       return new Promise<EventResponse | JoinRoomResponse>((resolve, reject) => {
         client.socketRoute(
           request,
-          metadata,
+          createMetadata(),
           (
             err: { code: number; message: string },
             result: EventResponse | JoinRoomResponse,

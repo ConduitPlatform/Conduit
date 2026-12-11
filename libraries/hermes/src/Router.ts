@@ -35,7 +35,7 @@ export abstract class ConduitRouter {
   }
 
   createRouter() {
-    this._expressRouter = Router();
+    this._expressRouter = Router({ caseSensitive: true });
   }
 
   shutDown() {
@@ -219,6 +219,7 @@ export abstract class ConduitRouter {
     ip?: string,
   ): Promise<void> {
     if (ip) {
+      params.clientIp = ip;
       await this.checkRouteRateLimit(route, ip);
     }
     await this.checkMiddlewares(params, route.middlewares);

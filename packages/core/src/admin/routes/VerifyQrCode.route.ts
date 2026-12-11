@@ -1,4 +1,5 @@
 import {
+  ConduitGrpcSdk,
   ConduitRouteActions,
   ConduitRouteParameters,
   ConduitRouteReturnDefinition,
@@ -7,11 +8,12 @@ import {
 import { isEmpty, isNil } from 'lodash-es';
 import { ConduitRoute } from '@conduitplatform/hermes';
 import { Admin, AdminTwoFactorSecret } from '../../models/index.js';
-import { verifyTwoFactorToken } from '../utils/auth.js';
+import { verifyTotpForSecret } from '../utils/auth.js';
+import { getThrottleStore } from '../utils/loginThrottle.js';
 import { ConduitString, ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
 
-export function verifyQrCodeRoute() {
+export function verifyQrCodeRoute(grpcSdk: ConduitGrpcSdk) {
   return new ConduitRoute(
     {
       path: '/verify-qr-code',
@@ -24,6 +26,7 @@ export function verifyQrCodeRoute() {
         errors.ADMIN_AUTHENTICATION_REQUIRED,
         errors.ADMIN_TWO_FA_NOT_CONFIGURED,
         errors.ADMIN_TWO_FA_CODE_INVALID,
+        errors.ADMIN_LOGIN_THROTTLED,
       ],
     },
     new ConduitRouteReturnDefinition('VerifyQRCodeResponse', {
@@ -48,10 +51,13 @@ export function verifyQrCodeRoute() {
       );
       if (isNil(secret)) throw new ModuleError(errors.ADMIN_TWO_FA_NOT_CONFIGURED);
 
-      const verification = verifyTwoFactorToken(secret.secret, code, 1);
-      if (isNil(verification)) {
-        throw new ModuleError(errors.ADMIN_TWO_FA_CODE_INVALID);
-      }
+      await verifyTotpForSecret(
+        getThrottleStore(grpcSdk),
+        admin._id,
+        secret.secret,
+        code,
+        req.clientIp,
+      );
 
       await Admin.getInstance().findByIdAndUpdate(admin._id, {
         hasTwoFA: true,

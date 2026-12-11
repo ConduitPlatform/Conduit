@@ -3,6 +3,7 @@ export default {
     tokenSecret: {
       type: 'String',
       default: '', // to be generated in set config
+      sensitive: true,
     },
     hashRounds: {
       type: 'Number',

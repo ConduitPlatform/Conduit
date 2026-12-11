@@ -55,6 +55,7 @@ export function changeUsersPasswordRoute() {
 
       await Admin.getInstance().findByIdAndUpdate(admin._id, {
         password: await hash(newPassword, hashRounds ?? 11),
+        tokenVersion: (admin.tokenVersion ?? 0) + 1,
       });
 
       return { message: 'OK' };

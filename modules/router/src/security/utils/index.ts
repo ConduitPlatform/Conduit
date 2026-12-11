@@ -1,6 +1,7 @@
 import { Request } from 'express';
 import bcrypt from 'bcrypt';
 import { PlatformTypesEnum } from '@conduitplatform/grpc-sdk';
+import { domainMatches, secretMatchesDigest } from '../clientValidation.logic.js';
 
 export async function validateClient(
   req: Request,
@@ -11,22 +12,15 @@ export async function validateClient(
   },
   fromRedis: boolean,
 ) {
-  let match;
   if (client.platform === PlatformTypesEnum.WEB && client.domain) {
-    if (client.domain === '*') return true;
-    const isRegex = client.domain.includes('*');
     const sendDomain = req.get('origin') ?? req.hostname;
-    if (isRegex) {
-      const [_, regex] = client.domain.split('*.');
-      match = sendDomain.endsWith(regex); // check if the regex matches with the hostname
-    } else {
-      match = client.domain === sendDomain;
-    }
-    return match;
+    return domainMatches(client.domain, sendDomain);
   }
-  const clientsecret: string = req.headers.clientsecret as string;
+  const clientsecret = req.headers.clientsecret;
+  if (typeof clientsecret !== 'string') return false;
   if (fromRedis) {
-    return clientsecret === client.clientSecret;
+    // cached entries hold a sha256 digest of the secret
+    return secretMatchesDigest(clientsecret, client.clientSecret);
   }
   return await bcrypt.compare(clientsecret, client.clientSecret);
 }

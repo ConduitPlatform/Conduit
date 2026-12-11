@@ -214,6 +214,7 @@ export class MCPController extends ConduitRouter {
       headers,
       context,
       authenticated: Boolean(context.admin),
+      remoteAddress: req.socket?.remoteAddress,
     };
   }
 

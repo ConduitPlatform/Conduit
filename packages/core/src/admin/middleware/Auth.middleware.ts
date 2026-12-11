@@ -1,16 +1,17 @@
-import { NextFunction, Response } from 'express';
+import type { NextFunction, Response } from 'express';
 import { isNil } from 'lodash-es';
 import { ConduitGrpcSdk, type FindManyOptions } from '@conduitplatform/grpc-sdk';
 import { Admin, AdminApiToken } from '../../models/index.js';
-import { verifyToken, comparePasswords } from '../utils/auth.js';
+import { verifyToken, comparePasswords, hasCurrentTokenVersion } from '../utils/auth.js';
 import { isDev } from '../utils/middleware.js';
-import { ConduitRequest } from '@conduitplatform/hermes';
+import type { ConduitRequest } from '@conduitplatform/hermes';
 import { ConfigController } from '@conduitplatform/module-tools';
 import { realtimeTicketForbiddenOnHttp } from '../realtime/ticket.js';
 import { errors } from '../../errors.js';
 import { sendError, sendInternalError } from '../utils/errorResponse.js';
 import { graphQlRootFields } from '../utils/passwordChange.js';
 import { admitAdmin } from '../utils/admitAdmin.js';
+import { graphQlQueryOf, isGraphQlPath } from '../utils/graphqlRequest.js';
 
 const excludedRestRoutes = ['/ready', '/live', '/login', '/config/modules'];
 const excludedGqlOperations = [
@@ -24,19 +25,17 @@ const excludedGqlOperations = [
 
 async function requestExcluded(req: ConduitRequest, configManager: any) {
   if (await isDev(configManager)) {
-    if (req.originalUrl.indexOf('/graphql') === 0 && req.method === 'GET') return true;
+    if (req.method === 'GET' && req.originalUrl === '/graphql') return true;
     if (req.originalUrl.indexOf('/swagger') === 0) return true;
     if (req.originalUrl.indexOf('/reference') === 0) return true;
   }
   // REST
   if (excludedRestRoutes.includes(req.path)) return true;
   // GraphQL
-  if (
-    req.originalUrl.startsWith('/graphql') &&
-    req.body.query &&
-    typeof req.body.query === 'string'
-  ) {
-    const fields = graphQlRootFields(req.body.query);
+  if (isGraphQlPath(req.originalUrl)) {
+    const query = graphQlQueryOf(req);
+    if (query === null) return false;
+    const fields = graphQlRootFields(query);
     return (
       !!fields &&
       fields.length > 0 &&
@@ -80,7 +79,7 @@ async function handleApiToken(
           sendError(res, errors.ADMIN_TOKEN_OWNER_NOT_FOUND);
           return;
         }
-        if (!admitAdmin(admin, req, res, next)) return;
+        if (!admitAdmin(admin, req, res, next, 'apiToken')) return;
 
         // Update lastUsedAt (fire and forget)
         AdminApiToken.getInstance()
@@ -131,7 +130,11 @@ async function handleJwtToken(
       sendError(res, errors.ADMIN_TOKEN_OWNER_NOT_FOUND);
       return;
     }
-    admitAdmin(admin, req, res, next);
+    if (!hasCurrentTokenVersion(decoded, admin)) {
+      sendError(res, errors.ADMIN_TOKEN_INVALID);
+      return;
+    }
+    admitAdmin(admin, req, res, next, 'jwt');
   } catch (error) {
     ConduitGrpcSdk.Logger.error(error as Error);
     sendInternalError(res);

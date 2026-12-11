@@ -14,12 +14,14 @@ export function admitAdmin(
   req: ConduitRequest,
   res: Response,
   next: NextFunction,
+  authMethod: 'jwt' | 'apiToken',
 ): boolean {
   if (admin.passwordChangeRequired === true && !isAllowedDuringPasswordChange(req)) {
     sendError(res, errors.ADMIN_PASSWORD_CHANGE_REQUIRED);
     return false;
   }
   req.conduit!.admin = admin;
+  req.conduit!.adminAuthMethod = authMethod;
   next();
   return true;
 }

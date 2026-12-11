@@ -1,4 +1,13 @@
+const handshakeRequests = new WeakSet<object>();
+
+export function markSocketHandshake(req: object) {
+  handshakeRequests.add(req);
+}
+
 export function isSocketHandshake(req: { url?: string; originalUrl?: string }): boolean {
+  if (!handshakeRequests.has(req)) {
+    return false;
+  }
   const raw = req.url ?? req.originalUrl ?? '';
   if (!raw) {
     return false;

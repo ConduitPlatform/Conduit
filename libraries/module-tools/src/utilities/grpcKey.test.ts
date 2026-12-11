@@ -25,8 +25,11 @@ describe('assertGrpcKeyConfigured', () => {
     );
   });
 
-  it('passes outside production without GRPC_KEY', () => {
-    assert.doesNotThrow(() => assertGrpcKeyConfigured({ NODE_ENV: 'development' }));
-    assert.doesNotThrow(() => assertGrpcKeyConfigured({}));
+  it('throws outside production when GRPC_KEY is missing', () => {
+    assert.throws(
+      () => assertGrpcKeyConfigured({ NODE_ENV: 'development' }),
+      /GRPC_KEY must be set/,
+    );
+    assert.throws(() => assertGrpcKeyConfigured({}), /GRPC_KEY must be set/);
   });
 });

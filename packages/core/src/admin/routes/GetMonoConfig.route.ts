@@ -5,6 +5,7 @@ import {
 } from '@conduitplatform/grpc-sdk';
 import { ConduitJson, redactSensitiveConfig } from '@conduitplatform/module-tools';
 import { ConduitRoute } from '@conduitplatform/hermes';
+import { getConfigSchemas } from '../utils/exportConfigs.js';
 import { ServiceRegistry } from '../../service-discovery/ServiceRegistry.js';
 
 export function getMonoConfigRoute(grpcSdk: ConduitGrpcSdk) {
@@ -25,11 +26,13 @@ export function getMonoConfigRoute(grpcSdk: ConduitGrpcSdk) {
         'admin',
         ...ServiceRegistry.getInstance().getRegisteredModules(),
       ].sort();
+      const schemas = await getConfigSchemas(grpcSdk);
       for (const moduleName of sortedModules) {
         const moduleConfig = await grpcSdk.state!.getKey(`moduleConfigs.${moduleName}`);
         if (moduleConfig) {
           monoConfig.modules[moduleName] = redactSensitiveConfig(
             JSON.parse(moduleConfig),
+            schemas[moduleName],
           );
         }
       }

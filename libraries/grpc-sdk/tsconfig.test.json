@@ -23,6 +23,7 @@
     "src/modules/authentication/index.ts",
     "src/modules/authentication/getUser.test.ts",
     "src/modules/database/index.ts",
-    "src/modules/database/transaction.test.ts"
+    "src/modules/database/transaction.test.ts",
+    "src/modules/database/requests.test.ts"
   ]
 }

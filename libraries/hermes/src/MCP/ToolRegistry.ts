@@ -102,6 +102,7 @@ export class ToolRegistry {
         requestSession?.authenticated ??
         Boolean(requestSession?.context?.admin),
       user: registered?.user ?? requestSession?.user,
+      remoteAddress: requestSession?.remoteAddress,
     };
   }
 

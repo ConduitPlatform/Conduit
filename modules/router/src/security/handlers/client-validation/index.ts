@@ -11,6 +11,11 @@ import { authErrors, ConfigController } from '@conduitplatform/module-tools';
 import { errors } from '../../../errors.js';
 import { Client } from '../../../models/index.js';
 import { validateClient } from '../../utils/index.js';
+import {
+  clientCacheKey,
+  normalizeClientId,
+  sha256Hex,
+} from '../../clientValidation.logic.js';
 import { ValidationInterface } from '../../interfaces/ValidationInterface.js';
 import { ConduitRequest } from '@conduitplatform/hermes';
 
@@ -66,11 +71,13 @@ export class ClientValidator {
       return next();
     }
 
-    if (isNil(clientid)) {
+    const validClientId = normalizeClientId(clientid);
+    if (!validClientId) {
       return next(unauthorized(authErrors.CLIENT_ID_MISSING));
     }
+    const cacheKey = clientCacheKey(validClientId);
 
-    const key = await this.grpcSdk.state!.getKey(clientid as string);
+    const key = await this.grpcSdk.state!.getKey(cacheKey);
     if (key) {
       const [_clientsecret, _platform, _domain] = key.split(',');
       const validPlatform = await validateClient(
@@ -83,14 +90,14 @@ export class ClientValidator {
         true,
       );
       if (validPlatform) {
-        req.conduit!.clientId = clientid;
+        req.conduit!.clientId = validClientId;
         return next();
       }
       // if not valid allow the execution to continue,
       // for the possibility of a secret refresh
     }
     Client.getInstance()
-      .findOne({ clientId: clientid as string }, {
+      .findOne({ clientId: validClientId }, {
         select: 'clientSecret platform domain',
         readPreference: 'primary',
       } satisfies FindOneOptions)
@@ -110,11 +117,11 @@ export class ClientValidator {
           throw unauthorized(errors.CLIENT_CREDENTIALS_INVALID);
         }
         delete req.headers.clientsecret;
-        req.conduit!.clientId = clientid;
+        req.conduit!.clientId = validClientId;
         // expiry to force key refresh in redis so that keys can be revoked without redis restart
         this.grpcSdk.state!.setKey(
-          `${clientid}`,
-          `${clientsecret},${valid.client!.platform},${valid.client!.domain}`,
+          cacheKey,
+          `${sha256Hex(clientsecret as string)},${valid.client!.platform},${valid.client!.domain}`,
           100000,
         );
         next();

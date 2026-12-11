@@ -8,6 +8,8 @@ import {
 import { ConduitJson } from '@conduitplatform/module-tools';
 import { ConduitRoute } from '@conduitplatform/hermes';
 import AdminModule from '../AdminModule.js';
+import { assertSuperAdmin } from '../utils/superAdmin.js';
+import { getConfigSchemas, restoreImportedConfigs } from '../utils/exportConfigs.js';
 
 type ModuleImportClient = {
   getExportableResources: (req: object) => Promise<{ resources: string }>;
@@ -36,6 +38,7 @@ export function getStateImportRoute(admin: AdminModule) {
       moduleResults: ConduitJson.Required,
     }),
     async (params: ConduitRouteParameters) => {
+      assertSuperAdmin(params);
       const { grpcSdk, configManager } = admin;
 
       const body = (params.params ?? {}) as StateImportBody;
@@ -43,19 +46,27 @@ export function getStateImportRoute(admin: AdminModule) {
       const moduleResults: Record<string, Record<string, unknown>> = {};
 
       if (body.configs?.modules) {
-        for (const [moduleName, config] of Object.entries(body.configs.modules)) {
+        const restored = await restoreImportedConfigs(
+          body.configs.modules,
+          configManager,
+          await getConfigSchemas(grpcSdk),
+        );
+        for (const moduleName of Object.keys(restored)) {
           try {
             if (moduleName === 'core' || moduleName === 'admin') {
+              let updated = restored[moduleName];
               if (moduleName === 'admin' && configManager.adminModule) {
-                await configManager.adminModule.setConfig(config);
+                updated = (await configManager.adminModule.setConfig(updated)) ?? updated;
               }
-              await configManager.set(moduleName, config);
+              await configManager.set(moduleName, updated);
               configResults[moduleName] = { success: true };
             } else {
               const client = grpcSdk.getModuleClient(moduleName) as any;
               if (client?.setConfig) {
-                await client.setConfig({ newConfig: JSON.stringify(config) });
-                await configManager.set(moduleName, config);
+                const response = await client.setConfig({
+                  newConfig: JSON.stringify(restored[moduleName]),
+                });
+                await configManager.set(moduleName, JSON.parse(response.updatedConfig));
                 configResults[moduleName] = { success: true };
               } else {
                 configResults[moduleName] = {

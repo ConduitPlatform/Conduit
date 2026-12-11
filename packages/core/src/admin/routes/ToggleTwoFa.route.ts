@@ -13,7 +13,8 @@ import { errors } from '../../errors.js';
 import { isNil } from 'lodash-es';
 import { Admin, AdminTwoFactorSecret } from '../../models/index.js';
 import { ConduitRoute } from '@conduitplatform/hermes';
-import { generateSecret } from '../utils/auth.js';
+import { generateSecret, requireReauthentication } from '../utils/auth.js';
+import { getThrottleStore } from '../utils/loginThrottle.js';
 
 export function toggleTwoFaRoute(grpcSdk: ConduitGrpcSdk) {
   return new ConduitRoute(
@@ -21,16 +22,25 @@ export function toggleTwoFaRoute(grpcSdk: ConduitGrpcSdk) {
       path: '/toggle-twofa',
       action: ConduitRouteActions.UPDATE,
       mcp: false,
+      description:
+        'Enables or disables two-factor authentication. The current password is required for both; disabling also requires a code.',
       bodyParams: {
         enableTwoFa: ConduitBoolean.Required,
+        password: ConduitString.Optional,
+        code: ConduitString.Optional,
       },
-      errors: [errors.ADMIN_AUTHENTICATION_REQUIRED],
+      errors: [
+        errors.ADMIN_AUTHENTICATION_REQUIRED,
+        errors.ADMIN_REAUTH_FAILED,
+        errors.ADMIN_REAUTH_NOT_ALLOWED_FOR_API_TOKEN,
+        errors.ADMIN_LOGIN_THROTTLED,
+      ],
     },
     new ConduitRouteReturnDefinition('ToggleTwoFaResponse', {
       message: ConduitString.Required,
     }),
     async (req: ConduitRouteParameters) => {
-      const { enableTwoFa } = req.params!;
+      const { enableTwoFa, password, code } = req.params!;
       const admin = req.context!.admin;
       const context = req.context!;
 
@@ -41,6 +51,13 @@ export function toggleTwoFaRoute(grpcSdk: ConduitGrpcSdk) {
         if (admin.hasTwoFA) {
           return '2FA already enabled';
         }
+
+        await requireReauthentication(
+          getThrottleStore(grpcSdk),
+          context as any,
+          { password },
+          req.clientIp,
+        );
 
         const secret = await generateSecret({
           name: 'Conduit',
@@ -68,6 +85,12 @@ export function toggleTwoFaRoute(grpcSdk: ConduitGrpcSdk) {
 
         return secret.qr.toString();
       } else {
+        await requireReauthentication(
+          getThrottleStore(grpcSdk),
+          context as any,
+          { password, code },
+          req.clientIp,
+        );
         await grpcSdk.database!.withOptionalTransaction(async db => {
           await Admin.getInstance().findByIdAndUpdate(
             admin._id,

@@ -8,6 +8,8 @@ import {
 import { ConduitJson } from '@conduitplatform/module-tools';
 import { ConduitRoute } from '@conduitplatform/hermes';
 import AdminModule from '../AdminModule.js';
+import { assertSuperAdmin } from '../utils/superAdmin.js';
+import { getConfigSchemas, restoreImportedConfigs } from '../utils/exportConfigs.js';
 
 type SetConfig = (config: { newConfig: string }) => Promise<{ updatedConfig: string }>;
 type ModuleConfigClient = { setConfig: SetConfig };
@@ -29,12 +31,22 @@ export function getConfigImportRoute(admin: AdminModule) {
       results: ConduitJson.Required,
     }),
     async (params: ConduitRouteParameters) => {
+      assertSuperAdmin(params);
       const config = params.params?.config as
         { modules?: Record<string, object> } | undefined;
       const modules = config?.modules ?? {};
       const results: Record<string, { success: boolean; error?: string }> = {};
 
-      for (const [moduleName, moduleConfig] of Object.entries(modules)) {
+      const importable = Object.fromEntries(
+        Object.entries(modules).filter(([moduleName]) => moduleName !== 'core'),
+      );
+      const restored = await restoreImportedConfigs(
+        importable,
+        configManager,
+        await getConfigSchemas(grpcSdk),
+      );
+
+      for (const moduleName of Object.keys(modules)) {
         try {
           if (moduleName === 'core') {
             results[moduleName] = {
@@ -44,8 +56,10 @@ export function getConfigImportRoute(admin: AdminModule) {
             continue;
           }
           if (moduleName === 'admin') {
-            await configManager.adminModule?.setConfig(moduleConfig);
-            await configManager.set(moduleName, moduleConfig);
+            const updated =
+              (await configManager.adminModule?.setConfig(restored[moduleName])) ??
+              restored[moduleName];
+            await configManager.set(moduleName, updated);
             results[moduleName] = { success: true };
             continue;
           }
@@ -55,8 +69,10 @@ export function getConfigImportRoute(admin: AdminModule) {
             results[moduleName] = { success: false, error: 'Module not available' };
             continue;
           }
-          await client.setConfig({ newConfig: JSON.stringify(moduleConfig) });
-          await configManager.set(moduleName, moduleConfig);
+          const response = await client.setConfig({
+            newConfig: JSON.stringify(restored[moduleName]),
+          });
+          await configManager.set(moduleName, JSON.parse(response.updatedConfig));
           results[moduleName] = { success: true };
         } catch (e) {
           results[moduleName] = { success: false, error: parseErrorPayload(e).message };

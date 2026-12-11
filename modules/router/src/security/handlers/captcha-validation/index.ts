@@ -13,17 +13,13 @@ export class CaptchaValidator {
   }
 
   async recaptchaVerify(secret: string, token: string) {
-    const googleUrl = `https://www.google.com/recaptcha/api/siteverify?secret=${secret}&response=${token}`;
+    const body = new URLSearchParams({ secret, response: token });
     const response = await axios
-      .post(
-        googleUrl,
-        {},
-        {
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
-          },
+      .post('https://www.google.com/recaptcha/api/siteverify', body.toString(), {
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
         },
-      )
+      })
       .catch(() => {
         return {
           data: {
@@ -71,7 +67,7 @@ export class CaptchaValidator {
       return next();
     }
     const captchaToken = req.body?.captchaToken;
-    if (!captchaToken) {
+    if (typeof captchaToken !== 'string' || !captchaToken) {
       req.conduit!.captcha = 'missing';
       return next();
     }

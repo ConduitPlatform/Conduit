@@ -1,7 +1,7 @@
 export default {
   env: {
     format: 'String',
-    default: 'development',
+    default: 'production',
     enum: ['production', 'development', 'test'],
   },
 };

@@ -37,6 +37,7 @@ export interface MCPSession {
   context: Record<string, unknown>; // From req.conduit
   authenticated?: boolean; // Derived from context
   user?: Record<string, unknown>; // From context if available
+  remoteAddress?: string; // Socket address of the request peer
 }
 
 /**

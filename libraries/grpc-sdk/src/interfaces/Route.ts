@@ -19,6 +19,7 @@ export interface ConduitRouteParameters {
   queryParams?: Indexable;
   rawHeaders?: string[];
   rawBody?: Buffer;
+  clientIp?: string;
 }
 
 type AllowedTypes = TYPE.String | TYPE.Number | TYPE.Boolean | TYPE.Date | TYPE.ObjectId;

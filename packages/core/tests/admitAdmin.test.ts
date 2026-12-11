@@ -1,25 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import type { NextFunction, Response } from 'express';
 import type { ConduitRequest } from '@conduitplatform/hermes';
-
-// Sources import each other with .js specifiers; point those at the .ts files.
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.startsWith('.') &&
-      specifier.endsWith('.js') &&
-      context.parentURL?.endsWith('.ts')
-    ) {
-      const url = new URL(specifier.replace(/\.js$/, '.ts'), context.parentURL);
-      if (existsSync(fileURLToPath(url))) return nextResolve(url.href, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
+import './resolveTsSources.ts';
 
 const { admitAdmin } = await import('../src/admin/utils/admitAdmin.ts');
 
@@ -33,7 +16,7 @@ function request(method: string, path: string, body: { query?: string } = {}) {
   return { method, path, originalUrl: path, body, conduit: {} } as ConduitRequest;
 }
 
-function attempt(target: Admin, req: ConduitRequest) {
+function attempt(target: Admin, req: ConduitRequest, method: 'jwt' | 'apiToken' = 'jwt') {
   const sent: { status?: number; body?: unknown } = {};
   const res = {
     status(code: number) {
@@ -49,8 +32,14 @@ function attempt(target: Admin, req: ConduitRequest) {
   const next: NextFunction = () => {
     nextCalls++;
   };
-  const admitted = admitAdmin(target, req, res, next);
-  return { admitted, sent, nextCalls, admin: req.conduit?.admin };
+  const admitted = admitAdmin(target, req, res, next, method);
+  return {
+    admitted,
+    sent,
+    nextCalls,
+    admin: req.conduit?.admin,
+    authMethod: req.conduit?.adminAuthMethod,
+  };
 }
 
 describe('admitting an authenticated admin', () => {
@@ -108,5 +97,17 @@ describe('admitting an authenticated admin', () => {
       assert.equal(result.admin, target);
       assert.deepEqual(result.sent, {});
     }
+  });
+
+  it('records how the admin authenticated', () => {
+    const viaJwt = attempt(admin(false), request('GET', '/admins'), 'jwt');
+    assert.equal(viaJwt.authMethod, 'jwt');
+    const viaToken = attempt(admin(false), request('GET', '/admins'), 'apiToken');
+    assert.equal(viaToken.authMethod, 'apiToken');
+  });
+
+  it('does not record an auth method for a rejected admin', () => {
+    const result = attempt(admin(true), request('GET', '/admins'), 'jwt');
+    assert.equal(result.authMethod, undefined);
   });
 });
