@@ -4,14 +4,18 @@ on:
       - created
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
   publish_sdk:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Set env
         run: |
           VERSION=$(echo "${GITHUB_REF#refs/*/}" | sed 's/^v//')
@@ -22,24 +26,25 @@ jobs:
             *-rc*) echo "NPM_TAG=rc" >> "$GITHUB_ENV" ;;
             *) echo "NPM_TAG=" >> "$GITHUB_ENV" ;;
           esac
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 11.5.0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
           cache: 'pnpm'
       - name: Install Protoc
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           version: '29.x'
       - name: install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
+      # TODO: drop NODE_AUTH_TOKEN once npm trusted publishing is configured
       - name: Set version and publish
         run: |
           pnpm version "$RELEASE_VERSION" --no-git-tag-version --no-git-checks
-          publish_args=(--access public --no-git-checks)
+          publish_args=(--access public --no-git-checks --provenance)
           if [ -n "${NPM_TAG:-}" ]; then
             publish_args+=(--tag "$NPM_TAG")
           fi
@@ -50,8 +55,13 @@ jobs:
   publish_module_tools:
     needs: publish_sdk
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Set env
         run: |
           VERSION=$(echo "${GITHUB_REF#refs/*/}" | sed 's/^v//')
@@ -62,16 +72,16 @@ jobs:
             *-rc*) echo "NPM_TAG=rc" >> "$GITHUB_ENV" ;;
             *) echo "NPM_TAG=" >> "$GITHUB_ENV" ;;
           esac
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 11.5.0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
           cache: 'pnpm'
       - name: Install Protoc
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           version: '29.x'
       - name: install dependencies
@@ -83,6 +93,7 @@ jobs:
         run: pnpm exec turbo run build --filter=@conduitplatform/grpc-sdk --filter=@conduitplatform/module-tools
         env:
           pnpm_config_verify_deps_before_run: "false"
+      # TODO: drop NODE_AUTH_TOKEN once npm trusted publishing is configured
       - name: Set version and publish
         run: |
           pnpm version "$RELEASE_VERSION" --no-git-tag-version --no-git-checks
@@ -92,7 +103,7 @@ jobs:
           peer=$(echo "$pkg" | jq -r '.peerDependencies["@conduitplatform/grpc-sdk"]')
           dep=$(echo "$pkg" | jq -r '.dependencies["@conduitplatform/grpc-sdk"] // empty')
           [ "$peer" = "$RELEASE_VERSION" ] && [ "$dep" = "$RELEASE_VERSION" ] || exit 1
-          publish_args=(--access public --no-git-checks)
+          publish_args=(--access public --no-git-checks --provenance)
           if [ -n "${NPM_TAG:-}" ]; then
             publish_args+=(--tag "$NPM_TAG")
           fi

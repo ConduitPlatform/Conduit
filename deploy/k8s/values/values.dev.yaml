@@ -1,3 +1,4 @@
+# Development values: plain HTTP ingresses for local clusters only. Use values.yaml otherwise.
 # -- Provide a name in place of `conduit`
 nameOverride: "conduit"
 # -- String to fully override `"conduit-helm.fullname"`

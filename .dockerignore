@@ -12,3 +12,12 @@ pnpm-debug.log*
 **/.github
 **/.idea
 **/.vscode
+.git
+**/.env
+**/.env.*
+docker/
+deploy/
+**/*.pem
+**/*.key
+**/dist-test
+**/coverage

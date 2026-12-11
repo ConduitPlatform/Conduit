@@ -1,8 +1,10 @@
 #!/bin/sh
 
-# Installation: sh <(curl -s https://getconduit.dev/bootstrap)
+# Installation: sh <(curl -fsSL https://getconduit.dev/bootstrap)
 
-if [ "$1" = "--no-deploy" ]; then
+set -eu
+
+if [ "${1:-}" = "--no-deploy" ]; then
   deploy="false"
 else
   deploy="true"
@@ -19,7 +21,7 @@ elif echo "$uname" | grep -q "Darwin"; then
 else
   echo "Could not automatically detect your platform."
   echo "Please follow the installation instructions in ${website}"
-  exit
+  exit 1
 fi
 
 # Detect Architecture
@@ -30,24 +32,67 @@ elif echo "$uname" | grep -q "x86_64"; then
 else
   echo "Could not automatically detect your system's architecture."
   echo "Please follow the installation instructions in ${website}"
-  exit
+  exit 1
 fi
 
 # Locate Latest CLI Release
-target_line=$(curl -s 'https://api.github.com/repos/ConduitPlatform/CLI/releases/latest' | grep '"name": "conduit-v' | grep ${platform} | grep ${arch})
-file=$(echo ${target_line} | sed -e 's/.*"name": "\(.*\)",.*/\1/')
-tag=$(echo ${file} | cut -d '-' -f 2)
-download_url="https://github.com/ConduitPlatform/CLI/releases/download/${tag}/${file}"
+release_json=$(curl -fsSL 'https://api.github.com/repos/ConduitPlatform/CLI/releases/latest')
+target_line=$(echo "$release_json" | grep '"name": "conduit-v' | grep ${platform} | grep ${arch} | head -n 1)
+file=$(echo "${target_line}" | sed -e 's/.*"name": "\(.*\)",.*/\1/')
+if [ -z "${file}" ]; then
+  echo "Could not locate a CLI release for ${platform}/${arch}."
+  echo "Please follow the installation instructions in ${website}"
+  exit 1
+fi
+tag=$(echo "${file}" | cut -d '-' -f 2)
+base_url="https://github.com/ConduitPlatform/CLI/releases/download/${tag}"
+download_url="${base_url}/${file}"
+
+# Pick a SHA-256 tool
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_of() { sha256sum "$1" | cut -d ' ' -f 1; }
+elif command -v shasum >/dev/null 2>&1; then
+  sha256_of() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+else
+  echo "sha256sum or shasum is required to verify the download."
+  exit 1
+fi
+
+# Download and verify the release archive
+workdir=$(mktemp -d)
+trap 'rm -rf "$workdir"' EXIT
+echo "Downloading Conduit CLI..."
+curl -fsSL -o "${workdir}/conduit-cli.tar.gz" "${download_url}"
+
+# Expected checksum: release checksum file first, then the asset digest from the release metadata
+expected=""
+checksum_name=$(echo "$release_json" | grep '"name": ' | grep -i -E 'checksums|sha256' | head -n 1 | sed -e 's/.*"name": "\(.*\)",.*/\1/')
+if [ -n "${checksum_name}" ]; then
+  curl -fsSL -o "${workdir}/checksums.txt" "${base_url}/${checksum_name}"
+  expected=$(grep -F "${file}" "${workdir}/checksums.txt" | head -n 1 | cut -d ' ' -f 1)
+fi
+if [ -z "${expected}" ]; then
+  expected=$(echo "$release_json" | awk -v f="${file}" '
+    index($0, "\"name\": \"" f "\"") { found = 1; next }
+    found && /"name": "/ { found = 0 }
+    found && /"digest": "sha256:/ { sub(/.*sha256:/, ""); sub(/".*/, ""); print; exit }
+  ')
+fi
+if [ -z "${expected}" ]; then
+  echo "No checksum published for ${file}; aborting."
+  exit 1
+fi
+actual=$(sha256_of "${workdir}/conduit-cli.tar.gz")
+if [ "${actual}" != "${expected}" ]; then
+  echo "Checksum mismatch for ${file}; aborting."
+  exit 1
+fi
 
 # Install Conduit
-rm -f conduit-cli.tar.gz
-echo "Downloading Conduit CLI..."
-curl -Lso conduit-cli.tar.gz ${download_url}
 rm -rf ~/.conduit
 mkdir ~/.conduit
 echo "Extracting Archive..."
-tar xf conduit-cli.tar.gz --strip-components=1 -C ~/.conduit
-rm -f conduit-cli.tar.gz
+tar xf "${workdir}/conduit-cli.tar.gz" --strip-components=1 -C ~/.conduit
 chmod a+x ~/.conduit/bin/conduit
 
 # Add To Executable Path

@@ -75,10 +75,38 @@ case "$SERVICE" in
 esac
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+COMMITTED_DIR="$TMP/committed"
+REDIS_PID=""
+REDIS_CONTAINER=""
+cleanup_redis() {
+  if [ -n "$REDIS_CONTAINER" ]; then
+    docker rm -f "$REDIS_CONTAINER" >/dev/null 2>&1 || true
+    REDIS_CONTAINER=""
+  fi
+  if [ -n "$REDIS_PID" ] && kill -0 "$REDIS_PID" 2>/dev/null; then
+    kill "$REDIS_PID" 2>/dev/null || true
+    wait "$REDIS_PID" 2>/dev/null || true
+  fi
+}
+
+cleanup() {
+  # The build regenerates the bundle files; restore them so local runs leave the tree unchanged
+  for f in package.bundle.json package.bundle-lock.json; do
+    if [ -f "$COMMITTED_DIR/$f" ]; then
+      cp "$COMMITTED_DIR/$f" "$SERVICE_DIR/$f" || true
+    fi
+  done
+  cleanup_redis
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
 
 source ~/.nvm/nvm.sh >/dev/null 2>&1 || true
 nvm use >/dev/null 2>&1 || true
+
+mkdir -p "$COMMITTED_DIR"
+cp "$SERVICE_DIR/package.bundle.json" "$COMMITTED_DIR/package.bundle.json"
+cp "$SERVICE_DIR/package.bundle-lock.json" "$COMMITTED_DIR/package.bundle-lock.json"
 
 echo "==> Building $PKG (tsc + bundle)"
 pnpm exec turbo run build --filter="${PKG}..." >/dev/null
@@ -87,6 +115,28 @@ pnpm --filter "$PKG" run build:bundle
 BUNDLE_DIR="$SERVICE_DIR/bundle"
 if [ ! -f "$BUNDLE_DIR/index.js" ]; then
   echo "FAIL: missing $BUNDLE_DIR/index.js" >&2
+  exit 1
+fi
+
+echo "==> Checking committed bundle manifest and lockfile are current"
+if ! diff -u "$COMMITTED_DIR/package.bundle.json" "$SERVICE_DIR/package.bundle.json"; then
+  echo "FAIL: package.bundle.json is out of date; run 'pnpm --filter $PKG run build:bundle' and commit the result" >&2
+  exit 1
+fi
+LOCK_CHECK_DIR="$TMP/lock-check"
+mkdir -p "$LOCK_CHECK_DIR"
+cp "$COMMITTED_DIR/package.bundle.json" "$LOCK_CHECK_DIR/package.json"
+cp "$COMMITTED_DIR/package.bundle-lock.json" "$LOCK_CHECK_DIR/package-lock.json"
+(
+  cd "$LOCK_CHECK_DIR"
+  if ! npm ci --dry-run --ignore-scripts --omit=dev >/dev/null; then
+    echo "FAIL: package.bundle-lock.json does not match package.bundle.json" >&2
+    exit 1
+  fi
+  npm install --package-lock-only --ignore-scripts >/dev/null 2>&1
+)
+if ! diff -u "$COMMITTED_DIR/package.bundle-lock.json" "$LOCK_CHECK_DIR/package-lock.json"; then
+  echo "FAIL: package.bundle-lock.json is out of date; run 'pnpm --filter $PKG run build:bundle' and commit the result" >&2
   exit 1
 fi
 
@@ -164,8 +214,8 @@ echo "==> Temp-dir smoke: npm ci + node (expect: $SMOKE_SUCCESS_PATTERN)"
 SMOKE_DIR="$TMP/smoke"
 mkdir -p "$SMOKE_DIR/bundle"
 cp -R "$BUNDLE_DIR/." "$SMOKE_DIR/bundle/"
-cp "$SERVICE_DIR/package.bundle.json" "$SMOKE_DIR/package.json"
-cp "$SERVICE_DIR/package.bundle-lock.json" "$SMOKE_DIR/package-lock.json"
+cp "$COMMITTED_DIR/package.bundle.json" "$SMOKE_DIR/package.json"
+cp "$COMMITTED_DIR/package.bundle-lock.json" "$SMOKE_DIR/package-lock.json"
 (
   cd "$SMOKE_DIR"
   npm ci --omit=dev --ignore-scripts --silent
@@ -179,19 +229,6 @@ cp "$SERVICE_DIR/package.bundle-lock.json" "$SMOKE_DIR/package-lock.json"
     install_hermes_external_packages "$SMOKE_DIR"
   fi
 )
-
-REDIS_PID=""
-REDIS_CONTAINER=""
-cleanup_redis() {
-  if [ -n "$REDIS_CONTAINER" ]; then
-    docker rm -f "$REDIS_CONTAINER" >/dev/null 2>&1 || true
-    REDIS_CONTAINER=""
-  fi
-  if [ -n "$REDIS_PID" ] && kill -0 "$REDIS_PID" 2>/dev/null; then
-    kill "$REDIS_PID" 2>/dev/null || true
-    wait "$REDIS_PID" 2>/dev/null || true
-  fi
-}
 
 start_redis_for_smoke() {
   if command -v redis-server >/dev/null 2>&1; then
@@ -227,7 +264,6 @@ if [ "$SERVICE" = "core" ]; then
   if ! start_redis_for_smoke; then
     echo "WARN: could not start Redis; core smoke may fail before gRPC listen" >&2
   fi
-  trap 'cleanup_redis; rm -rf "$TMP"' EXIT
 fi
 
 SMOKE_LOG="$TMP/smoke.log"
@@ -243,7 +279,7 @@ run_with_timeout() {
   fi
 }
 
-SMOKE_ENV=(CONDUIT_SERVER=127.0.0.1:55152)
+SMOKE_ENV=(CONDUIT_SERVER=127.0.0.1:55152 "GRPC_KEY=$(openssl rand -hex 32)")
 if [ "$SERVICE" = "core" ]; then
   SMOKE_ENV+=(REDIS_HOST=127.0.0.1 REDIS_PORT=6379 GRPC_PORT=55152 "MASTER_KEY=$(openssl rand -hex 16)")
 fi
