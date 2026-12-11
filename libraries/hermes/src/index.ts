@@ -86,7 +86,7 @@ export class ConduitRoutingController {
   ) {
     this._cleanupTimeoutMs = cleanupTimeoutMs < 0 ? 0 : Math.round(cleanupTimeoutMs);
     this.start();
-    this._middlewareRouter = Router();
+    this._middlewareRouter = Router({ caseSensitive: true });
     this._middlewareRouter.use(
       baseUrl,
       (req: Request, res: Response, next: NextFunction) => {
@@ -560,7 +560,7 @@ export class ConduitRoutingController {
   }
 }
 
-export { isSocketHandshake } from './Socket/isSocketHandshake.js';
+export { isSocketHandshake, markSocketHandshake } from './Socket/isSocketHandshake.js';
 export { resolveEngineNamespacePath } from './Socket/resolveEngineNamespacePath.js';
 export type { LocalMiddlewareHandler } from './Router.js';
 export { guardRecoveredSocket } from './Socket/recoveryCheck.js';

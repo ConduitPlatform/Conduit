@@ -5,13 +5,18 @@ export const ADMIN_REALTIME_TICKET_TTL_SECONDS = 30;
 
 export type RealtimeTicketClaims = {
   id: string;
+  tv?: number;
   aud?: string | string[];
   twoFaRequired?: boolean;
 };
 
-export function buildRealtimeTicketClaims(adminId: string): RealtimeTicketClaims {
+export function buildRealtimeTicketClaims(
+  adminId: string,
+  tokenVersion = 0,
+): RealtimeTicketClaims {
   return {
     id: adminId,
+    tv: tokenVersion,
     aud: ADMIN_REALTIME_AUDIENCE,
   };
 }

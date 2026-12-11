@@ -249,7 +249,7 @@ export class RouteToToolConverter {
           bodyParams: this.extractBodyParams(args, routeInfo.input.bodyParams),
         };
 
-        const ip = extractClientIp(context.headers);
+        const ip = extractClientIp(context.headers, session.remoteAddress);
         await this.router.preHandle(routeInfo.input, context, ip);
 
         // Execute the actual route

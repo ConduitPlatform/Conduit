@@ -28,6 +28,7 @@ import {
 } from './recoveryCheck.js';
 import { socketUserId } from './socketPushUtils.js';
 import { resolveEngineNamespacePath } from './resolveEngineNamespacePath.js';
+import { markSocketHandshake } from './isSocketHandshake.js';
 import {
   createEventBucket,
   DEFAULT_SOCKET_SETTINGS,
@@ -120,6 +121,7 @@ export class SocketController extends ConduitRouter {
     });
 
     this.io.engine.use((req: any, res: any, next: NextFunction) => {
+      markSocketHandshake(req);
       req.path = resolveEngineNamespacePath(req);
       let index = 0;
       const run: NextFunction = err => {

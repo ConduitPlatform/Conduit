@@ -1,11 +1,15 @@
 import {
+  ConduitGrpcSdk,
   ConduitRouteActions,
+  ConduitRouteParameters,
   ConduitRouteReturnDefinition,
 } from '@conduitplatform/grpc-sdk';
-import { ConduitJson } from '@conduitplatform/module-tools';
+import { ConduitBoolean, ConduitJson } from '@conduitplatform/module-tools';
 import { ConduitRoute } from '@conduitplatform/hermes';
 import { ServiceRegistry } from '../../service-discovery/ServiceRegistry.js';
 import AdminModule from '../AdminModule.js';
+import { assertSuperAdmin } from '../utils/superAdmin.js';
+import { buildExportConfigs, getConfigSchemas } from '../utils/exportConfigs.js';
 
 type ModuleExportClient = {
   getExportableResources: (req: object) => Promise<{ resources: string }>;
@@ -18,15 +22,23 @@ export function getStateExportRoute(admin: AdminModule) {
       path: '/state/export',
       action: ConduitRouteActions.GET,
       description:
-        'Exports full Conduit state: all module configs and exportable resources from each module.',
+        'Exports full Conduit state: all module configs and exportable resources from each module. Secrets are redacted unless includeSecrets is set.',
+      queryParams: {
+        includeSecrets: ConduitBoolean.Optional,
+      },
     },
     new ConduitRouteReturnDefinition('StateExportRoute', {
       configs: ConduitJson.Required,
       modules: ConduitJson.Required,
     }),
-    async () => {
+    async (params: ConduitRouteParameters) => {
+      assertSuperAdmin(params);
       const { grpcSdk } = admin;
-      const configs: { modules: Record<string, object> } = { modules: {} };
+      const includeSecrets = params.params?.includeSecrets === true;
+      if (includeSecrets) {
+        ConduitGrpcSdk.Logger.warn('State export requested with secrets included');
+      }
+      const rawConfigs: Record<string, object> = {};
       const sortedConfigModules = [
         'core',
         'admin',
@@ -34,8 +46,15 @@ export function getStateExportRoute(admin: AdminModule) {
       ].sort();
       for (const moduleName of sortedConfigModules) {
         const raw = await grpcSdk.state!.getKey(`moduleConfigs.${moduleName}`);
-        if (raw) configs.modules[moduleName] = JSON.parse(raw);
+        if (raw) rawConfigs[moduleName] = JSON.parse(raw);
       }
+      const configs = {
+        modules: buildExportConfigs(
+          rawConfigs,
+          await getConfigSchemas(grpcSdk),
+          includeSecrets,
+        ),
+      };
 
       const modules: Record<string, Record<string, unknown[]>> = {};
       const registered = ServiceRegistry.getInstance().getRegisteredModules();

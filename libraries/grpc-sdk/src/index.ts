@@ -44,7 +44,7 @@ import {
   PeerWatchOptions,
   PeerWatchSpec,
 } from './types/index.js';
-import { createSigner } from 'fast-jwt';
+import { refreshGrpcToken, signGrpcToken } from './utilities/grpcToken.js';
 import { ClusterOptions, RedisOptions } from 'ioredis';
 import { IConduitLogger, IConduitMetrics } from './interfaces/index.js';
 import {
@@ -127,10 +127,7 @@ class ConduitGrpcSdk {
     this._watchModules = watchModules;
     this._serviceHealthStatusGetter = serviceHealthStatusGetter;
     if (process.env.GRPC_KEY) {
-      const sign = createSigner({ key: process.env.GRPC_KEY });
-      this._grpcToken = sign({
-        moduleName: this.name,
-      });
+      this._grpcToken = signGrpcToken(this.name, process.env.GRPC_KEY);
     }
   }
 
@@ -317,7 +314,7 @@ class ConduitGrpcSdk {
   }
 
   get grpcToken() {
-    return this._grpcToken;
+    return refreshGrpcToken(this._grpcToken);
   }
 
   public addMiddleware(middleware: any) {
@@ -857,6 +854,7 @@ export {
 } from './utilities/index.js';
 export { isLockContention } from './utilities/StateManager.js';
 export * from './utilities/errors.js';
+export { refreshGrpcToken } from './utilities/grpcToken.js';
 export type { SessionRegistryData } from './utilities/SessionRegistry.js';
 export * from './classes/index.js';
 export * from './modules/index.js';

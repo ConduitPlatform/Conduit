@@ -10,6 +10,10 @@ import {
 import { ConduitRoute } from '@conduitplatform/hermes';
 import { ModuleError, redactSensitiveConfig } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import CoreConfigRawSchema from '../../config/index.js';
+import AdminConfigRawSchema from '../config/index.js';
+import { assertSuperAdmin } from '../utils/superAdmin.js';
+import { restoreImportedConfig } from '../utils/exportConfigs.js';
 import convict from 'convict';
 
 type SetConfig = (config: { newConfig: string }) => Promise<{ updatedConfig: string }>;
@@ -42,6 +46,9 @@ export function setModuleConfigRoute(
         errors.CONFIG_VALIDATION_FAILED,
         errors.MODULE_NOT_AVAILABLE,
         errors.CONFIG_UPDATE_FAILED,
+        ...(moduleName === 'core' || moduleName === 'admin'
+          ? [errors.SUPER_ADMIN_REQUIRED]
+          : []),
       ],
     },
     new ConduitRouteReturnDefinition(
@@ -52,6 +59,14 @@ export function setModuleConfigRoute(
     ),
     async (params: ConduitRouteParameters) => {
       let updatedConfig = params.params!.config;
+      if (moduleName === 'core' || moduleName === 'admin') {
+        assertSuperAdmin(params);
+        updatedConfig = restoreImportedConfig(
+          updatedConfig,
+          await configManager.get(moduleName),
+          moduleName === 'admin' ? AdminConfigRawSchema : CoreConfigRawSchema,
+        );
+      }
       switch (moduleName) {
         case 'core':
           updatedConfig = await configManager.core

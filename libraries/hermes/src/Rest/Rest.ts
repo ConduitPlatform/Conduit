@@ -190,7 +190,7 @@ export class RestController extends ConduitRouter {
         ...context.queryParams,
         ...context.urlParams,
       };
-      const ip = extractClientIp(req.headers, req.ip);
+      const ip = extractClientIp(req.headers, req.socket?.remoteAddress);
       self
         .preHandle(route.input, context, ip)
         .then(() => {

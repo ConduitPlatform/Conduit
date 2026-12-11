@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import jwt from 'jsonwebtoken';
 import { ConfigController } from '@conduitplatform/module-tools';
-import { isSocketHandshake } from '@conduitplatform/hermes';
+import { isSocketHandshake, markSocketHandshake } from '@conduitplatform/hermes';
 import { getAuthMiddleware } from '../middleware/Auth.middleware.js';
 import {
   buildRealtimeTicketClaims,
@@ -38,26 +38,21 @@ describe('realtime ticket HTTP guard', () => {
   it('does not treat POST /realtime/ticket as a handshake so a ticket cannot mint another', () => {
     const ticket = buildRealtimeTicketClaims('admin-1');
     assert.equal(isRealtimeTicket(ticket), true);
-    assert.equal(isSocketHandshake({ url: '/realtime/ticket' }), false);
-    assert.equal(
-      isSocketHandshake({ url: '/realtime/ticket?EIO=4&transport=polling' }),
-      false,
-    );
-    assert.equal(
-      realtimeTicketForbiddenOnHttp(ticket, { url: '/realtime/ticket' }),
-      true,
-    );
-    assert.equal(
-      realtimeTicketForbiddenOnHttp(ticket, {
-        url: '/realtime/ticket?EIO=4&transport=polling',
-      }),
-      true,
-    );
+    const plain = { url: '/realtime/ticket' };
+    const polling = { url: '/realtime/ticket?EIO=4&transport=polling' };
+    markSocketHandshake(plain);
+    markSocketHandshake(polling);
+    assert.equal(isSocketHandshake(plain), false);
+    assert.equal(isSocketHandshake(polling), false);
+    assert.equal(realtimeTicketForbiddenOnHttp(ticket, plain), true);
+    assert.equal(realtimeTicketForbiddenOnHttp(ticket, polling), true);
   });
 
   it('allows a ticket on Engine.IO handshake polling without sid', () => {
     const ticket = buildRealtimeTicketClaims('admin-1');
     const handshake = { url: '/realtime/?EIO=4&transport=polling' };
+    assert.equal(realtimeTicketForbiddenOnHttp(ticket, handshake), true);
+    markSocketHandshake(handshake);
     assert.equal(isSocketHandshake(handshake), true);
     assert.equal(realtimeTicketForbiddenOnHttp(ticket, handshake), false);
   });
@@ -91,7 +86,10 @@ describe('realtime ticket HTTP guard', () => {
     assert.equal(nextCalled, false);
     assert.equal(mock.statusCode, 401);
     assert.deepEqual(mock.body, {
-      error: 'Realtime ticket cannot be used for HTTP requests',
+      name: 'UNAUTHORIZED',
+      status: 401,
+      message: 'Realtime ticket cannot be used for HTTP requests',
+      conduitCode: 'REALTIME_TICKET_NOT_ALLOWED_ON_HTTP',
     });
   });
 });

@@ -16,6 +16,7 @@ import { ServiceRegistry } from './ServiceRegistry.js';
 import { ServiceMonitor } from './ServiceMonitor.js';
 import { isEmpty } from 'lodash-es';
 import { parseConfigBusMessage } from '../configBus.js';
+import { callerOwnsModule, isValidHealthStatus } from './registrationChecks.js';
 
 /*
  * - Multi-instance services are not handled individually (LoadBalancer)
@@ -95,10 +96,11 @@ export class ServiceDiscovery {
    * Called on module health change via grpc-sdk.
    */
   moduleHealthProbe(call: any, callback: GrpcResponse<Record<string, never>>) {
-    if (
-      call.request.status < HealthCheckStatus.UNKNOWN ||
-      call.request.status > HealthCheckStatus.NOT_SERVING
-    ) {
+    if (!callerOwnsModule(call, call.request.moduleName)) {
+      callback(grpcCallbackError(errors.MODULE_NAME_MISMATCH));
+      return;
+    }
+    if (!isValidHealthStatus(call.request.status)) {
       callback(grpcCallbackError(errors.INVALID_MODULE_HEALTH_STATUS));
       return;
     }
@@ -197,10 +199,11 @@ export class ServiceDiscovery {
   }
 
   async registerModule(call: any, callback: GrpcResponse<{ result: boolean }>) {
-    if (
-      call.request.status < HealthCheckStatus.UNKNOWN ||
-      call.request.status > HealthCheckStatus.NOT_SERVING
-    ) {
+    if (!callerOwnsModule(call, call.request.moduleName)) {
+      callback(grpcCallbackError(errors.MODULE_NAME_MISMATCH));
+      return;
+    }
+    if (!isValidHealthStatus(call.request.healthStatus)) {
       callback(grpcCallbackError(errors.INVALID_MODULE_HEALTH_STATUS));
       return;
     }

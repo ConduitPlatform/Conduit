@@ -40,7 +40,7 @@ export function getRealtimeTicketRoute() {
       const adminId = admin._id.toString();
       const authConfig = ConfigController.getInstance().config.auth;
       const token = signToken(
-        buildRealtimeTicketClaims(adminId),
+        buildRealtimeTicketClaims(adminId, admin.tokenVersion ?? 0),
         authConfig.tokenSecret,
         ADMIN_REALTIME_TICKET_TTL_SECONDS,
       );

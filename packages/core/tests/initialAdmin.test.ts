@@ -1,25 +1,22 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import {
   ensureInitialAdmin,
-  flagDefaultAdminPassword,
+  resolveBootstrapPassword,
+  rotateDefaultAdminPassword,
   generateInitialAdminPassword,
   initialAdminCredentialsBanner,
   shouldSeedInitialAdmin,
 } from '../src/admin/utils/initialAdmin.ts';
 
 function recordingLogger() {
-  const info: string[] = [];
   const warn: string[] = [];
-  return {
-    info,
-    warn,
-    logger: {
-      info: (message: string) => info.push(message),
-      warn: (message: string) => warn.push(message),
-    },
-  };
+  return { warn, logger: { warn: (message: string) => warn.push(message) } };
 }
+
+afterEach(() => {
+  delete process.env.INITIAL_ADMIN_PASSWORD;
+});
 
 describe('initial admin password', () => {
   it('is random, 32 url-safe characters', () => {
@@ -42,15 +39,37 @@ describe('initial admin password', () => {
   });
 });
 
+describe('bootstrap password source', () => {
+  it('generates a password when INITIAL_ADMIN_PASSWORD is unset', () => {
+    const result = resolveBootstrapPassword({});
+    assert.equal(result.generated, true);
+    assert.equal(result.password.length, 32);
+  });
+
+  it('uses INITIAL_ADMIN_PASSWORD when set', () => {
+    const result = resolveBootstrapPassword({
+      INITIAL_ADMIN_PASSWORD: 'a-long-enough-pw',
+    });
+    assert.deepEqual(result, { password: 'a-long-enough-pw', generated: false });
+  });
+
+  it('rejects a configured password shorter than 12 characters', () => {
+    assert.throws(
+      () => resolveBootstrapPassword({ INITIAL_ADMIN_PASSWORD: 'short-pw' }),
+      /at least 12 characters/,
+    );
+  });
+});
+
 describe('ensureInitialAdmin', () => {
-  it('creates a flagged super admin and logs its password once', async () => {
+  it('creates a flagged super admin and prints its password once', async () => {
     const created: Record<string, unknown>[] = [];
-    const log = recordingLogger();
+    const out: string[] = [];
     const result = await ensureInitialAdmin({
       countAdmins: async () => 0,
       hashPassword: async password => `hashed:${password}`,
       createAdmin: async admin => created.push(admin),
-      logger: log.logger,
+      output: text => out.push(text),
     });
 
     assert.equal(result, true);
@@ -62,61 +81,131 @@ describe('ensureInitialAdmin', () => {
     const password = String(admin.password).replace('hashed:', '');
     assert.notEqual(password, 'admin');
     assert.equal(password.length, 32);
-    assert.equal(log.info.length, 1);
-    assert.ok(log.info[0].includes(`Password: ${password}`));
-    assert.equal(log.warn.length, 0);
+    assert.equal(out.length, 1);
+    assert.ok(out[0].includes(`Password: ${password}`));
+  });
+
+  it('uses the configured password without printing it', async () => {
+    const created: Record<string, unknown>[] = [];
+    const out: string[] = [];
+    process.env.INITIAL_ADMIN_PASSWORD = 'configured-password-1';
+    await ensureInitialAdmin({
+      countAdmins: async () => 0,
+      hashPassword: async password => `hashed:${password}`,
+      createAdmin: async admin => created.push(admin),
+      output: text => out.push(text),
+    });
+    assert.equal(created[0].password, 'hashed:configured-password-1');
+    assert.ok(!out[0].includes('configured-password-1'));
+    assert.match(out[0], /INITIAL_ADMIN_PASSWORD/);
   });
 
   it('creates nothing when an admin exists', async () => {
-    const log = recordingLogger();
     const result = await ensureInitialAdmin({
       countAdmins: async () => 2,
       hashPassword: async () => assert.fail('must not hash'),
       createAdmin: async () => assert.fail('must not create'),
-      logger: log.logger,
+      output: () => assert.fail('must not print'),
     });
     assert.equal(result, false);
-    assert.deepEqual(log.info, []);
   });
 });
 
-describe('flagDefaultAdminPassword', () => {
+describe('rotateDefaultAdminPassword', () => {
   const defaultAdmin = { _id: 'a1', password: 'hash-of-admin' };
   const compareWithAdmin = async (password: string, hashed: string) =>
     password === 'admin' && hashed === 'hash-of-admin';
 
-  it('flags the admin that still uses the default password', async () => {
-    const flagged: string[] = [];
+  it('replaces the legacy password and flags the admin', async () => {
+    const updates: {
+      id: string;
+      expected: string;
+      update: Record<string, unknown>;
+    }[] = [];
     const log = recordingLogger();
-    const result = await flagDefaultAdminPassword({
+    const out: string[] = [];
+    const result = await rotateDefaultAdminPassword({
       findDefaultAdmin: async () => defaultAdmin,
       comparePasswords: compareWithAdmin,
-      requirePasswordChange: async id => flagged.push(id),
+      hashPassword: async password => `hashed:${password}`,
+      updateAdmin: async (id, expected, update) => {
+        updates.push({ id, expected, update });
+        return true;
+      },
+      output: text => out.push(text),
       logger: log.logger,
     });
     assert.equal(result, true);
-    assert.deepEqual(flagged, ['a1']);
+    assert.equal(updates.length, 1);
+    const { id, expected, update } = updates[0];
+    assert.equal(id, 'a1');
+    assert.equal(expected, 'hash-of-admin');
+    assert.equal(update.passwordChangeRequired, true);
+    assert.equal(update.tokenVersion, 1);
+    const password = String(update.password).replace('hashed:', '');
+    assert.notEqual(password, 'admin');
+    assert.ok(out[0].includes(`Password: ${password}`));
     assert.equal(log.warn.length, 1);
-    assert.match(log.warn[0], /default password/);
-    assert.deepEqual(log.info, []);
+    assert.ok(!log.warn[0].includes(password));
   });
 
-  it('skips the comparison when the admin is already flagged', async () => {
-    const result = await flagDefaultAdminPassword({
-      findDefaultAdmin: async () => ({ ...defaultAdmin, passwordChangeRequired: true }),
-      comparePasswords: async () => assert.fail('must not compare'),
-      requirePasswordChange: async () => assert.fail('must not update'),
-      logger: recordingLogger().logger,
+  it('prints nothing when another instance replaced the password first', async () => {
+    const log = recordingLogger();
+    const result = await rotateDefaultAdminPassword({
+      findDefaultAdmin: async () => defaultAdmin,
+      comparePasswords: compareWithAdmin,
+      hashPassword: async password => `hashed:${password}`,
+      updateAdmin: async () => false,
+      output: () => assert.fail('must not print'),
+      logger: log.logger,
     });
     assert.equal(result, false);
+    assert.deepEqual(log.warn, []);
+  });
+
+  it('rotates even when the admin was already flagged', async () => {
+    const updates: string[] = [];
+    await rotateDefaultAdminPassword({
+      findDefaultAdmin: async () => ({ ...defaultAdmin, passwordChangeRequired: true }),
+      comparePasswords: compareWithAdmin,
+      hashPassword: async password => password,
+      updateAdmin: async id => {
+        updates.push(id);
+        return true;
+      },
+      output: () => {},
+      logger: recordingLogger().logger,
+    });
+    assert.deepEqual(updates, ['a1']);
+  });
+
+  it('uses the configured password when set', async () => {
+    const updates: Record<string, unknown>[] = [];
+    const out: string[] = [];
+    process.env.INITIAL_ADMIN_PASSWORD = 'configured-password-1';
+    await rotateDefaultAdminPassword({
+      findDefaultAdmin: async () => defaultAdmin,
+      comparePasswords: compareWithAdmin,
+      hashPassword: async password => `hashed:${password}`,
+      updateAdmin: async (_id, _expected, update) => {
+        updates.push(update);
+        return true;
+      },
+      output: text => out.push(text),
+      logger: recordingLogger().logger,
+    });
+    assert.equal(updates[0].password, 'hashed:configured-password-1');
+    assert.ok(!out[0].includes('configured-password-1'));
   });
 
   it('leaves an admin with a changed password untouched', async () => {
     const log = recordingLogger();
-    const result = await flagDefaultAdminPassword({
+    const result = await rotateDefaultAdminPassword({
       findDefaultAdmin: async () => ({ _id: 'a1', password: 'hash-of-other' }),
       comparePasswords: compareWithAdmin,
-      requirePasswordChange: async () => assert.fail('must not update'),
+      hashPassword: async () => assert.fail('must not hash'),
+      updateAdmin: async () => assert.fail('must not update'),
+      output: () => assert.fail('must not print'),
       logger: log.logger,
     });
     assert.equal(result, false);
@@ -124,10 +213,12 @@ describe('flagDefaultAdminPassword', () => {
   });
 
   it('does nothing without an admin named admin', async () => {
-    const result = await flagDefaultAdminPassword({
+    const result = await rotateDefaultAdminPassword({
       findDefaultAdmin: async () => null,
       comparePasswords: async () => assert.fail('must not compare'),
-      requirePasswordChange: async () => assert.fail('must not update'),
+      hashPassword: async () => assert.fail('must not hash'),
+      updateAdmin: async () => assert.fail('must not update'),
+      output: () => assert.fail('must not print'),
       logger: recordingLogger().logger,
     });
     assert.equal(result, false);

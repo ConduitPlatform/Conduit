@@ -315,7 +315,9 @@ export class DatabaseTransaction implements DatabaseOperations {
     query: Query<T>,
     options?: AuthzOptions,
   ): Promise<any> {
-    return this.query({ deleteOne: queryRequest(schemaName, query, options) });
+    return this.query({
+      deleteOne: queryRequest(schemaName, query, options, 'writeFilter'),
+    });
   }
 
   deleteMany<T>(
@@ -323,7 +325,9 @@ export class DatabaseTransaction implements DatabaseOperations {
     query: Query<T>,
     options?: AuthzOptions,
   ): Promise<any> {
-    return this.query({ deleteMany: queryRequest(schemaName, query, options) });
+    return this.query({
+      deleteMany: queryRequest(schemaName, query, options, 'writeFilter'),
+    });
   }
 
   countDocuments<T>(
@@ -331,7 +335,9 @@ export class DatabaseTransaction implements DatabaseOperations {
     query: Query<T>,
     options?: CountDocumentsOptions,
   ): Promise<number> {
-    return this.query({ countDocuments: queryRequest(schemaName, query, options) });
+    return this.query({
+      countDocuments: queryRequest(schemaName, query, options, 'readFilter'),
+    });
   }
 
   private query<R>(message: TransactionMessage): Promise<R> {

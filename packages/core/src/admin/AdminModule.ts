@@ -1,4 +1,5 @@
 import { isNaN } from 'lodash-es';
+import { status } from '@grpc/grpc-js';
 import {
   ConduitGrpcSdk,
   ConduitRouteActions,
@@ -16,7 +17,7 @@ import {
 import { comparePasswords, hashPassword } from './utils/auth.js';
 import {
   ensureInitialAdmin,
-  flagDefaultAdminPassword,
+  rotateDefaultAdminPassword,
   INITIAL_ADMIN_USERNAME,
 } from './utils/initialAdmin.js';
 import AdminConfigRawSchema from './config/index.js';
@@ -95,21 +96,21 @@ export default class AdminModule {
       loadReadinessConfig(),
     );
     this._sdkRoutes = [
-      adminRoutes.getLoginRoute(),
+      adminRoutes.getLoginRoute(this.grpcSdk),
       adminRoutes.getCreateAdminRoute(),
       adminRoutes.getAdminRoute(),
       adminRoutes.getAdminsRoute(),
       adminRoutes.deleteAdminUserRoute(),
-      adminRoutes.changePasswordRoute(),
+      adminRoutes.changePasswordRoute(this.grpcSdk),
       adminRoutes.getReadyRoute(this._readinessService),
       adminRoutes.getLiveRoute(),
       adminRoutes.toggleTwoFaRoute(this.grpcSdk),
-      adminRoutes.verifyQrCodeRoute(),
-      adminRoutes.verifyTwoFaRoute(),
+      adminRoutes.verifyQrCodeRoute(this.grpcSdk),
+      adminRoutes.verifyTwoFaRoute(this.grpcSdk),
       adminRoutes.changeUsersPasswordRoute(),
       adminRoutes.patchRouteMiddlewares(this),
       adminRoutes.getRouteMiddlewares(this),
-      adminRoutes.createApiTokenRoute(),
+      adminRoutes.createApiTokenRoute(this.grpcSdk),
       adminRoutes.getApiTokensRoute(),
       adminRoutes.deleteApiTokenRoute(),
       adminRoutes.getRealtimeTicketRoute(),
@@ -564,20 +565,34 @@ export default class AdminModule {
   private async bootstrapAdmin() {
     const admins = models.Admin.getInstance();
     const logger = ConduitGrpcSdk.Logger;
+    const hash = (password: string) =>
+      hashPassword(password, ConfigController.getInstance().config.auth.hashRounds);
+    const output = (banner: string) => process.stdout.write(`${banner}\n`);
     const created = await ensureInitialAdmin({
       countAdmins: () => admins.countDocuments({}),
-      hashPassword: password =>
-        hashPassword(password, ConfigController.getInstance().config.auth.hashRounds),
+      hashPassword: hash,
       createAdmin: admin => admins.create(admin),
-      logger,
+      output,
     });
     if (created) return;
-    await flagDefaultAdminPassword({
+    await rotateDefaultAdminPassword({
       findDefaultAdmin: () =>
         admins.findOne({ username: INITIAL_ADMIN_USERNAME }, { select: '+password' }),
       comparePasswords,
-      requirePasswordChange: adminId =>
-        admins.findByIdAndUpdate(adminId, { passwordChangeRequired: true }),
+      hashPassword: hash,
+      updateAdmin: async (adminId, expectedPasswordHash, update) => {
+        try {
+          const updated = await admins.updateOne(
+            { _id: adminId, password: expectedPasswordHash },
+            update,
+          );
+          return !!updated;
+        } catch (e) {
+          if ((e as { code?: number } | null)?.code === status.NOT_FOUND) return false;
+          throw e;
+        }
+      },
+      output,
       logger,
     });
   }

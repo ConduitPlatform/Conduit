@@ -1,4 +1,5 @@
 import { gql } from 'graphql-tag';
+import { graphQlQueryOf, isGraphQlPath } from './graphqlRequest.js';
 
 type GraphQlField = {
   name: string;
@@ -33,7 +34,8 @@ type PasswordChangeRequest = {
   method: string;
   path: string;
   originalUrl?: string;
-  body?: { query?: unknown };
+  query?: unknown;
+  body?: unknown;
 };
 
 const allowedRestRoutes = [
@@ -52,9 +54,9 @@ function allowedGqlField(field: GraphQlField) {
 
 /** Whether an admin that must change their password may perform this request. */
 export function isAllowedDuringPasswordChange(req: PasswordChangeRequest): boolean {
-  if (req.originalUrl?.startsWith('/graphql')) {
-    const query = req.body?.query;
-    if (typeof query !== 'string') return false;
+  if (isGraphQlPath(req.originalUrl)) {
+    const query = graphQlQueryOf(req);
+    if (query === null) return false;
     const fields = graphQlRootFields(query);
     return !!fields && fields.length > 0 && fields.every(allowedGqlField);
   }

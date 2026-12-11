@@ -40,7 +40,7 @@ export function generateToken(secret: string) {
   return { token: notp.totp.gen(bin) };
 }
 
-export function verifyToken(secret: string, token?: string, window = 4) {
+export function verifyToken(secret: string, token?: string, window = 1) {
   if (!token || !token.length) return null;
 
   const unformatted = secret.replace(/\W+/g, '').toUpperCase();

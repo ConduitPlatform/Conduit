@@ -42,16 +42,26 @@ function metadataWith(entries: Record<string, string>) {
 }
 
 describe('wrapGrpcFunctions module-name handling', () => {
-  it('strips client-sent module-name when GRPC_KEY is unset', () => {
-    const { seen, invoke } = wrap(undefined);
+  it('strips client-sent module-name on noAuth services when GRPC_KEY is unset', () => {
+    const { seen, invoke } = wrap(undefined, true);
     assert.equal(invoke(metadataWith({ 'module-name': 'other' })), null);
     assert.equal(seen.called, true);
     assert.deepEqual(seen.moduleName, []);
   });
 
+  it('rejects calls without calling the handler when GRPC_KEY is unset', () => {
+    const { seen, invoke } = wrap(undefined);
+    const error = invoke(metadataWith({ 'module-name': 'other' })) as any;
+    assert.equal(error?.code, status.PERMISSION_DENIED);
+    assert.match(error.message, /GRPC_KEY/);
+    assert.equal(seen.called, false);
+  });
+
   it('sets module-name from a verified grpc-token', () => {
     const { seen, invoke } = wrap(KEY);
-    const token = createSigner({ key: KEY })({ moduleName: 'database' });
+    const token = createSigner({ key: KEY, expiresIn: 60_000 })({
+      moduleName: 'database',
+    });
     const error = invoke(metadataWith({ 'grpc-token': token, 'module-name': 'other' }));
     assert.equal(error, null);
     assert.deepEqual(seen.moduleName, ['database']);
@@ -77,5 +87,52 @@ describe('wrapGrpcFunctions module-name handling', () => {
     assert.equal(invoke(metadataWith({ 'module-name': 'database' })), null);
     assert.equal(seen.called, true);
     assert.deepEqual(seen.moduleName, []);
+  });
+
+  it('rejects an expired grpc-token', () => {
+    const { seen, invoke } = wrap(KEY);
+    const iat = Math.floor(Date.now() / 1000) - 600;
+    const token = createSigner({ key: KEY, expiresIn: 60_000 })({
+      moduleName: 'database',
+      iat,
+    });
+    const error = invoke(metadataWith({ 'grpc-token': token }));
+    assert.equal(error?.code, status.PERMISSION_DENIED);
+    assert.equal(seen.called, false);
+  });
+
+  it('accepts a grpc-token without an expiry by default', () => {
+    const { seen, invoke } = wrap(KEY);
+    const token = createSigner({ key: KEY })({ moduleName: 'database' });
+    assert.equal(invoke(metadataWith({ 'grpc-token': token })), null);
+    assert.deepEqual(seen.moduleName, ['database']);
+  });
+
+  it('rejects a grpc-token without an expiry when expiry is required', () => {
+    process.env.GRPC_REQUIRE_TOKEN_EXPIRY = 'true';
+    try {
+      const { seen, invoke } = wrap(KEY);
+      const token = createSigner({ key: KEY })({ moduleName: 'database' });
+      const error = invoke(metadataWith({ 'grpc-token': token }));
+      assert.equal(error?.code, status.PERMISSION_DENIED);
+      assert.equal(seen.called, false);
+    } finally {
+      delete process.env.GRPC_REQUIRE_TOKEN_EXPIRY;
+    }
+  });
+
+  it('warns once per caller module for tokens without an expiry', () => {
+    const messages: string[] = [];
+    const original = console.warn;
+    console.warn = (m: string) => messages.push(String(m));
+    try {
+      const { invoke } = wrap(KEY);
+      const token = createSigner({ key: KEY })({ moduleName: 'warned-module' });
+      invoke(metadataWith({ 'grpc-token': token }));
+      invoke(metadataWith({ 'grpc-token': token }));
+      assert.equal(messages.filter(m => m.includes('warned-module')).length, 1);
+    } finally {
+      console.warn = original;
+    }
   });
 });

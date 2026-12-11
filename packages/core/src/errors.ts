@@ -77,6 +77,28 @@ export const errors = defineErrors({
     description: 'The two-factor code is not valid, try again with a fresh code',
   },
 
+  ADMIN_LOGIN_THROTTLED: {
+    grpcCode: status.RESOURCE_EXHAUSTED,
+    message: 'Too many failed attempts, try again later',
+    description: 'Too many failed login or verification attempts, retry after 15 minutes',
+  },
+  ADMIN_REAUTH_FAILED: {
+    grpcCode: status.PERMISSION_DENIED,
+    message: 'Password or verification code is incorrect',
+    description:
+      'This action requires the admin password and, when two-factor authentication is enabled, a valid code',
+  },
+  ADMIN_REAUTH_NOT_ALLOWED_FOR_API_TOKEN: {
+    grpcCode: status.PERMISSION_DENIED,
+    message: 'This action cannot be performed with an API token',
+    description: 'Log in with a password session to perform this action',
+  },
+  API_TOKEN_EXPIRY_TOO_LONG: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'expiresInDays must be between 1 and 365',
+    description: 'API tokens expire after at most 365 days, 90 days when omitted',
+  },
+
   // Admin management
   ADMIN_USERNAME_TAKEN: {
     grpcCode: status.ALREADY_EXISTS,
@@ -199,6 +221,11 @@ export const errors = defineErrors({
     grpcCode: status.INTERNAL,
     message: 'Failed to delete module configuration',
     description: 'The module configuration could not be deleted',
+  },
+  MODULE_NAME_MISMATCH: {
+    grpcCode: status.PERMISSION_DENIED,
+    message: 'Module name does not match the authenticated module',
+    description: 'A module can only register or report health for itself',
   },
   INVALID_MODULE_HEALTH_STATUS: {
     grpcCode: status.INVALID_ARGUMENT,
