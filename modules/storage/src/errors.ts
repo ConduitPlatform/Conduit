@@ -46,13 +46,12 @@ export const errors = defineErrors({
   FILE_TOO_LARGE: {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'File exceeds the maximum allowed size',
-    description: 'The file is larger than the configured maxFileSize (bytes).',
+    description: 'The file is larger than the configured maxFileSize.',
   },
   FILE_SIZE_REQUIRED: {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'File size must be declared',
-    description:
-      'Upload URLs for cloud storage providers require the size of the file (bytes) so that maxFileSize can be enforced on the upload.',
+    description: 'Upload URLs for cloud storage providers require the file size.',
   },
   INVALID_FILE_DATA: {
     grpcCode: status.INVALID_ARGUMENT,

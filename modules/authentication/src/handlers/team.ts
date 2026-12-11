@@ -45,10 +45,6 @@ import { OAUTH_CALLBACK, TokenType } from '../constants/index.js';
 import { v4 as uuid } from 'uuid';
 import { isEmpty, isNil } from 'lodash-es';
 
-/**
- * Invitation user data is applied to the account that accepts the invitation, so it is held
- * to the same rules as registration data: extension fields only, no protected fields.
- */
 export function assertInviteUserData(userData: unknown): void {
   if (isNil(userData)) return;
   try {
@@ -71,8 +67,6 @@ const TEAM_ROLES: string[] = TeamAuthz.relations.map(relation => relation.name);
 const DEFAULT_PAGE_SIZE = 25;
 const MAX_PAGE_SIZE = 100;
 
-// page bounds for list endpoints: non-finite or non-positive values fall back to the
-// default, the limit is capped and skip is never negative
 function clampPage(skip: unknown, limit: unknown) {
   const parsedLimit = Number(limit);
   const parsedSkip = Number(skip);
@@ -182,7 +176,6 @@ export class TeamsHandler implements IAuthenticationStrategy {
     if (!inviteToken.data.email) {
       return false;
     }
-    // only the address the invitation was issued to can be marked as verified
     return !!email && inviteToken.data.email === email;
   }
 
@@ -205,9 +198,6 @@ export class TeamsHandler implements IAuthenticationStrategy {
       const emailMatches = !!user.email && user.email === inviteToken.data.email;
       const mismatchAllowed =
         !!ConfigController.getInstance().config.teams.allowEmailMismatchForInvites;
-      // an email-bound invitation is accepted by the verified owner of that address; an
-      // unverified holder of the address is treated like any other user (accepted only
-      // when `allowEmailMismatchForInvites` is on)
       const verifiedOwner = emailMatches && user.isVerified === true;
       if (!verifiedOwner && !mismatchAllowed) {
         throw new ModuleError(errors.TEAM_INVITE_EMAIL_MISMATCH);
@@ -244,7 +234,6 @@ export class TeamsHandler implements IAuthenticationStrategy {
 
   async getUserInvites(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { email, isVerified } = call.request.context.user;
-    // invitations are listed only for a verified, non-empty address
     if (typeof email !== 'string' || email.length === 0 || isVerified !== true) {
       return { invites: [] };
     }
@@ -515,9 +504,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
     return 'Users removed from team';
   }
 
-  // every relation the user holds on the team, paging through all results
   private async findMemberRoles(member: string, teamId: string): Promise<string[]> {
-    const pageSize = MAX_PAGE_SIZE;
     const roles: string[] = [];
     let skip = 0;
     for (;;) {
@@ -525,12 +512,12 @@ export class TeamsHandler implements IAuthenticationStrategy {
         subject: 'User:' + member,
         resource: 'Team:' + teamId,
         skip,
-        limit: pageSize,
+        limit: MAX_PAGE_SIZE,
       });
       if (!page || page.relations.length === 0) break;
       roles.push(...page.relations.map(r => r.relation));
       skip += page.relations.length;
-      if (skip >= (page.count ?? 0) || page.relations.length < pageSize) break;
+      if (skip >= (page.count ?? 0) || page.relations.length < MAX_PAGE_SIZE) break;
     }
     return roles;
   }
@@ -764,8 +751,6 @@ export class TeamsHandler implements IAuthenticationStrategy {
       throw new ModuleError(errors.TEAM_PERMISSION_DENIED);
     }
 
-    // only email-bound invitations are removed here; persistent invitations are
-    // removed by token
     if (typeof email === 'string' && email.length > 0) {
       await Token.getInstance().deleteOne({
         tokenType: TokenType.TEAM_INVITE_TOKEN,

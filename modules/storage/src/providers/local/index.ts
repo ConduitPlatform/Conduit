@@ -69,9 +69,7 @@ function canonicalizeSignedExtraParams(params?: URLSearchParams): string {
 }
 
 export interface UploadNonceStore {
-  /** Marks a nonce as used. Resolves to false when it was already used. */
   consume(nonce: string, ttlMs: number): Promise<boolean>;
-  /** Makes a consumed nonce usable again (for an upload that did not complete). */
   release(nonce: string): Promise<void>;
 }
 
@@ -108,7 +106,6 @@ export class LocalStorage implements IStorageProvider {
   private _realRoot?: string;
   private _nonceStore: UploadNonceStore = new MemoryUploadNonceStore();
 
-  /** Replaces the single-use upload URL store (e.g. with a shared one for multiple replicas). */
   setUploadNonceStore(store: UploadNonceStore): void {
     this._nonceStore = store;
   }
@@ -326,10 +323,7 @@ export class LocalStorage implements IStorageProvider {
     });
   }
 
-  /**
-   * Streams an upload into a temporary file next to the target and moves it into
-   * place once complete, enforcing the maximum file size on the received bytes.
-   */
+  // streams into a temporary file and moves it into place once complete
   private receiveUpload(
     req: IncomingMessage,
     res: ServerResponse,

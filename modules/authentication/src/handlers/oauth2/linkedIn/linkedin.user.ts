@@ -1,4 +1,3 @@
-/** Response of the OpenID Connect userinfo endpoint. */
 export interface LinkedInUser {
   sub: string;
   email?: string;

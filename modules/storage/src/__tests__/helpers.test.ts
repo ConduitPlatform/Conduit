@@ -18,9 +18,9 @@ import {
   resolveFileId,
   resolveScope,
   resolveUserId,
-  SYSTEM_FILE_OWNER,
   rethrowGrpcOrInternal,
 } from '../authz/helpers.js';
+import { SYSTEM_FILE_OWNER } from '../constants/owner.js';
 
 const originalConfig = ConfigController.getInstance().config;
 

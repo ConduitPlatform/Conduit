@@ -54,7 +54,7 @@ import {
   type EmbeddingSchemaOptions,
   type SchemaExtensionInfo,
   assertSearchReadable,
-  hiddenFieldNames,
+  isHiddenField,
 } from '../utils/schemaPolicy.js';
 import { clampClientSearchLimit } from '../utils/clientSearchContext.js';
 import { validateEmbeddingConfigInput } from '../utils/validateEmbeddingConfig.js';
@@ -608,10 +608,10 @@ export class EmbeddingsApi {
       adminOperator,
     });
     if (clientCaller) {
-      const hidden = hiddenFieldNames(schema.fields, [
-        config.targetField,
-        sourceHashField(config.targetField),
-      ]);
+      const hidden = new Set([config.targetField, sourceHashField(config.targetField)]);
+      for (const [name, definition] of Object.entries(schema.fields ?? {})) {
+        if (isHiddenField(definition)) hidden.add(name);
+      }
       for (const result of results) {
         const document = result.document as Record<string, unknown> | undefined;
         if (!document || typeof document !== 'object') continue;

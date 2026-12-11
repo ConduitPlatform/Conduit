@@ -149,7 +149,6 @@ export class MagicLinkHandlers implements IAuthenticationStrategy {
     if (!realmCtx) assertGlobalStrategyAvailable('magicLink');
     const user: User | null =
       (await resolveSignInPrincipal(realmCtx, { email }, 'magicLink'))?.user ?? null;
-    // unknown addresses and guests get the same answer as everyone else
     if (isNil(user) || user.isAnonymous) return 'token sent';
 
     await issueMagicLinkToken({

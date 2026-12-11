@@ -64,7 +64,7 @@ export class AdminFileHandlers {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
 
-    return sanitizeFileForResponse(file, { includeOwner: true });
+    return sanitizeFileForResponse(file, true);
   }
 
   async createFile(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {

@@ -81,7 +81,6 @@ export class GoogleHandlers extends OAuth2<GoogleUser, OAuth2Settings> {
         throw new ModuleError(errors.OAUTH_PROVIDER_REQUEST_FAILED, error?.message);
       });
 
-    // the address matches accounts only when Google reports it as verified
     return {
       id: googleUser.id,
       email: emailIfVerified(googleUser.email, googleUser.verified_email),

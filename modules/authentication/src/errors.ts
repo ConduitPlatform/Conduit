@@ -230,8 +230,7 @@ export const errors = {
     conduitCode: 'USER_ID_REQUIRED',
     grpcCode: status.INTERNAL,
     message: 'A user id is required',
-    description:
-      'An internal operation was called without the id of the user it applies to',
+    description: 'An internal operation was called without a user id',
   },
   USER_DATA_INVALID: {
     conduitCode: 'USER_DATA_INVALID',
@@ -564,8 +563,7 @@ export const errors = {
     conduitCode: 'OAUTH_LINK_UNVERIFIED_ACCOUNT',
     grpcCode: status.PERMISSION_DENIED,
     message: 'The email of the existing account has not been verified',
-    description:
-      'An account with this email exists but its email is not verified; verify the email before linking a provider account',
+    description: 'The account to link has an unverified email',
   },
   OAUTH_DISCOVERY_REDIRECT_MISSING: {
     conduitCode: 'OAUTH_DISCOVERY_REDIRECT_MISSING',

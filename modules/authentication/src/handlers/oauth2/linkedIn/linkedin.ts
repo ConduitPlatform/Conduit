@@ -11,20 +11,16 @@ import linkedInParameters from './linkedin.json' with { type: 'json' };
 import axios from 'axios';
 import { errors } from '../../../errors.js';
 import { LinkedInUser } from './linkedin.user.js';
-import {
-  LINKEDIN_DEFAULT_SCOPES,
-  LINKEDIN_USERINFO_URL,
-  mapLinkedInProfile,
-} from './linkedin.profile.js';
+import { mapLinkedInProfile } from './linkedin.profile.js';
 
 export class LinkedInHandlers extends OAuth2<LinkedInUser, OAuth2Settings> {
   constructor(grpcSdk: ConduitGrpcSdk, config: { linkedin: ProviderConfig }) {
     super(grpcSdk, 'linkedin', new OAuth2Settings(config.linkedin, linkedInParameters));
-    this.defaultScopes = [...LINKEDIN_DEFAULT_SCOPES];
+    this.defaultScopes = ['openid', 'profile', 'email'];
   }
 
   async connectWithProvider(details: ConnectionParams): Promise<Payload<LinkedInUser>> {
-    const linkedInProfile = await axios.get(LINKEDIN_USERINFO_URL, {
+    const linkedInProfile = await axios.get('https://api.linkedin.com/v2/userinfo', {
       headers: {
         Authorization: `Bearer ${details.accessToken}`,
       },

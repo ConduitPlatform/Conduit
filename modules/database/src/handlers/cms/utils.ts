@@ -14,18 +14,6 @@ export function findSchema(
   return database.getSchemaModel(schemaName).model;
 }
 
-function getAllowedModuleSchemas(): string[] {
-  try {
-    const configured = (
-      ConfigController.getInstance().config as
-        { cms?: { populatableModuleSchemas?: string[] } } | undefined
-    )?.cms?.populatableModuleSchemas;
-    return Array.isArray(configured) ? configured : [];
-  } catch {
-    return [];
-  }
-}
-
 function schemaInfo(
   database: DatabaseAdapter<MongooseSchema | SequelizeSchema>,
   name: string,
@@ -38,7 +26,6 @@ function schemaInfo(
   }
 }
 
-/** Applies the populate read rules of every relation hop to a client request. */
 export function assertClientPopulate(
   database: DatabaseAdapter<MongooseSchema | SequelizeSchema>,
   schemaName: string,
@@ -50,12 +37,12 @@ export function assertClientPopulate(
   if (!root) return;
   assertPopulateAllowed(populate, root, {
     resolveSchema: name => schemaInfo(database, name),
-    allowedModuleSchemas: getAllowedModuleSchemas(),
+    allowedModuleSchemas:
+      ConfigController.getInstance().config.cms.populatableModuleSchemas,
     authenticated: !!userId,
   });
 }
 
-/** Schema fields as compiled for reads, used to validate client sort keys. */
 export function getSortableFields(model: Schema): Record<string, unknown> {
   const original = model.originalSchema as unknown as {
     compiledFields?: Record<string, unknown>;

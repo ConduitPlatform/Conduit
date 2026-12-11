@@ -37,12 +37,4 @@ describe('schema collision helper', () => {
   it('returns undefined when nothing clashes', () => {
     expect(findSchemaCollision({ name: 'Post' }, registered, collection)).toBeUndefined();
   });
-
-  it('can skip schemas by owner', () => {
-    expect(
-      findSchemaCollision({ name: 'user' }, registered, collection, {
-        ignoreOwner: owner => owner === 'authentication',
-      }),
-    ).toBeUndefined();
-  });
 });

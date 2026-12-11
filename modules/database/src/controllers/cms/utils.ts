@@ -14,7 +14,11 @@ import { CmsHandlers } from '../../handlers/cms/crud.handler.js';
 import { ConduitBuiltRoute } from '../../interfaces/index.js';
 import { RouteBuilder } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
-import { findSchemaCollision, SchemaRef } from '../../utils/schemaCollision.js';
+import {
+  CollectionNameResolver,
+  findSchemaCollision,
+  SchemaRef,
+} from '../../utils/schemaCollision.js';
 
 export function compareFunction(schemaA: ConduitModel, schemaB: ConduitModel): number {
   const hasA = [];
@@ -483,23 +487,23 @@ export function getOps(
   return routesArray;
 }
 
-export interface RouteCollisionContext {
+interface RouteCollisionContext {
   registered: Iterable<SchemaRef>;
-  getCollectionName: (schema: { name: string; collectionName?: string }) => string;
+  getCollectionName: CollectionNameResolver;
 }
 
 export function sortAndConstructRoutes(
   schemas: Indexable,
   handlers: CmsHandlers,
-  collisions?: RouteCollisionContext,
+  collisions: RouteCollisionContext,
 ) {
   let routesArray: ConduitBuiltRoute[] = [];
   const schemaSort = [];
-  // the registry may be a single-pass iterator; materialise it once for all schemas
-  const registered = collisions ? Array.from(collisions.registered) : [];
+  // the registry may be a single-pass iterator
+  const registered = Array.from(collisions.registered);
   for (const k in schemas) {
     const schema = schemas[k];
-    if (collisions && (!schema.ownerModule || schema.ownerModule === 'database')) {
+    if (!schema.ownerModule || schema.ownerModule === 'database') {
       const clash = findSchemaCollision(
         schema,
         registered.filter(

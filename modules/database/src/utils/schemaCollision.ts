@@ -9,26 +9,20 @@ export interface SchemaCollision {
   with: string;
 }
 
-type CollectionNameResolver = (schema: {
+export type CollectionNameResolver = (schema: {
   name: string;
   collectionName?: string;
 }) => string;
 
-/**
- * Finds a registered schema whose name or storage collection clashes with the
- * candidate, ignoring letter case. A schema never collides with itself (same name
- * for the collection comparison), so the helper can also be used for updates.
- */
+// case-insensitive clash of the candidate's name or storage collection with a registered schema
 export function findSchemaCollision(
   candidate: { name: string; collectionName?: string },
   registered: Iterable<SchemaRef>,
   getCollectionName: CollectionNameResolver,
-  options: { ignoreOwner?: (owner: string | undefined) => boolean } = {},
 ): SchemaCollision | undefined {
   const candidateName = candidate.name.toLowerCase();
   const candidateCollection = getCollectionName(candidate).toLowerCase();
   for (const other of registered) {
-    if (options.ignoreOwner?.(other.ownerModule)) continue;
     if (other.name.toLowerCase() === candidateName) {
       return { reason: 'name', with: other.name };
     }

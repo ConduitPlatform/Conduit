@@ -87,8 +87,7 @@ export const errors = defineErrors({
   MESSAGE_FILES_NOT_ACCESSIBLE: {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'One or more attached files do not exist or are not accessible',
-    description:
-      'Attached files must exist and be public or owned by the sender, and the storage module must be available',
+    description: 'Attached files must be accessible to the sender',
   },
   MESSAGE_FILES_REQUIRED: {
     grpcCode: status.INVALID_ARGUMENT,

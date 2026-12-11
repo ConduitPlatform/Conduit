@@ -9,7 +9,7 @@ export default {
       default: '',
     },
     trustEmail: {
-      doc: 'Use the Microsoft profile mail to match existing accounts when the app is multi-tenant (empty, common, organizations or consumers tenant). Mail is always used when a specific tenantId is set. Without either, accounts are matched by the Microsoft id only.',
+      doc: 'Match existing accounts by the Microsoft profile mail in multi-tenant apps. Always on when a specific tenantId is set.',
       format: 'Boolean',
       default: false,
     },

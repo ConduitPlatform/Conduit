@@ -2,10 +2,6 @@ import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { isRecord } from './common.logic.js';
 
-/**
- * Extension fields a client may not write by default: they commonly carry privilege or
- * billing state. Configurable through `userData.protectedFields`.
- */
 export const DEFAULT_PROTECTED_USER_FIELDS = [
   'role',
   'roles',
@@ -44,10 +40,7 @@ export function assertUserData(
   }
 }
 
-/**
- * The extension fields of `userData`: top-level keys that are neither base User fields
- * nor protected fields.
- */
+/** The extension fields of `userData`: top-level keys that are neither base nor protected. */
 export function pickUserExtensionData(
   userData: Record<string, unknown>,
   baseFields: string[],

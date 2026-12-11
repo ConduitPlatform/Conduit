@@ -153,7 +153,7 @@ describe('forgotPassword', () => {
 const GENERIC_RESET =
   'If the email address is valid, a password reset link will be sent to it.';
 
-describe('account enumeration', () => {
+describe('account state answers', () => {
   it('answers a reset request the same for guests, passwordless and throttled accounts', async () => {
     table('User').push(
       { _id: 'u-guest', email: 'guest@example.com', isAnonymous: true, active: true },

@@ -100,24 +100,24 @@ export default {
   enforceFileOwnership: {
     format: 'Boolean',
     default: true,
-    doc: 'When authorization is disabled, restrict updates and deletes of private files that have an owner to that owner (see privateFileReadAccess for reads). Set to false to disable the ownership rules.',
+    doc: 'When authorization is disabled, only the owner can update or delete a private file',
   },
   legacyUnownedFileAccess: {
     format: 'String',
     enum: ['authenticated', 'deny'],
     default: 'authenticated',
-    doc: 'Read access, when authorization is disabled, to private files created before ownership was recorded (no owner): any authenticated user (default) or no client access. These files are read-only for clients.',
+    doc: 'When authorization is disabled, who can read private files that have no owner',
   },
   privateFileReadAccess: {
     format: 'String',
     enum: ['owner', 'authenticated'],
     default: 'authenticated',
-    doc: 'When authorization is disabled, who can read private files that belong to a user: any authenticated user (default, so that e.g. chat recipients can open attachments) or only the owner. Updates and deletes are always owner-only. Private files created without a user (admin and service uploads) are never readable by clients.',
+    doc: 'When authorization is disabled, who can read private files that belong to a user',
   },
   maxFileSize: {
     format: 'Number',
     default: 52428800,
-    doc: 'Maximum size of an uploaded file, in bytes (default 52428800, 50 MiB). Cloud upload URL generation requires a declared size while this is set, and S3-compatible providers enforce it on the signed upload.',
+    doc: 'Maximum size of an uploaded file, in bytes. Cloud upload URLs require a declared size',
   },
   suffixOnNameConflict: {
     format: 'Boolean',

@@ -4,7 +4,7 @@ import { getConduitCode } from '@conduitplatform/grpc-sdk';
 import { ConfigController } from '@conduitplatform/module-tools';
 import {
   assertBase64WithinLimit,
-  assertDeclaredSizeWithinLimit,
+  assertUploadSizeDeclared,
   base64DecodedSize,
   getMaxFileSize,
 } from './index.js';
@@ -30,11 +30,11 @@ describe('file size limit', () => {
 
   it('rejects declared sizes and data above the limit', () => {
     ConfigController.getInstance().config = { maxFileSize: 4 };
-    assertDeclaredSizeWithinLimit(4);
-    assertDeclaredSizeWithinLimit(undefined);
+    assertUploadSizeDeclared(4);
+    assertUploadSizeDeclared(undefined);
     assertBase64WithinLimit(Buffer.from('abcd').toString('base64'));
     for (const run of [
-      () => assertDeclaredSizeWithinLimit(5),
+      () => assertUploadSizeDeclared(5),
       () => assertBase64WithinLimit(Buffer.from('abcde').toString('base64')),
     ]) {
       assert.throws(run, (error: unknown) => getConduitCode(error) === 'FILE_TOO_LARGE');

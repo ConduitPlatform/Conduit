@@ -5,7 +5,7 @@ import { isSyntheticSid } from '../handlers/tokenClaims.logic.js';
 
 const BATCH_SIZE = 500;
 
-/** An undefined filter value would widen a sweep to rows it was not meant to reach. */
+// an undefined filter value would widen a sweep
 function assertDefinedFilter(query: Record<string, unknown>): void {
   for (const [key, value] of Object.entries(query)) {
     if (value === undefined) {
@@ -80,10 +80,8 @@ export async function deleteSessionTokens(
 }
 
 /**
- * Ends every session of the user except the one making the call: its refresh row
- * (`sessionId`), the access tokens linked to it and its access token row
- * (`accessTokenId`) are kept. Without either
- * the current session cannot be told apart and every session of the user ends.
+ * Ends every session of the user except the current one (`sessionId`, `accessTokenId`).
+ * Without either, every session of the user ends.
  */
 export async function revokeOtherSessions(
   userId: string,
@@ -98,7 +96,6 @@ export async function revokeOtherSessions(
     AccessToken.getInstance().deleteMany({
       user: userId,
       ...(keepAccess ? { _id: { $ne: keepAccess } } : {}),
-      // the other tokens of the current session (sudo, renewed) stay with it
       ...(keepRefresh ? { session: { $ne: sessionId } } : {}),
     } as Query<AccessToken>),
     deleteRefreshTokensAndRevoke(
@@ -109,8 +106,7 @@ export async function revokeOtherSessions(
       context,
     ),
   ]);
-  // uuid sessions (no refresh row) are indexed per user: they all end except the current
-  // one, when it is such a session
+  // uuid sessions have no refresh row and are indexed per user
   const currentIsUuidSession = sessionId !== undefined && !keepRefresh;
   await revokeSessions([], context, {
     userIds: [userId],

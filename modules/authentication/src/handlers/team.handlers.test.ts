@@ -112,6 +112,7 @@ beforeEach(() => {
       invites: { enabled: true, sendEmail: false, inviteUrl: 'http://invite' },
       allowAddWithoutInvite: true,
     },
+    userData: { protectedFields: ['role'] },
   };
   table('Team').push({ _id: TEAM, name: 'Team 1', isDefault: false });
   table('User').push(
@@ -428,7 +429,6 @@ describe('getUserInvites', () => {
       tokenType: 'TEAM_INVITE_TOKEN',
       token: 'mail',
       data: { teamId: TEAM, role: 'member', email },
-      'data.email': email,
     });
     // an invitation without an address is never listed
     table('Token').push({
@@ -557,7 +557,6 @@ describe('invitation deletion', () => {
       tokenType: 'TEAM_INVITE_TOKEN',
       token: 'mail',
       data: { teamId: TEAM, role: 'member', email: 'a@example.com' },
-      'data.teamId': TEAM,
     });
     let deletes = 0;
     const original = Token.getInstance().deleteOne;

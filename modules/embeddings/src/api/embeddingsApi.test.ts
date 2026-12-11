@@ -1496,9 +1496,7 @@ describe('client search read permissions', () => {
         assertSearchReadable(
           withRead({ enabled: true }),
           { ownerModule: 'chat' },
-          {
-            userId: 'u1',
-          },
+          { userId: 'u1' },
         ),
       denied,
     );

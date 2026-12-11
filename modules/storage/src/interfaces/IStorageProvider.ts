@@ -3,11 +3,6 @@ export type UrlOptions = {
   fileName?: string;
 };
 
-export type UploadUrlOptions = {
-  /** Declared size of the upload, in bytes. */
-  size?: number;
-};
-
 export interface IStorageProvider {
   store(fileName: string, data: any, isPublic?: boolean): Promise<boolean | Error>;
 
@@ -56,11 +51,7 @@ export interface IStorageProvider {
 
   getPublicUrl(fileName: string, containerIsPublic?: boolean): Promise<string | Error>;
 
-  /**
-   * A URL the client uploads the file to. `options.size` is the declared size in bytes;
-   * providers that can bind it to the signed request do so.
-   */
-  getUploadUrl(fileName: string, options?: UploadUrlOptions): Promise<string | Error>;
+  getUploadUrl(fileName: string, size?: number): Promise<string | Error>;
 
   /**
    * Releases provider resources (e.g. local HTTP file server).

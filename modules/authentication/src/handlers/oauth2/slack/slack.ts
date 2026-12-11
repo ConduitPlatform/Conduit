@@ -33,7 +33,6 @@ export class SlackHandlers extends OAuth2<SlackUser, OAuth2Settings> {
       },
     );
     const profile = slackResponse.data.profile;
-    // the profile holds no user id: it comes from the token's identity
     const identity: SlackAuthTestResponse = await axios.get(
       'https://slack.com/api/auth.test',
       {
@@ -49,7 +48,6 @@ export class SlackHandlers extends OAuth2<SlackUser, OAuth2Settings> {
         message: 'Authentication with slack failed',
       });
     }
-    // accounts linked before the user id was used hold the avatar hash as their id
     await migrateLegacySlackId(User.getInstance(), {
       userId,
       legacyId: profile.avatar_hash,

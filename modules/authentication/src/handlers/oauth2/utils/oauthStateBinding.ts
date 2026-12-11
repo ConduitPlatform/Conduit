@@ -1,21 +1,18 @@
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 
-/** Name of the cookie that ties an OAuth callback to the browser that started the flow. */
 export const OAUTH_STATE_COOKIE = 'cnd_oauth_state';
-/** Path of the OAuth callback routes, relative to the router's host URL. */
-export const OAUTH_STATE_COOKIE_PATH = '/hook/authentication';
-/** Same lifetime as the state token. */
-export const OAUTH_STATE_COOKIE_MAX_AGE_MS = 10 * 60 * 1000;
+const OAUTH_STATE_COOKIE_PATH = '/hook/authentication';
+const OAUTH_STATE_COOKIE_MAX_AGE_MS = 10 * 60 * 1000;
 
-export type StateBindingMode = 'auto' | 'required' | 'off';
+type StateBindingMode = 'auto' | 'required' | 'off';
 
-export interface StateBindingConfig {
+interface StateBindingConfig {
   oAuth?: { stateBinding?: unknown };
   accessTokens?: { setCookie?: unknown };
   refreshTokens?: { setCookie?: unknown };
 }
 
-export interface StateBindingCookie {
+interface StateBindingCookie {
   name: string;
   value: string;
   options: {
@@ -27,11 +24,7 @@ export interface StateBindingCookie {
   };
 }
 
-/**
- * The cookie path of the callback routes: the path of the router's host URL (it may be
- * served under a prefix) followed by the callback prefix. Falls back to the bare prefix
- * when the host URL is not set or not an absolute URL.
- */
+// the router may be served under a path prefix
 export function stateCookiePath(hostUrl?: unknown): string {
   if (typeof hostUrl !== 'string' || hostUrl === '') return OAUTH_STATE_COOKIE_PATH;
   try {
@@ -42,11 +35,6 @@ export function stateCookiePath(hostUrl?: unknown): string {
   }
 }
 
-/**
- * Whether a request comes from a browser: browsers send fetch metadata or an `Origin`
- * header, and navigations ask for HTML. Other clients (native apps, scripts) do not keep
- * the cookie the init response sets.
- */
 export function isBrowserRequest(headersInput: object | undefined): boolean {
   if (!headersInput) return false;
   const headers = headersInput as Record<string, unknown>;
@@ -61,24 +49,15 @@ export function resolveStateBindingMode(config: StateBindingConfig): StateBindin
   return mode === 'required' || mode === 'off' ? mode : 'auto';
 }
 
-/**
- * Whether the flow is bound to the browser that started it. `required` always binds, `off`
- * never does. `auto` binds when tokens are delivered as cookies and the init request comes
- * from a browser, which is the client that stores the binding cookie.
- */
-export function shouldBindState(
-  config: StateBindingConfig,
-  request: { browser?: boolean } = {},
-): boolean {
+export function shouldBindState(config: StateBindingConfig, browser = true): boolean {
   switch (resolveStateBindingMode(config)) {
     case 'off':
       return false;
     case 'required':
       return true;
-    default: {
-      if (request.browser === false) return false;
+    default:
+      if (!browser) return false;
       return !!(config.accessTokens?.setCookie || config.refreshTokens?.setCookie);
-    }
   }
 }
 
@@ -91,7 +70,6 @@ export function createStateNonce(): { nonce: string; hash: string } {
   return { nonce, hash: hashStateNonce(nonce) };
 }
 
-/** Whether the nonce from the cookie matches the hash stored in the state data. */
 export function verifyStateNonce(storedHash: unknown, cookieValue: unknown): boolean {
   if (typeof storedHash !== 'string' || typeof cookieValue !== 'string') return false;
   if (storedHash === '' || cookieValue === '') return false;
@@ -100,10 +78,7 @@ export function verifyStateNonce(storedHash: unknown, cookieValue: unknown): boo
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-/**
- * The binding cookie. A callback delivered by a cross-site POST (`form_post` response mode)
- * does not carry a `Lax` cookie, so those flows use `None` (still `Secure`).
- */
+// a cross-site `form_post` callback does not carry a `Lax` cookie
 export function buildStateCookie(
   nonce: string,
   crossSiteCallback: boolean = false,
@@ -122,12 +97,10 @@ export function buildStateCookie(
   };
 }
 
-/** A fresh PKCE code verifier (RFC 7636, 43 characters). */
 export function generateCodeVerifier(): string {
   return randomBytes(32).toString('base64url');
 }
 
-/** The S256 code challenge of a verifier. */
 export function codeChallengeFor(verifier: string): string {
   return createHash('sha256').update(verifier).digest('base64url');
 }

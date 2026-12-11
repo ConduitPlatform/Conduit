@@ -125,10 +125,6 @@ export async function indexUserSession(
   }
 }
 
-/**
- * The indexed uuid sessions of the users, removed from the index. The `keep` sessions stay
- * indexed and are not returned.
- */
 async function takeIndexedSessions(
   userIds: string[],
   keep: string[] = [],

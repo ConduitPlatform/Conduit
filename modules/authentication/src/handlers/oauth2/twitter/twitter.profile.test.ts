@@ -1,12 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mapTwitterProfile, TWITTER_PROFILE_FIELDS } from './twitter.profile.js';
+import { mapTwitterProfile } from './twitter.profile.js';
 
 describe('mapTwitterProfile', () => {
-  it('requests the confirmed email field', () => {
-    assert.equal(TWITTER_PROFILE_FIELDS, 'user.fields=confirmed_email');
-  });
-
   it('maps the confirmed email to the payload email', () => {
     const result = mapTwitterProfile({
       id: '42',

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { LINKEDIN_DEFAULT_SCOPES, mapLinkedInProfile } from './linkedin.profile.js';
+import { mapLinkedInProfile } from './linkedin.profile.js';
 
 describe('mapLinkedInProfile', () => {
   it('uses sub as id and keeps a verified email', () => {
@@ -43,9 +43,5 @@ describe('mapLinkedInProfile', () => {
   it('returns undefined without a sub', () => {
     assert.equal(mapLinkedInProfile(undefined), undefined);
     assert.equal(mapLinkedInProfile({ email: 'a@example.com' } as any), undefined);
-  });
-
-  it('defaults to the OpenID Connect scopes', () => {
-    assert.deepEqual(LINKEDIN_DEFAULT_SCOPES, ['openid', 'profile', 'email']);
   });
 });

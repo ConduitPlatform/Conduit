@@ -146,7 +146,6 @@ export class UsernameHandlers implements IAuthenticationStrategy {
       select: '+hashedPassword',
     });
     if (isNil(principal)) {
-      // an unknown account answers as slowly as a wrong password
       await AuthUtils.dummyPasswordCheck(password);
       throw new ModuleError(errors.INVALID_CREDENTIALS);
     }

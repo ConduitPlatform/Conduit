@@ -64,7 +64,7 @@ export class AdminRoutes {
     const filesCount = await File.getInstance().countDocuments(query);
 
     return {
-      files: await sanitizeFilesForResponse(files, { includeOwner: true }),
+      files: await sanitizeFilesForResponse(files, true),
       filesCount,
     };
   }

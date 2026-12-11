@@ -48,6 +48,15 @@ import { verifyAppleIdentityToken } from '../../../utils/appleIdentityToken.js';
 import { resolveAppleSigningKey } from '../../../utils/appleSigningKey.js';
 import { DISCOVERY_RESPONSE_FIELDS, discoverWithOAuth } from '../../realmDiscovery.js';
 
+function appleUserParams(payload: JwtPayload, userData: Indexable) {
+  const verified = isAppleEmailVerified(payload.email_verified);
+  return {
+    id: payload.sub!,
+    email: verified ? payload.email : undefined,
+    data: { ...userData, email_verified: verified } as AppleUser,
+  };
+}
+
 export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
   private readonly jwksClient = jwksRsa({
     jwksUri: 'https://appleid.apple.com/auth/keys',
@@ -199,15 +208,7 @@ export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
     }
     const userData = (params.user ?? {}) as Indexable;
 
-    const userParams = {
-      id: payload.sub!,
-      // the address is used to match accounts only when Apple attests it
-      email: isAppleEmailVerified(payload.email_verified) ? payload.email : undefined,
-      data: {
-        ...userData,
-        email_verified: isAppleEmailVerified(payload.email_verified),
-      } as AppleUser,
-    };
+    const userParams = appleUserParams(payload, userData);
     const redirectUri =
       AuthUtils.validateRedirectUri(stateToken.data.customRedirectUri) ??
       providerClient.redirect_uri;
@@ -299,15 +300,7 @@ export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
     }
     const userData = (params.user ?? {}) as Indexable;
 
-    const userParams = {
-      id: payload.sub!,
-      // the address is used to match accounts only when Apple attests it
-      email: isAppleEmailVerified(payload.email_verified) ? payload.email : undefined,
-      data: {
-        ...userData,
-        email_verified: isAppleEmailVerified(payload.email_verified),
-      } as AppleUser,
-    };
+    const userParams = appleUserParams(payload, userData);
     if (stateToken.data.discover === true) {
       // the native client is an API client: the answer is the JSON of the discovery
       await Token.getInstance().deleteOne(stateToken);

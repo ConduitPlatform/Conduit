@@ -26,7 +26,6 @@ export class GitlabHandlers extends OAuth2<GitlabUser, OAuth2Settings> {
     });
     return {
       id: gitlabProfile.data.id,
-      // GitLab only sets confirmed_at once the primary email is confirmed
       email: emailIfVerified(gitlabProfile.data.email, !!gitlabProfile.data.confirmed_at),
       data: { ...gitlabProfile.data },
     };

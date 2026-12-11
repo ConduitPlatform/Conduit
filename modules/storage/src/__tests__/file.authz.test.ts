@@ -933,8 +933,8 @@ describe('upload URL declared size', () => {
     const storage = {
       container: () => ({
         store: async () => true,
-        getUploadUrl: async (_name: string, options?: { size?: number }) => {
-          received = options;
+        getUploadUrl: async (_name: string, size?: number) => {
+          received = size;
           return 'https://upload.example/file';
         },
       }),
@@ -946,7 +946,7 @@ describe('upload URL declared size', () => {
         context: { user: { _id: 'u1' } },
       }),
     );
-    assert.deepEqual(received, { size: 7 });
+    assert.equal(received, 7);
   });
 
   it('does not require a size for the local provider', async () => {

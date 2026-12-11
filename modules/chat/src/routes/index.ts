@@ -387,7 +387,7 @@ export class ChatRoutes {
     const [messages, count] = await Promise.all([messagesPromise, countPromise]).catch(
       ModuleError.rethrow(errors.CHAT_DATABASE_ERROR),
     );
-    return { messages: this.projectMessageUsers(messages), count };
+    return { messages: this.projectUsers(messages, MESSAGE_USER_PATHS), count };
   }
 
   async getMessage(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -399,7 +399,7 @@ export class ChatRoutes {
     if (!message || (message.room as ChatRoom).participants.indexOf(user._id) === -1) {
       throw new ModuleError(errors.MESSAGE_NOT_FOUND);
     }
-    return this.projectMessageUsers(message);
+    return this.projectUsers(message, MESSAGE_USER_PATHS);
   }
 
   async getRooms(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -418,7 +418,7 @@ export class ChatRoutes {
     const roomsCount = await ChatRoom.getInstance()
       .countDocuments({ participants: user._id, deleted: false })
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-    return { rooms: this.projectRoomUsers(rooms), count: roomsCount };
+    return { rooms: this.projectUsers(rooms, ROOM_USER_PATHS), count: roomsCount };
   }
 
   async getRoom(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -434,7 +434,7 @@ export class ChatRoutes {
     if (!room) {
       throw new ModuleError(errors.ROOM_NOT_FOUND_OR_NO_ACCESS);
     }
-    return this.projectRoomUsers(room);
+    return this.projectUsers(room, ROOM_USER_PATHS);
   }
 
   async deleteMessage(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -873,16 +873,12 @@ export class ChatRoutes {
     return this._routingManager.registerRoutes();
   }
 
-  private projectMessageUsers<T>(value: T): T {
-    return projectUsers(value, MESSAGE_USER_PATHS, this.publicUserFields());
-  }
-
-  private projectRoomUsers<T>(value: T): T {
-    return projectUsers(value, ROOM_USER_PATHS, this.publicUserFields());
-  }
-
-  private publicUserFields(): string[] | undefined {
-    return ConfigController.getInstance().config?.publicUserFields;
+  private projectUsers<T>(value: T, userPaths: string[]): T {
+    return projectUsers(
+      value,
+      userPaths,
+      ConfigController.getInstance().config.publicUserFields,
+    );
   }
 
   private async checkNonceDedup(

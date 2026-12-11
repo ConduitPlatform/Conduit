@@ -22,7 +22,7 @@ export default {
     default: false,
   },
   publicUserFields: {
-    doc: 'User fields (besides _id) returned to clients whenever a user is populated in a chat response',
+    doc: 'User fields returned to clients when a user is populated in chat responses',
     format: 'Array',
     children: {
       format: 'String',

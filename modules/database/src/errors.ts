@@ -151,8 +151,7 @@ export const errors = defineErrors({
   LIKE_PATTERN_INVALID: {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'Invalid like pattern',
-    description:
-      'A $like/$ilike pattern is too long or contains too many wildcards. The message names the limit.',
+    description: 'A $like/$ilike pattern is too long or contains too many wildcards.',
   },
   RAW_QUERY_INVALID: {
     grpcCode: status.INVALID_ARGUMENT,
