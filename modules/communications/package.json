@@ -31,7 +31,7 @@
     "build:bundle": "rimraf bundle && node ../../libraries/service-bundle/dist/cli.js generate-manifest && tsup && node ../../libraries/service-bundle/dist/cli.js copy-assets && node ../../libraries/service-bundle/dist/cli.js generate-lockfile",
     "prepare": "npm run build",
     "generateTypes": "sh build.sh",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/config/legacyConfigMigration.test.js dist-test/providers/push/utils/normalizePrivateKey.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/config/legacyConfigMigration.test.js dist-test/providers/push/utils/normalizePrivateKey.test.js dist-test/providers/email/mailkube/mailkube.test.js dist-test/providers/email/mailkube/mailkube.integration.test.js",
     "build:docker": "docker build -t ghcr.io/conduitplatform/communications:latest -f ./Dockerfile ../../ && docker push ghcr.io/conduitplatform/communications:latest"
   },
   "directories": {
@@ -53,6 +53,7 @@
     "@grpc/grpc-js": "^1.14.5",
     "@grpc/proto-loader": "^0.8.1",
     "@mailchimp/mailchimp_transactional": "^1.4.1",
+    "@mailkube/mailkube-node": "^1.2.0",
     "@onesignal/node-onesignal": "^5.9.0",
     "@sendgrid/client": "^8.1.6",
     "await-to-js": "^3.0.0",

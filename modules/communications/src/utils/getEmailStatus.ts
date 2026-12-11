@@ -5,7 +5,7 @@ import { Indexable } from '@conduitplatform/grpc-sdk';
 // Exclude the ESPs that do not support fetching status updates
 export type Provider = Exclude<
   keyof typeof config.email.transportSettings,
-  'amazonSes' | 'smtp'
+  'amazonSes' | 'smtp' | 'mailkube'
 >;
 
 export const providerFinalStatusMap: {

@@ -16,6 +16,7 @@ import { MailersendConfig } from './mailersend/mailersend.config.js';
 import { MailersendProvider } from './mailersend/MailersendProvider.js';
 import { AmazonSesProvider } from './amazonSes/AmazonSesProvider.js';
 import { MockEmailProvider } from './mock/MockEmailProvider.js';
+import { MailkubeProvider } from './mailkube/MailkubeProvider.js';
 
 export class EmailProvider {
   _transport?: EmailProviderClass;
@@ -104,6 +105,13 @@ export class EmailProvider {
         throw new Error('Amazon SES transport settings are missing');
       }
       this._transport = new AmazonSesProvider(transportSettings.amazonSes);
+    } else if (transport === 'mailkube') {
+      this._transportName = 'mailkube';
+      const { apiKey, userAgentSuffix } = transportSettings.mailkube;
+      if (isEmpty(apiKey)) {
+        throw new Error('Mailkube transport settings are missing');
+      }
+      this._transport = new MailkubeProvider({ apiKey, userAgentSuffix });
     } else if (transport === 'mock') {
       this._transportName = 'mock';
       this._transport = new MockEmailProvider();
