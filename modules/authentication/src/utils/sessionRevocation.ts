@@ -1,8 +1,18 @@
 import { Query } from '@conduitplatform/grpc-sdk';
 import { AccessToken, RefreshToken } from '../models/index.js';
 import { revokeSessions } from './sessionServices.js';
+import { isSyntheticSid } from '../handlers/tokenClaims.logic.js';
 
 const BATCH_SIZE = 500;
+
+/** An undefined filter value would widen a sweep to rows it was not meant to reach. */
+function assertDefinedFilter(query: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined) {
+      throw new Error(`Session sweep filter "${key}" is undefined`);
+    }
+  }
+}
 
 /**
  * Deletes the refresh tokens matching the query batch by batch and revokes each batch's
@@ -60,12 +70,52 @@ export async function deleteSessionTokens(
   query: Query<AccessToken>,
   context = 'sweep',
 ): Promise<void> {
+  assertDefinedFilter(query as Record<string, unknown>);
   await Promise.all([
     AccessToken.getInstance().deleteMany(query),
     deleteRefreshTokensAndRevoke(query as Query<RefreshToken>, context),
   ]);
   const userIds = userScopedIds(query as Record<string, unknown>);
   if (userIds.length > 0) await revokeSessions([], context, { userIds });
+}
+
+/**
+ * Ends every session of the user except the one making the call: its refresh row
+ * (`sessionId`), the access tokens linked to it and its access token row
+ * (`accessTokenId`) are kept. Without either
+ * the current session cannot be told apart and every session of the user ends.
+ */
+export async function revokeOtherSessions(
+  userId: string,
+  current: { sessionId?: string | null; accessTokenId?: string | null } = {},
+  context = 'credential change',
+): Promise<void> {
+  if (!userId) throw new Error('A user id is required to revoke sessions');
+  const sessionId = current.sessionId ? String(current.sessionId) : undefined;
+  const keepRefresh = sessionId !== undefined && !isSyntheticSid(sessionId);
+  const keepAccess = current.accessTokenId ? String(current.accessTokenId) : undefined;
+  await Promise.all([
+    AccessToken.getInstance().deleteMany({
+      user: userId,
+      ...(keepAccess ? { _id: { $ne: keepAccess } } : {}),
+      // the other tokens of the current session (sudo, renewed) stay with it
+      ...(keepRefresh ? { session: { $ne: sessionId } } : {}),
+    } as Query<AccessToken>),
+    deleteRefreshTokensAndRevoke(
+      {
+        user: userId,
+        ...(keepRefresh ? { _id: { $ne: sessionId } } : {}),
+      } as Query<RefreshToken>,
+      context,
+    ),
+  ]);
+  // uuid sessions (no refresh row) are indexed per user: they all end except the current
+  // one, when it is such a session
+  const currentIsUuidSession = sessionId !== undefined && !keepRefresh;
+  await revokeSessions([], context, {
+    userIds: [userId],
+    ...(currentIsUuidSession ? { keep: [sessionId] } : {}),
+  });
 }
 
 /**

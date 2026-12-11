@@ -516,7 +516,9 @@ export class TeamsAdmin {
         throw new ModuleError(errors.DEFAULT_TEAM_EXISTS);
       }
     }
-    const found = await Team.getInstance().findOne({ name, parentTeam });
+    const found = await Team.getInstance().findOne(
+      parentTeam ? { name, parentTeam } : { name },
+    );
     if (found) {
       throw new ModuleError(errors.TEAM_EXISTS);
     }
@@ -585,10 +587,9 @@ export class TeamsAdmin {
       }
     }
     if (found.name !== name) {
-      const duplicateName = await Team.getInstance().findOne({
-        name,
-        parentTeam: found.parentTeam,
-      });
+      const duplicateName = await Team.getInstance().findOne(
+        found.parentTeam ? { name, parentTeam: found.parentTeam } : { name },
+      );
       if (duplicateName) {
         throw new ModuleError(errors.TEAM_EXISTS);
       }
@@ -794,6 +795,9 @@ export class TeamsAdmin {
     const team = await Team.getInstance().findOne({ _id: teamId });
     if (!team) {
       throw new ModuleError(errors.TEAM_NOT_FOUND);
+    }
+    if (!invitationToken) {
+      throw new ModuleError(errors.TEAM_INVITE_NOT_FOUND);
     }
     const foundToken = await Token.getInstance().findOne(
       {

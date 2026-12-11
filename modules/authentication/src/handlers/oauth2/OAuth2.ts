@@ -22,7 +22,6 @@ import {
 import { TokenProvider } from '../tokenProvider.js';
 
 import { v4 as uuid } from 'uuid';
-import { createHash } from 'crypto';
 import { TeamsHandler } from '../team.js';
 import {
   assertOAuthRegistrationAllowed,
@@ -33,6 +32,16 @@ import {
   resolveOAuthMode,
   type OAuthMode,
   validateStateToken,
+  buildStateCookie,
+  codeChallengeFor,
+  createStateNonce,
+  generateCodeVerifier,
+  isBrowserRequest,
+  resolveStateBindingMode,
+  stateCookiePath,
+  OAUTH_STATE_COOKIE,
+  shouldBindState,
+  verifyStateNonce,
 } from './utils/index.js';
 import { IAuthenticationStrategy } from '../../interfaces/index.js';
 import { TokenType } from '../../constants/index.js';
@@ -100,8 +109,8 @@ import {
  * Base of the OAuth2 providers.
  *
  * Realms override the credentials (`clientId`, `clientSecret`, `redirect_uri`,
- * `accountLinking`) per provider, nothing else: the static provider parameters, the PKCE
- * `codeVerifier` and, for Microsoft, the `tenantId` baked into the endpoint URLs are
+ * `accountLinking`) per provider, nothing else: the static provider parameters and, for
+ * Microsoft, the `tenantId` baked into the endpoint URLs are
  * global per handler and shared by every realm.
  */
 export abstract class OAuth2<
@@ -165,7 +174,7 @@ export abstract class OAuth2<
     });
   }
 
-  /** The global settings (static provider params, PKCE verifier) with realm credentials. */
+  /** The global settings (static provider params) with realm credentials. */
   protected buildRealmSettings(effective: {
     clientId: string;
     clientSecret: string;
@@ -318,6 +327,8 @@ export abstract class OAuth2<
           expiresAt: new Date(Date.now() + 10 * 60 * 1000),
           customRedirectUri: call.request.params.redirectUri,
           anonymousUserId: anonymousUser?._id,
+          // native flows complete in the app and are not bound to a browser cookie
+          native: true,
           mode: resolveOAuthMode(call.request.params?.mode),
           ...(realmCtx
             ? { realm: realmCtx.team.realm!.slug, realmId: realmIdOf(realmCtx) }
@@ -359,14 +370,12 @@ export abstract class OAuth2<
     const realmCtx = await this.resolveRealmContext(call.request.params?.realm);
     const settings = this.getSettingsFor(realmCtx);
     const conduitUrl = (await this.grpcSdk.config.get('router')).hostUrl;
-    let codeChallenge;
+    // a PKCE verifier per flow, kept in the state token
+    let codeVerifier: string | undefined;
+    let codeChallenge: string | undefined;
     if (!isNil(settings.codeChallengeMethod)) {
-      codeChallenge = createHash('sha256')
-        .update(settings.codeVerifier!)
-        .digest('base64')
-        .replace(/=/g, '')
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_');
+      codeVerifier = generateCodeVerifier();
+      codeChallenge = codeChallengeFor(codeVerifier);
     }
     const queryOptions: RedirectOptions = {
       client_id: this.resolveOAuthClientId(call, realmCtx),
@@ -382,6 +391,12 @@ export abstract class OAuth2<
     const baseUrl = settings.authorizeUrl.endsWith('?')
       ? settings.authorizeUrl.slice(0, -1)
       : settings.authorizeUrl;
+    // ties the callback to the browser that started the flow
+    const stateBinding = shouldBindState(ConfigController.getInstance().config, {
+      browser: isBrowserRequest(call.request.headers),
+    })
+      ? createStateNonce()
+      : undefined;
     const stateToken = await Token.getInstance()
       .create({
         tokenType: TokenType.STATE_TOKEN,
@@ -391,6 +406,8 @@ export abstract class OAuth2<
           clientId: call.request.context.clientId,
           scope: queryOptions.scope,
           codeChallenge: codeChallenge,
+          ...(codeVerifier ? { codeVerifier } : {}),
+          ...(stateBinding ? { stateNonceHash: stateBinding.hash } : {}),
           expiresAt: new Date(Date.now() + 10 * 60 * 1000),
           customRedirectUri: call.request.params.redirectUri,
           anonymousUserId: anonymousUser?._id,
@@ -407,16 +424,71 @@ export abstract class OAuth2<
 
     const keys = Object.keys(queryOptions) as [keyof RedirectOptions];
     const queryString = keys
-      .map(k => {
-        return k + '=' + queryOptions[k];
-      })
+      .filter(k => !isNil(queryOptions[k]))
+      .map(k => `${k}=${encodeURIComponent(String(queryOptions[k]))}`)
       .join('&');
-    return baseUrl + '?' + queryString;
+    const url = baseUrl + '?' + queryString;
+    if (!stateBinding) return url;
+    return {
+      result: url,
+      setCookies: [
+        buildStateCookie(
+          stateBinding.nonce,
+          settings.responseMode === 'form_post',
+          stateCookiePath(conduitUrl),
+        ),
+      ],
+    };
+  }
+
+  /**
+   * Checks that the callback comes from the browser that started the flow: the state token
+   * carries the hash of a nonce that the browser holds in a cookie. Native flows are not
+   * bound. A state created without a nonce is accepted unless the binding is `required`
+   * (in `auto` mode the init only binds browser requests). The state token is left in
+   * place on a mismatch.
+   */
+  protected assertStateBinding(call: ParsedRouterRequest, stateToken: Token): void {
+    const data = stateToken.data ?? {};
+    if (data.native === true) return;
+    const hash = data.stateNonceHash;
+    if (isNil(hash)) {
+      if (resolveStateBindingMode(ConfigController.getInstance().config) === 'required') {
+        throw new ModuleError(errors.OAUTH_STATE_INVALID);
+      }
+      return;
+    }
+    const cookie = call.request.cookies?.[OAUTH_STATE_COOKIE];
+    if (!verifyStateNonce(hash, cookie)) {
+      throw new ModuleError(errors.OAUTH_STATE_INVALID);
+    }
+  }
+
+  /**
+   * The binding check of a callback. A failure is sent back to the app's redirect as a
+   * `conduitCode` redirect like the other callback errors, and thrown when the flow has
+   * no redirect to go back to. Returns the redirect to answer with, if any.
+   */
+  protected async checkStateBinding(
+    call: ParsedRouterRequest,
+    stateToken: Token,
+  ): Promise<{ redirect: string } | undefined> {
+    try {
+      this.assertStateBinding(call, stateToken);
+      return undefined;
+    } catch (err) {
+      return redirectOnRegistrationNotAllowed(
+        err,
+        await this.callbackFallbackRedirect(stateToken.data),
+      );
+    }
   }
 
   async authorize(call: ParsedRouterRequest) {
     const params = call.request.params;
     const stateToken = await validateStateToken(params.state);
+    const bindingFailure = await this.checkStateBinding(call, stateToken);
+    if (bindingFailure) return bindingFailure;
     // the realm the flow was started for, re-validated at the callback
     let realmCtx: RealmContext | null;
     try {
@@ -438,7 +510,7 @@ export abstract class OAuth2<
       myParams['grant_type'] = settings.grantType;
     }
     if (!isNil(settings.codeChallengeMethod)) {
-      myParams['code_verifier'] = settings.codeVerifier;
+      myParams['code_verifier'] = stateToken.data.codeVerifier;
     }
 
     const providerOptions = this.makeRequest(myParams, settings);
@@ -525,12 +597,47 @@ export abstract class OAuth2<
     realmCtx: RealmContext | null = null,
   ): Promise<User> {
     let user: User | null = null;
+    // whether the account was found by the provider's own id (a returning sign-in) or only
+    // by an email the provider attested (a link into an existing account)
+    let matchedByEmail = false;
     const providerKey = `oauth.${this.providerName}`;
-    if (payload.hasOwnProperty('email') && !isNil(payload.email)) {
-      // the realm's own account, or its linked guest with direct sign-in
+    const hasProviderId = !isNil(payload.id) && (payload.id as unknown) !== '';
+    const hasEmail = typeof payload.email === 'string' && payload.email !== '';
+    if (!hasProviderId && !hasEmail) {
+      throw new ModuleError(errors.OAUTH_PROFILE_INCOMPLETE);
+    }
+    if (hasProviderId) {
+      user =
+        (
+          await resolveSignInPrincipal(
+            realmCtx,
+            { [this.providerName + '.id']: payload.id },
+            providerKey,
+          )
+        )?.user ?? null;
+      // isolated mode: the request realm gets its own account
+      if (isNil(user) && (realmCtx || realmsEnabled()) && identityMode() === 'shared') {
+        // provider identities are unique across realms: the id belongs to a user of
+        // another one, which the realm may take in as a guest when it accepts linked accounts
+        const otherRealmUser = await User.getInstance().findOne({
+          [this.providerName + '.id']: payload.id,
+        });
+        if (otherRealmUser) {
+          throw new ModuleError(
+            (await accountLinkOffered(realmCtx, otherRealmUser))
+              ? errors.ACCOUNT_LINK_AVAILABLE
+              : errors.REALM_ACCESS_DENIED,
+          );
+        }
+      }
+    }
+    if (isNil(user) && hasEmail) {
+      // the provider attests the email (see the providers): the realm's own account, or its
+      // linked guest with direct sign-in
       user =
         (await resolveSignInPrincipal(realmCtx, { email: payload.email }, providerKey))
           ?.user ?? null;
+      matchedByEmail = !isNil(user);
       // isolated mode: the address may belong to another realm's account, so the request
       // realm gets its own account (the lookup above already missed)
       if (isNil(user) && (realmCtx || realmsEnabled()) && identityMode() === 'shared') {
@@ -547,35 +654,6 @@ export abstract class OAuth2<
           );
         }
       }
-    } else if (
-      payload.hasOwnProperty('id') &&
-      (!payload.hasOwnProperty('email') || isNil(payload.email))
-    ) {
-      user =
-        (
-          await resolveSignInPrincipal(
-            realmCtx,
-            { [this.providerName + '.id']: payload.id },
-            providerKey,
-          )
-        )?.user ?? null;
-      // isolated mode: as for email, the request realm gets its own account
-      if (isNil(user) && (realmCtx || realmsEnabled()) && identityMode() === 'shared') {
-        // provider identities are unique across realms: the id belongs to a user of
-        // another one, which the realm may take in as a guest (see the email branch)
-        const otherRealmUser = await User.getInstance().findOne({
-          [this.providerName + '.id']: payload.id,
-        });
-        if (otherRealmUser) {
-          throw new ModuleError(
-            (await accountLinkOffered(realmCtx, otherRealmUser))
-              ? errors.ACCOUNT_LINK_AVAILABLE
-              : errors.REALM_ACCESS_DENIED,
-          );
-        }
-      }
-    } else {
-      throw new ModuleError(errors.OAUTH_PROFILE_INCOMPLETE);
     }
 
     let anonymousUser;
@@ -589,24 +667,42 @@ export abstract class OAuth2<
 
     if (!isNil(user)) {
       if (!user!.active) throw new ModuleError(authErrors.USER_BLOCKED);
-      const accountLinking = realmCtx
-        ? (realmCtx.effective.strategies.oauth[this.providerName as RealmOAuthProviderKey]
-            ?.accountLinking ?? this.settings.accountLinking)
-        : this.settings.accountLinking;
-      if (!accountLinking) {
-        throw new ModuleError(errors.OAUTH_ACCOUNT_LINKING_DISABLED);
-      }
-      // the provider account may be linked only once per scope: the user's home realm and
-      // each realm it is a guest of (the user's own id does not count)
-      if (!isNil(payload.id) && payload.id !== '') {
-        await assertIdentifierFreeForUser(
-          user,
-          identifierQuery(
-            `oauth.${this.providerName}` as IdentifierKind,
-            String(payload.id),
-          ),
-          'This provider account is already linked to another account',
-        );
+      if (matchedByEmail) {
+        const accountLinking = realmCtx
+          ? (realmCtx.effective.strategies.oauth[
+              this.providerName as RealmOAuthProviderKey
+            ]?.accountLinking ?? this.settings.accountLinking)
+          : this.settings.accountLinking;
+        if (!accountLinking) {
+          throw new ModuleError(errors.OAUTH_ACCOUNT_LINKING_DISABLED);
+        }
+        // only an account whose email was verified can take in a provider account
+        if (user!.isVerified !== true) {
+          throw new ModuleError(errors.OAUTH_LINK_UNVERIFIED_ACCOUNT);
+        }
+        // an account linked to one provider account does not switch to another
+        // @ts-ignore
+        const linkedId = user[this.providerName]?.id;
+        if (
+          hasProviderId &&
+          !isNil(linkedId) &&
+          linkedId !== '' &&
+          String(linkedId) !== String(payload.id)
+        ) {
+          throw new ModuleError(errors.OAUTH_ACCOUNT_ALREADY_LINKED);
+        }
+        // the provider account may be linked only once per scope: the user's home realm and
+        // each realm it is a guest of (the user's own id does not count)
+        if (hasProviderId) {
+          await assertIdentifierFreeForUser(
+            user!,
+            identifierQuery(
+              `oauth.${this.providerName}` as IdentifierKind,
+              String(payload.id),
+            ),
+            'This provider account is already linked to another account',
+          );
+        }
       }
 
       // @ts-ignore
@@ -616,8 +712,6 @@ export abstract class OAuth2<
       }
       // @ts-ignore
       user[this.providerName] = merge(user[this.providerName], payload);
-      // TODO look into this again, as the email the user has registered will still not be verified
-      if (!user.isVerified) user.isVerified = true;
       user = await User.getInstance().findByIdAndUpdate(user._id, user);
     } else {
       assertOAuthRegistrationAllowed(mode, invitationToken);
@@ -646,7 +740,7 @@ export abstract class OAuth2<
         return (await User.getInstance().findByIdAndUpdate(anonymousUser._id, {
           email: payload.email,
           [this.providerName]: payload,
-          isVerified: true,
+          isVerified: hasEmail,
           isAnonymous: false,
         })) as User;
       }
@@ -671,7 +765,7 @@ export abstract class OAuth2<
       user = await User.getInstance().create({
         email: payload.email,
         [this.providerName]: payload,
-        isVerified: true,
+        isVerified: hasEmail,
         ...homeRealmFields(realmCtx),
       });
       if (realmCtx) {

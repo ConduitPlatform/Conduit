@@ -10,8 +10,7 @@ import {
   ProviderConfig,
 } from '../interfaces/index.js';
 import bitbucketParameters from './bitbucket.json' with { type: 'json' };
-import { isNil } from 'lodash-es';
-import { makeRequest } from '../utils/index.js';
+import { makeRequest, pickVerifiedEmail } from '../utils/index.js';
 
 export class BitbucketHandlers extends OAuth2<BitbucketUser, OAuth2Settings> {
   constructor(grpcSdk: ConduitGrpcSdk, config: { bitbucket: ProviderConfig }) {
@@ -32,8 +31,9 @@ export class BitbucketHandlers extends OAuth2<BitbucketUser, OAuth2Settings> {
       },
     });
 
-    let email;
-    if (isNil(bitbucketProfile.data.email)) {
+    // only the primary, confirmed address is used to match accounts
+    let email: string | undefined;
+    try {
       const bitbucketUserEmail = await axios.get(
         'https://api.bitbucket.org/2.0/user/emails',
         {
@@ -43,13 +43,22 @@ export class BitbucketHandlers extends OAuth2<BitbucketUser, OAuth2Settings> {
           },
         },
       );
-      email = bitbucketUserEmail.data.values[0].email;
-    } else {
-      email = bitbucketProfile.data.email;
+      email = pickVerifiedEmail(
+        (bitbucketUserEmail.data?.values ?? []).map(
+          (entry: { email?: string; is_primary?: boolean; is_confirmed?: boolean }) => ({
+            email: entry.email,
+            primary: entry.is_primary,
+            verified: entry.is_confirmed,
+          }),
+        ),
+      );
+    } catch {
+      // the token may lack the email scope: the account is then matched by its id
+      email = undefined;
     }
     return {
       id: bitbucketProfile.data.uuid,
-      email: email,
+      email,
       data: { ...bitbucketProfile.data },
     };
   }

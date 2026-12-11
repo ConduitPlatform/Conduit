@@ -407,19 +407,25 @@ describe('oauthAccountListed', () => {
   const none = { byId: false, byEmail: false };
 
   it('always lists a provider-id match, with or without account linking', () => {
-    assert.equal(oauthAccountListed(byId, true), true);
-    assert.equal(oauthAccountListed(byId, false), true);
-    assert.equal(oauthAccountListed(both, false), true);
+    assert.equal(oauthAccountListed(byId, true, true), true);
+    assert.equal(oauthAccountListed(byId, false, true), true);
+    assert.equal(oauthAccountListed(both, false, true), true);
   });
 
   it('lists an email-only match only when account linking is allowed for its scope', () => {
-    assert.equal(oauthAccountListed(byEmail, true), true);
-    assert.equal(oauthAccountListed(byEmail, false), false);
+    assert.equal(oauthAccountListed(byEmail, true, true), true);
+    assert.equal(oauthAccountListed(byEmail, false, true), false);
+  });
+
+  it('does not list an email-only match of an account whose email is unverified', () => {
+    assert.equal(oauthAccountListed(byEmail, true, false), false);
+    assert.equal(oauthAccountListed(byId, true, false), true);
+    assert.equal(oauthAccountListed(both, true, false), true);
   });
 
   it('never lists an account that matches neither', () => {
-    assert.equal(oauthAccountListed(none, true), false);
-    assert.equal(oauthAccountListed(none, false), false);
+    assert.equal(oauthAccountListed(none, true, true), false);
+    assert.equal(oauthAccountListed(none, false, true), false);
   });
 });
 

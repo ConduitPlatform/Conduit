@@ -9,4 +9,12 @@ describe('storage config defaults', () => {
     assert.equal(config.active, true);
     assert.equal(config.provider, 'local');
   });
+
+  it('defaults the ownership and upload limit settings', () => {
+    const config = convict(AppConfigSchema).getProperties();
+    assert.equal(config.enforceFileOwnership, true);
+    assert.equal(config.legacyUnownedFileAccess, 'authenticated');
+    assert.equal(config.maxFileSize, 50 * 1024 * 1024);
+    assert.equal(config.privateFileReadAccess, 'authenticated');
+  });
 });

@@ -152,6 +152,39 @@ describe('persistentInvite', () => {
   });
 });
 
+describe('invitation userData', () => {
+  it('rejects protected and built-in fields at creation', async () => {
+    const authz = setAuthorization(grpcSdk, ['invite', 'deleteOwners']);
+    authz.relations.push({ subject: 'User:owner', resource, relation: 'owner' });
+    for (const userData of [
+      { role: 'admin' },
+      { email: 'x@example.com' },
+      { $set: {} },
+    ]) {
+      await assert.rejects(
+        handler.persistentInvite(
+          request('owner', { teamId: TEAM, role: 'member', userData }),
+        ),
+        { conduitCode: 'USER_DATA_INVALID' },
+      );
+      await assert.rejects(
+        handler.userInvite(request('owner', { teamId: TEAM, role: 'member', userData })),
+        { conduitCode: 'USER_DATA_INVALID' },
+      );
+    }
+    assert.equal(table('Token').length, 0);
+  });
+
+  it('accepts extension fields', async () => {
+    const authz = setAuthorization(grpcSdk, ['invite', 'deleteOwners']);
+    authz.relations.push({ subject: 'User:owner', resource, relation: 'owner' });
+    const token = await handler.persistentInvite(
+      request('owner', { teamId: TEAM, role: 'member', userData: { nickname: 'n' } }),
+    );
+    assert.equal(typeof token, 'string');
+  });
+});
+
 describe('persistentInvite inherited ownership', () => {
   it('creates an invitation for an owner through a parent team', async () => {
     setAuthorization(grpcSdk, ['deleteOwners']);
@@ -385,5 +418,206 @@ describe('addUserToTeam invitation checks', () => {
       authz.relations.map(r => r.relation),
       ['owner'],
     );
+  });
+});
+
+describe('getUserInvites', () => {
+  function storeEmailInvite(email: string) {
+    table('Token').push({
+      _id: 'tok-mail',
+      tokenType: 'TEAM_INVITE_TOKEN',
+      token: 'mail',
+      data: { teamId: TEAM, role: 'member', email },
+      'data.email': email,
+    });
+    // an invitation without an address is never listed
+    table('Token').push({
+      _id: 'tok-open',
+      tokenType: 'TEAM_INVITE_TOKEN',
+      token: 'open',
+      data: { teamId: TEAM, role: 'member' },
+    });
+  }
+  function userRequest(user: Record<string, unknown>) {
+    return { request: { context: { user }, params: {} } } as any;
+  }
+
+  it('returns no invitations for a user without an email, without querying', async () => {
+    storeEmailInvite('a@example.com');
+    let queried = false;
+    const original = Token.getInstance().findMany;
+    Token.getInstance().findMany = (async (...args: unknown[]) => {
+      queried = true;
+      return (original as any).apply(Token.getInstance(), args);
+    }) as any;
+    try {
+      const result: any = await handler.getUserInvites(userRequest({ _id: 'x' }));
+      assert.deepEqual(result, { invites: [] });
+      assert.equal(queried, false);
+    } finally {
+      Token.getInstance().findMany = original;
+    }
+  });
+
+  it('returns no invitations for an unverified email', async () => {
+    storeEmailInvite('a@example.com');
+    const result: any = await handler.getUserInvites(
+      userRequest({ _id: 'x', email: 'a@example.com', isVerified: false }),
+    );
+    assert.deepEqual(result, { invites: [] });
+  });
+
+  it('lists invitations for a verified email', async () => {
+    storeEmailInvite('a@example.com');
+    const result: any = await handler.getUserInvites(
+      userRequest({ _id: 'x', email: 'a@example.com', isVerified: true }),
+    );
+    assert.deepEqual(
+      result.invites.map((i: any) => i.invitationToken),
+      ['mail'],
+    );
+  });
+});
+
+describe('invitation email matching', () => {
+  const state = handler as unknown as { initialized: boolean };
+  beforeEach(() => {
+    state.initialized = true;
+  });
+  afterEach(() => {
+    state.initialized = false;
+  });
+  function storeEmailInvite() {
+    table('Token').push({
+      _id: 'tok-inv',
+      tokenType: 'TEAM_INVITE_TOKEN',
+      token: 'inv',
+      data: { teamId: TEAM, role: 'member', email: 'a@example.com' },
+    });
+  }
+
+  it('does not mark a different email as verified, even when mismatches may join', async () => {
+    storeEmailInvite();
+    ConfigController.getInstance().config.teams.allowEmailMismatchForInvites = true;
+    assert.equal(await handler.verifyUserViaInvitation('inv', 'b@example.com'), false);
+    assert.equal(await handler.verifyUserViaInvitation('inv', 'a@example.com'), true);
+  });
+
+  it('rejects an unverified account holding the invited email', async () => {
+    setAuthorization(grpcSdk, []);
+    storeEmailInvite();
+    await assert.rejects(
+      handler.addUserToTeam(
+        { _id: 'target', email: 'a@example.com', isVerified: false } as any,
+        'inv',
+      ),
+      { conduitCode: 'TEAM_INVITE_EMAIL_MISMATCH' },
+    );
+  });
+
+  it('accepts an unverified account holding the invited email when mismatches may join', async () => {
+    const authz = setAuthorization(grpcSdk, []);
+    storeEmailInvite();
+    ConfigController.getInstance().config.teams.allowEmailMismatchForInvites = true;
+    await handler.addUserToTeam(
+      { _id: 'target', email: 'a@example.com', isVerified: false } as any,
+      'inv',
+    );
+    assert.equal(authz.relations.length, 1);
+  });
+
+  it('accepts a verified account holding the invited email', async () => {
+    const authz = setAuthorization(grpcSdk, []);
+    storeEmailInvite();
+    await handler.addUserToTeam(
+      { _id: 'target', email: 'a@example.com', isVerified: true } as any,
+      'inv',
+    );
+    assert.equal(authz.relations.length, 1);
+  });
+
+  it('rejects a different email unless mismatches are allowed', async () => {
+    setAuthorization(grpcSdk, []);
+    storeEmailInvite();
+    await assert.rejects(
+      handler.addUserToTeam(
+        { _id: 'target', email: 'b@example.com', isVerified: true } as any,
+        'inv',
+      ),
+      { conduitCode: 'TEAM_INVITE_EMAIL_MISMATCH' },
+    );
+  });
+});
+
+describe('invitation deletion', () => {
+  it('does not delete another invitation when no email is given', async () => {
+    setAuthorization(grpcSdk, ['invite']);
+    table('Token').push({
+      _id: 'tok-mail',
+      tokenType: 'TEAM_INVITE_TOKEN',
+      token: 'mail',
+      data: { teamId: TEAM, role: 'member', email: 'a@example.com' },
+      'data.teamId': TEAM,
+    });
+    let deletes = 0;
+    const original = Token.getInstance().deleteOne;
+    Token.getInstance().deleteOne = (async (...args: unknown[]) => {
+      deletes++;
+      return (original as any).apply(Token.getInstance(), args);
+    }) as any;
+    try {
+      await handler.deleteInvitation({
+        request: {
+          context: { user: { _id: 'owner' } },
+          params: {},
+          urlParams: { teamId: TEAM },
+          queryParams: {},
+        },
+      } as any);
+      assert.equal(deletes, 0);
+      assert.equal(
+        table('Token').some(t => t._id === 'tok-mail'),
+        true,
+      );
+    } finally {
+      Token.getInstance().deleteOne = original;
+    }
+  });
+});
+
+describe('removeTeamMembers owner detection', () => {
+  it('treats a member holding owner among several relations as an owner', async () => {
+    const authz = setAuthorization(grpcSdk, ['edit']);
+    authz.relations.push(
+      { subject: 'User:target', resource, relation: 'member' },
+      { subject: 'User:target', resource, relation: 'owner' },
+    );
+    await assert.rejects(
+      handler.removeTeamMembers(request('editor', { teamId: TEAM, members: ['target'] })),
+      { conduitCode: 'TEAM_MEMBER_REMOVAL_DENIED' },
+    );
+    assert.equal(authz.relations.length, 2);
+  });
+});
+
+describe('team list paging', () => {
+  it('caps the page size and falls back to the default', async () => {
+    setAuthorization(grpcSdk, ['viewMembers']);
+    const seen: { skip?: number; limit?: number }[] = [];
+    (grpcSdk.authorization as any).findRelation = async (q: any) => {
+      seen.push({ skip: q.skip, limit: q.limit });
+      return { relations: [], count: 0 };
+    };
+    const teamsRequest = (params: Record<string, unknown>) => request('owner', params);
+    await handler.getUserTeams(teamsRequest({ limit: 10000, skip: -5 }));
+    await handler.getUserTeams(teamsRequest({ limit: 0 }));
+    await handler.getUserTeams(teamsRequest({ limit: Number.NaN, skip: Number.NaN }));
+    await handler.getUserTeams(teamsRequest({ limit: 40, skip: 3 }));
+    assert.deepEqual(seen, [
+      { skip: 0, limit: 100 },
+      { skip: 0, limit: 25 },
+      { skip: 0, limit: 25 },
+      { skip: 3, limit: 40 },
+    ]);
   });
 });

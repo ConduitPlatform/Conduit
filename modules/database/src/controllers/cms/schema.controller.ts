@@ -186,6 +186,12 @@ export class SchemaController {
 
   private _registerRoutes(schemas: ParsedQuery) {
     const handlers = new CmsHandlers(this.grpcSdk, this.database);
-    this.router!.addRoutes(sortAndConstructRoutes(schemas, handlers));
+    this.router!.addRoutes(
+      sortAndConstructRoutes(schemas, handlers, {
+        registered: this.database.registeredSchemas.values(),
+        getCollectionName: schema =>
+          this.database.getCollectionName(schema as ConduitSchema),
+      }),
+    );
   }
 }

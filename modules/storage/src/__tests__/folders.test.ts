@@ -330,3 +330,74 @@ describe('findOrCreateFolders', () => {
     assert.deepEqual(created, []);
   });
 });
+
+describe('findOrCreateFolders without healing', () => {
+  it('grants no owner on pre-existing unmanaged containers or folders', async () => {
+    enableAuthz();
+    const created: Array<{ subject: string; relation: string; resource: string }> = [];
+    _StorageContainer.getInstance = (() => ({
+      findOne: async () => ({ _id: 'c2', name: 'photos' }),
+    })) as unknown as typeof _StorageContainer.getInstance;
+    _StorageFolder.getInstance = (() => ({
+      findOne: async (query: { name?: string }) =>
+        query.name === 'docs/'
+          ? { _id: 'docs', name: 'docs/', container: 'photos' }
+          : null,
+      create: async (doc: { name: string; container: string }) => ({
+        _id: 'sub',
+        ...doc,
+      }),
+    })) as unknown as typeof _StorageFolder.getInstance;
+    const { grpcSdk } = fakeSdk({ created });
+    const storage = {
+      container: () => ({
+        folderExists: async () => true,
+        createFolder: async () => true,
+      }),
+    };
+    const result = await findOrCreateFolders(
+      grpcSdk,
+      storage as never,
+      'docs/sub/',
+      'photos',
+      { scope: 'User:mallory', healUnmanaged: false },
+    );
+    assert.equal(result.length, 1);
+    // only the newly created folder is owned: by its parent folder
+    assert.deepEqual(created, [
+      { subject: 'Folder:docs', relation: 'owner', resource: 'Folder:sub' },
+    ]);
+  });
+
+  it('still owns a folder created by the same request', async () => {
+    enableAuthz();
+    const created: Array<{ subject: string; relation: string; resource: string }> = [];
+    _StorageContainer.getInstance = (() => ({
+      findOne: async () => ({ _id: 'c2', name: 'photos' }),
+    })) as unknown as typeof _StorageContainer.getInstance;
+    _StorageFolder.getInstance = (() => ({
+      findOne: async () => null,
+      create: async (doc: { name: string; container: string }) => ({
+        _id: 'new',
+        ...doc,
+      }),
+    })) as unknown as typeof _StorageFolder.getInstance;
+    const { grpcSdk } = fakeSdk({ created });
+    await findOrCreateFolders(
+      grpcSdk,
+      {
+        container: () => ({
+          folderExists: async () => false,
+          createFolder: async () => true,
+        }),
+      } as never,
+      'docs/',
+      'photos',
+      { scope: 'User:alice', healUnmanaged: false },
+    );
+    assert.deepEqual(created, [
+      { subject: 'Container:c2', relation: 'owner', resource: 'Folder:new' },
+      { subject: 'User:alice', relation: 'owner', resource: 'Folder:new' },
+    ]);
+  });
+});

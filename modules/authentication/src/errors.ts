@@ -226,6 +226,13 @@ export const errors = {
     message: 'Exactly one of email or username must be provided',
     description: 'Provide either an email or a username, not both and not neither',
   },
+  USER_ID_REQUIRED: {
+    conduitCode: 'USER_ID_REQUIRED',
+    grpcCode: status.INTERNAL,
+    message: 'A user id is required',
+    description:
+      'An internal operation was called without the id of the user it applies to',
+  },
   USER_DATA_INVALID: {
     conduitCode: 'USER_DATA_INVALID',
     grpcCode: status.INVALID_ARGUMENT,
@@ -552,6 +559,13 @@ export const errors = {
     grpcCode: status.ALREADY_EXISTS,
     message: 'This provider account is already linked to another account',
     description: 'The provider account is already connected to a different user',
+  },
+  OAUTH_LINK_UNVERIFIED_ACCOUNT: {
+    conduitCode: 'OAUTH_LINK_UNVERIFIED_ACCOUNT',
+    grpcCode: status.PERMISSION_DENIED,
+    message: 'The email of the existing account has not been verified',
+    description:
+      'An account with this email exists but its email is not verified; verify the email before linking a provider account',
   },
   OAUTH_DISCOVERY_REDIRECT_MISSING: {
     conduitCode: 'OAUTH_DISCOVERY_REDIRECT_MISSING',

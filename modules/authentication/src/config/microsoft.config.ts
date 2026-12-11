@@ -8,5 +8,10 @@ export default {
       format: 'String',
       default: '',
     },
+    trustEmail: {
+      doc: 'Use the Microsoft profile mail to match existing accounts when the app is multi-tenant (empty, common, organizations or consumers tenant). Mail is always used when a specific tenantId is set. Without either, accounts are matched by the Microsoft id only.',
+      format: 'Boolean',
+      default: false,
+    },
   },
 };

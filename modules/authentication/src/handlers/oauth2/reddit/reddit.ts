@@ -9,6 +9,7 @@ import {
   Payload,
   ProviderConfig,
 } from '../interfaces/index.js';
+import { emailIfVerified } from '../utils/index.js';
 import redditParameters from './reddit.json' with { type: 'json' };
 
 export class RedditHandlers extends OAuth2<RedditUser, OAuth2Settings> {
@@ -26,7 +27,10 @@ export class RedditHandlers extends OAuth2<RedditUser, OAuth2Settings> {
     });
     return {
       id: redditProfile.data.id,
-      email: redditProfile.data.email,
+      email: emailIfVerified(
+        redditProfile.data.email,
+        redditProfile.data.has_verified_email,
+      ),
       data: { ...redditProfile.data },
     };
   }

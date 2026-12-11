@@ -19,8 +19,12 @@ function fileStub(name: string, deleted: DeletedCall[], fail?: boolean) {
 describe('deleteOneLevelFolder', () => {
   it('deletes only this folder objects, then markers, and pages results', async () => {
     const deleted: DeletedCall[] = [];
-    const queries: Array<{ prefix?: string; delimiter?: string; autoPaginate?: boolean; pageToken?: string }> =
-      [];
+    const queries: Array<{
+      prefix?: string;
+      delimiter?: string;
+      autoPaginate?: boolean;
+      pageToken?: string;
+    }> = [];
 
     const bucket = {
       getFiles: async (query: {
@@ -64,13 +68,19 @@ describe('deleteOneLevelFolder', () => {
     const bucket = {
       getFiles: async () =>
         [
-          [fileStub('photos/a.jpg', deleted, true), fileStub('photos/.keep.txt', deleted)],
+          [
+            fileStub('photos/a.jpg', deleted, true),
+            fileStub('photos/.keep.txt', deleted),
+          ],
           undefined,
         ] as const,
       file: (name: string) => fileStub(name, deleted),
     };
 
-    await assert.rejects(() => deleteOneLevelFolder(bucket, 'photos/'), /delete failed: photos\/a.jpg/);
+    await assert.rejects(
+      () => deleteOneLevelFolder(bucket, 'photos/'),
+      /delete failed: photos\/a.jpg/,
+    );
     assert.deepEqual(
       deleted.map(entry => entry.name),
       [],

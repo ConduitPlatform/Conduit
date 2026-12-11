@@ -9,6 +9,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  renameSync,
   readFile,
   realpathSync,
   rmSync,
@@ -20,7 +21,7 @@ import { createServer, IncomingMessage, Server, ServerResponse } from 'http';
 import { basename, dirname, extname, resolve, sep } from 'path';
 import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import { SIGNED_URL_EXPIRY } from '../../constants/expiry.js';
-import { constructDispositionHeader } from '../../utils/index.js';
+import { constructServedDispositionHeader, getMaxFileSize } from '../../utils/index.js';
 
 const MIME_TYPES: Record<string, string> = {
   '.txt': 'text/plain',
@@ -67,6 +68,31 @@ function canonicalizeSignedExtraParams(params?: URLSearchParams): string {
   return canonicalParams.toString();
 }
 
+export interface UploadNonceStore {
+  /** Marks a nonce as used. Resolves to false when it was already used. */
+  consume(nonce: string, ttlMs: number): Promise<boolean>;
+  /** Makes a consumed nonce usable again (for an upload that did not complete). */
+  release(nonce: string): Promise<void>;
+}
+
+class MemoryUploadNonceStore implements UploadNonceStore {
+  private readonly used = new Map<string, number>();
+
+  async consume(nonce: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now();
+    for (const [key, expiresAt] of this.used) {
+      if (expiresAt <= now) this.used.delete(key);
+    }
+    if (this.used.has(nonce)) return false;
+    this.used.set(nonce, now + ttlMs);
+    return true;
+  }
+
+  async release(nonce: string): Promise<void> {
+    this.used.delete(nonce);
+  }
+}
+
 function isWithinRoot(rootPath: string, targetPath: string): boolean {
   return targetPath === rootPath || targetPath.startsWith(rootPath + sep);
 }
@@ -80,6 +106,12 @@ export class LocalStorage implements IStorageProvider {
   private _httpServer: Server | null = null;
   private _signingSecret: Buffer;
   private _realRoot?: string;
+  private _nonceStore: UploadNonceStore = new MemoryUploadNonceStore();
+
+  /** Replaces the single-use upload URL store (e.g. with a shared one for multiple replicas). */
+  setUploadNonceStore(store: UploadNonceStore): void {
+    this._nonceStore = store;
+  }
 
   constructor(options?: StorageConfig) {
     this._activeContainer = '';
@@ -117,6 +149,8 @@ export class LocalStorage implements IStorageProvider {
     const realRoot = realpathSync(rootPath);
 
     this._httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-ms-blob-type');
@@ -158,8 +192,16 @@ export class LocalStorage implements IStorageProvider {
         res.writeHead(403);
         return res.end('Signature required');
       }
+      const nonce = url.searchParams.get('nonce') ?? '';
       if (
-        !this.verifyRequest(req.method!, relativePath, sig!, expires!, url.searchParams)
+        !this.verifyRequest(
+          req.method!,
+          relativePath,
+          sig!,
+          expires!,
+          url.searchParams,
+          nonce,
+        )
       ) {
         res.writeHead(403);
         return res.end('Invalid or expired signature');
@@ -181,11 +223,12 @@ export class LocalStorage implements IStorageProvider {
           res.writeHead(403);
           return res.end('Forbidden');
         }
-        res.setHeader('Content-Type', getMimeType(filePath));
+        const mimeType = getMimeType(filePath);
+        res.setHeader('Content-Type', mimeType);
         const download = url.searchParams.get('download') === 'true';
         const fileNameParam = url.searchParams.get('fileName') ?? undefined;
         const baseName = relativePath.split('/').pop() ?? relativePath;
-        const disposition = constructDispositionHeader(baseName, {
+        const disposition = constructServedDispositionHeader(baseName, mimeType, {
           download,
           fileName: fileNameParam,
         });
@@ -245,16 +288,25 @@ export class LocalStorage implements IStorageProvider {
             return res.end('Forbidden');
           }
         }
-        const writeStream = createWriteStream(realTargetPath);
-        req.pipe(writeStream);
-        writeStream.on('finish', () => {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true }));
-        });
-        writeStream.on('error', err => {
-          res.writeHead(500);
-          res.end(err.message);
-        });
+        const maxSize = getMaxFileSize();
+        const declaredLength = Number(req.headers['content-length']);
+        if (Number.isFinite(declaredLength) && declaredLength > maxSize) {
+          res.writeHead(413, { Connection: 'close' });
+          return res.end('Payload too large');
+        }
+        void this._nonceStore
+          .consume(nonce, Math.max(0, Number(expires) - Date.now()))
+          .then(fresh => {
+            if (!fresh) {
+              res.writeHead(403);
+              return res.end('Upload URL already used');
+            }
+            this.receiveUpload(req, res, realTargetPath, maxSize, nonce);
+          })
+          .catch(() => {
+            res.writeHead(500);
+            res.end('Upload failed');
+          });
       } else {
         res.writeHead(405);
         res.end('Method not allowed');
@@ -274,6 +326,66 @@ export class LocalStorage implements IStorageProvider {
     });
   }
 
+  /**
+   * Streams an upload into a temporary file next to the target and moves it into
+   * place once complete, enforcing the maximum file size on the received bytes.
+   */
+  private receiveUpload(
+    req: IncomingMessage,
+    res: ServerResponse,
+    targetPath: string,
+    maxSize: number,
+    nonce: string,
+  ): void {
+    const tempPath = `${targetPath}.${randomBytes(8).toString('hex')}.part`;
+    const writeStream = createWriteStream(tempPath);
+    let received = 0;
+    let finished = false;
+    const abort = (code: number, message: string) => {
+      if (finished) return;
+      finished = true;
+      req.unpipe(writeStream);
+      writeStream.destroy();
+      unlink(tempPath, () => undefined);
+      void this._nonceStore.release(nonce);
+      res.writeHead(code, { Connection: 'close' });
+      res.end(message);
+    };
+    req.on('data', (chunk: Buffer) => {
+      received += chunk.length;
+      if (received > maxSize) {
+        abort(413, 'Payload too large');
+      }
+    });
+    req.on('aborted', () => abort(400, 'Upload aborted'));
+    req.pipe(writeStream);
+    writeStream.on('finish', () => {
+      if (finished) return;
+      finished = true;
+      try {
+        renameSync(tempPath, targetPath);
+      } catch (err) {
+        unlink(tempPath, () => undefined);
+        void this._nonceStore.release(nonce);
+        res.writeHead(500);
+        return res.end((err as Error).message);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true }));
+    });
+    writeStream.on('error', err => abort(500, err.message));
+  }
+
+  private signaturePayload(
+    method: string,
+    relativePath: string,
+    expires: string | number,
+    canonicalExtra: string,
+    nonce: string,
+  ): string {
+    return JSON.stringify([method, relativePath, String(expires), canonicalExtra, nonce]);
+  }
+
   private signUrl(
     relativePath: string,
     method: 'GET' | 'PUT',
@@ -282,9 +394,17 @@ export class LocalStorage implements IStorageProvider {
   ): string {
     const expires = Date.now() + expiryMs;
     const canonicalExtra = canonicalizeSignedExtraParams(extraParams);
-    const payload = `${method}:${relativePath}:${expires}:${canonicalExtra}`;
+    const nonce = method === 'PUT' ? randomBytes(16).toString('hex') : '';
+    const payload = this.signaturePayload(
+      method,
+      relativePath,
+      expires,
+      canonicalExtra,
+      nonce,
+    );
     const sig = createHmac('sha256', this._signingSecret).update(payload).digest('hex');
     const params = extraParams ?? new URLSearchParams();
+    if (nonce) params.set('nonce', nonce);
     params.set('expires', expires.toString());
     params.set('sig', sig);
     return `${this._httpBaseUrl}/${relativePath}?${params.toString()}`;
@@ -296,11 +416,19 @@ export class LocalStorage implements IStorageProvider {
     sig: string,
     expires: string,
     extraParams: URLSearchParams,
+    nonce: string,
   ): boolean {
     const expiresNum = Number(expires);
     if (isNaN(expiresNum) || Date.now() > expiresNum) return false;
+    if (method === 'PUT' && !nonce) return false;
     const canonicalExtra = canonicalizeSignedExtraParams(extraParams);
-    const payload = `${method}:${relativePath}:${expires}:${canonicalExtra}`;
+    const payload = this.signaturePayload(
+      method,
+      relativePath,
+      expires,
+      canonicalExtra,
+      nonce,
+    );
     const expected = createHmac('sha256', this._signingSecret).update(payload).digest();
     const provided = Buffer.from(sig, 'hex');
     if (expected.length !== provided.length) return false;

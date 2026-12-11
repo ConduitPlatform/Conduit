@@ -76,9 +76,19 @@ export const errors = defineErrors({
   },
   INVALID_MESSAGE_TYPE: {
     grpcCode: status.INVALID_ARGUMENT,
-    message:
-      'Invalid contentType, must be one of: text, file, typing, multimedia, system',
+    message: 'Invalid contentType, must be one of: text, file, typing, multimedia',
     description: 'The message contentType is not supported',
+  },
+  INVALID_POPULATE: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid populate path',
+    description: 'The populate parameter contains a path that is not supported',
+  },
+  MESSAGE_FILES_NOT_ACCESSIBLE: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'One or more attached files do not exist or are not accessible',
+    description:
+      'Attached files must exist and be public or owned by the sender, and the storage module must be available',
   },
   MESSAGE_FILES_REQUIRED: {
     grpcCode: status.INVALID_ARGUMENT,

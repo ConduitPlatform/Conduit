@@ -5,9 +5,10 @@ import {
 } from '@conduitplatform/grpc-sdk';
 import { authErrors, ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
-import { User } from '../models/index.js';
+import { AccessToken, User } from '../models/index.js';
 import { Config } from '../config/index.js';
 import { AuthUtils } from '../utils/index.js';
+import { revokeOtherSessions } from '../utils/sessionRevocation.js';
 
 /** Codes of `authMiddleware` (session mode), declared by every authenticated route. */
 export const SESSION_AUTH_ERRORS = [
@@ -84,6 +85,22 @@ export async function changePassword(
   const { newPassword } = call.request.bodyParams;
   const hashedPassword = await AuthUtils.hashPassword(newPassword);
   await User.getInstance().findByIdAndUpdate(user._id, { hashedPassword });
+  // every other session of the user ends, the one making the change stays
+  const authToken = AuthUtils.getToken(
+    call.request.headers,
+    call.request.cookies,
+    'access',
+  );
+  const currentAccessToken = authToken
+    ? await AccessToken.getInstance().findOne(
+        { token: authToken, user: user._id },
+        { select: '_id', readPreference: 'primary' },
+      )
+    : null;
+  await revokeOtherSessions(String(user._id), {
+    sessionId: call.request.context.sessionId,
+    accessTokenId: currentAccessToken?._id,
+  });
   return 'Password changed successfully';
 }
 
@@ -93,10 +110,15 @@ export async function authenticateChecks(
   user: User,
   overrides?: { verificationRequired?: boolean },
 ) {
-  if (!user.active) throw new ModuleError(authErrors.USER_BLOCKED);
-  if (!user.hashedPassword) throw new ModuleError(errors.PASSWORD_AUTH_NOT_AVAILABLE);
+  // nothing about the account is revealed before the password matched: an account
+  // without a password answers as slowly as a wrong one
+  if (!user.hashedPassword) {
+    await AuthUtils.dummyPasswordCheck(password);
+    throw new ModuleError(errors.INVALID_CREDENTIALS);
+  }
   const passwordsMatch = await AuthUtils.checkPassword(password, user.hashedPassword);
   if (!passwordsMatch) throw new ModuleError(errors.INVALID_CREDENTIALS);
+  if (!user.active) throw new ModuleError(authErrors.USER_BLOCKED);
 
   const verificationRequired =
     overrides?.verificationRequired ?? config.local.verification.required;

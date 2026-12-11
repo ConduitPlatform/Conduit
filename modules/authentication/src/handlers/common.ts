@@ -398,6 +398,7 @@ export class CommonHandlers implements IAuthenticationStrategy {
     const picked = pickUserExtensionData(
       userData,
       Object.keys(User.getInstance().fields),
+      AuthUtils.protectedUserFields(),
     );
     if (isEmpty(picked)) {
       throw new ModuleError(errors.USER_DATA_INVALID);

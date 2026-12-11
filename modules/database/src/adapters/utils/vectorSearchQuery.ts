@@ -50,6 +50,24 @@ export function schemaFieldNames(schemaFields: Record<string, unknown>): string[
   return fields;
 }
 
+/** Schema fields that may appear in a Postgres vector search filter (excludes `select: false`). */
+export function filterableFieldNames(schemaFields: Record<string, unknown>): string[] {
+  const fields = Object.entries(schemaFields)
+    .filter(([, field]) => {
+      const definition = Array.isArray(field) ? field[0] : field;
+      return !(
+        typeof definition === 'object' &&
+        definition !== null &&
+        (definition as { select?: unknown }).select === false
+      );
+    })
+    .map(([name]) => name);
+  if (!fields.includes('_id')) {
+    fields.unshift('_id');
+  }
+  return fields;
+}
+
 export function declaredVectorIndexes(schema: {
   modelOptions?: { vectorIndexes?: ReadonlyArray<VectorIndexDefinition> };
 }): VectorIndexDefinition[] {
@@ -168,7 +186,7 @@ export function planPostgresVectorSearch(args: {
   const index = findVectorIndexForSearch(args.indexes, args.request);
   const validated = validateVectorSearchFilter(args.request.filter, {
     provider: 'postgres',
-    allowedFilterFields: schemaFieldNames(args.schemaFields),
+    allowedFilterFields: filterableFieldNames(args.schemaFields),
   });
   const distanceOperator = pgVectorDistanceOperator(
     parseVectorSimilarity(args.similarity),

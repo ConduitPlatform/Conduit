@@ -11,6 +11,7 @@ import { AdminHandlers } from './admin/index.js';
 import { ChatRoutes } from './routes/index.js';
 import * as models from './models/index.js';
 import { deleteChatMessage, editChatMessage, validateUsersInput } from './utils/index.js';
+import { assertFilesAccessible } from './utils/attachments.js';
 import { MessageType } from './enums/messageType.enum.js';
 import path from 'path';
 import { isArray, isNil } from 'lodash-es';
@@ -258,6 +259,12 @@ export default class Chat extends ManagedModule<Config> {
       !message
     ) {
       return callback(grpcCallbackError(errors.MESSAGE_CONTENT_REQUIRED));
+    }
+
+    try {
+      await assertFilesAccessible(this.grpcSdk.storage, requestFiles, userId);
+    } catch (e) {
+      return callback(grpcCallbackError(e, errors.CHAT_OPERATION_FAILED));
     }
 
     const shouldPersist = persist !== false;

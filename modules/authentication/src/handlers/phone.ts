@@ -69,9 +69,7 @@ function pendingPhoneTokenQuery(phone: string) {
         TokenType.REGISTER_WITH_PHONE_NUMBER_TOKEN,
       ],
     },
-    data: {
-      phone,
-    },
+    'data.phone': phone,
   };
 }
 

@@ -99,7 +99,10 @@ export function isDeniedEmbeddingSchema(schema: {
 
 export interface EmbeddingSchemaOptions {
   conduit?: {
-    cms?: { enabled?: boolean };
+    cms?: {
+      enabled?: boolean;
+      crudOperations?: { read?: { enabled?: boolean; authenticated?: boolean } };
+    };
     permissions?: { extendable?: boolean };
     authorization?: { enabled?: boolean };
   };
@@ -194,6 +197,41 @@ export function assertSemanticSearchAccess(args: {
 }): void {
   if (args.userId || args.scope || args.adminOperator) return;
   throw new ModuleError(errors.SEMANTIC_SEARCH_SUBJECT_REQUIRED);
+}
+
+/**
+ * Client search honours the schema's CMS read settings: the schema must be
+ * database-owned, CMS-enabled with read enabled, and a user id is required
+ * when reads are authenticated.
+ */
+export function assertSearchReadable(
+  schema: { name: string; modelOptions?: EmbeddingSchemaOptions },
+  declared: { ownerModule?: string } | null | undefined,
+  request: { userId?: string },
+): void {
+  const cms = schema.modelOptions?.conduit?.cms;
+  const read = cms?.crudOperations?.read;
+  if (declared?.ownerModule !== 'database' || cms?.enabled !== true || !read?.enabled) {
+    throw new ModuleError(
+      errors.EMBEDDING_ACCESS_DENIED,
+      `Schema '${schema.name}' is not readable through search`,
+    );
+  }
+  if (read.authenticated && !request.userId) {
+    throw new ModuleError(errors.SEMANTIC_SEARCH_SUBJECT_REQUIRED);
+  }
+}
+
+/** Names of fields marked `select: false`, plus extra names to always drop. */
+export function hiddenFieldNames(
+  fields: Record<string, unknown> | undefined,
+  extra: string[] = [],
+): Set<string> {
+  const names = new Set(extra);
+  for (const [name, definition] of Object.entries(fields ?? {})) {
+    if (isHiddenField(definition)) names.add(name);
+  }
+  return names;
 }
 
 export function normalizeSourceFieldAllowlist(fields?: string[]): string[] {

@@ -3,6 +3,7 @@ import {
   ConduitRouteActions,
   ConduitRouteReturnDefinition,
   DatabaseOperations,
+  hasConduitCode,
   Indexable,
   ParsedRouterRequest,
   Query,
@@ -42,10 +43,47 @@ import { ANONYMOUS_DENIED_ERRORS, SESSION_AUTH_ERRORS } from './utils.js';
 import { IAuthenticationStrategy } from '../interfaces/index.js';
 import { OAUTH_CALLBACK, TokenType } from '../constants/index.js';
 import { v4 as uuid } from 'uuid';
-import { isEmpty } from 'lodash-es';
+import { isEmpty, isNil } from 'lodash-es';
+
+/**
+ * Invitation user data is applied to the account that accepts the invitation, so it is held
+ * to the same rules as registration data: extension fields only, no protected fields.
+ */
+export function assertInviteUserData(userData: unknown): void {
+  if (isNil(userData)) return;
+  try {
+    AuthUtils.checkUserData(userData as Indexable);
+  } catch (error) {
+    if (hasConduitCode(error, errors.USER_DATA_INVALID)) {
+      throw new ModuleError({
+        ...errors.USER_DATA_INVALID,
+        message:
+          'Invitation userData may only contain extension fields (no built-in or protected user fields, operators or dotted keys)',
+      });
+    }
+    throw error;
+  }
+}
 
 // relations defined on the Team resource; the only values accepted as a team role
 const TEAM_ROLES: string[] = TeamAuthz.relations.map(relation => relation.name);
+
+const DEFAULT_PAGE_SIZE = 25;
+const MAX_PAGE_SIZE = 100;
+
+// page bounds for list endpoints: non-finite or non-positive values fall back to the
+// default, the limit is capped and skip is never negative
+function clampPage(skip: unknown, limit: unknown) {
+  const parsedLimit = Number(limit);
+  const parsedSkip = Number(skip);
+  return {
+    skip: Number.isFinite(parsedSkip) && parsedSkip > 0 ? Math.floor(parsedSkip) : 0,
+    limit:
+      Number.isFinite(parsedLimit) && parsedLimit >= 1
+        ? Math.min(Math.floor(parsedLimit), MAX_PAGE_SIZE)
+        : DEFAULT_PAGE_SIZE,
+  };
+}
 
 function assertTeamRole(role: string | undefined) {
   if (role && !TEAM_ROLES.includes(role)) {
@@ -100,6 +138,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
       ConduitGrpcSdk.Logger.error('TeamsHandler not initialized');
       return false;
     }
+    if (!invitationToken) return false;
     const inviteToken = await Token.getInstance().findOne(
       {
         tokenType: TokenType.TEAM_INVITE_TOKEN,
@@ -129,6 +168,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
       ConduitGrpcSdk.Logger.error('TeamsHandler not initialized');
       return false;
     }
+    if (!invitationToken) return false;
     const inviteToken = await Token.getInstance().findOne(
       {
         tokenType: TokenType.TEAM_INVITE_TOKEN,
@@ -142,14 +182,15 @@ export class TeamsHandler implements IAuthenticationStrategy {
     if (!inviteToken.data.email) {
       return false;
     }
-    if (inviteToken.data.email === email) {
-      return true;
-    }
-    return !!ConfigController.getInstance().config.teams.allowEmailMismatchForInvites;
+    // only the address the invitation was issued to can be marked as verified
+    return !!email && inviteToken.data.email === email;
   }
 
   async addUserToTeam(user: User, invitationToken: string) {
     if (!this.initialized) return;
+    if (!invitationToken) {
+      throw new ModuleError(errors.TEAM_INVITE_NOT_FOUND);
+    }
     const inviteToken = await Token.getInstance().findOne(
       {
         tokenType: TokenType.TEAM_INVITE_TOKEN,
@@ -160,12 +201,17 @@ export class TeamsHandler implements IAuthenticationStrategy {
     if (!inviteToken) {
       throw new ModuleError(errors.TEAM_INVITE_NOT_FOUND);
     }
-    if (
-      inviteToken.data.email &&
-      (!user.email || user.email !== inviteToken.data.email) &&
-      !ConfigController.getInstance().config.teams.allowEmailMismatchForInvites
-    ) {
-      throw new ModuleError(errors.TEAM_INVITE_EMAIL_MISMATCH);
+    if (inviteToken.data.email) {
+      const emailMatches = !!user.email && user.email === inviteToken.data.email;
+      const mismatchAllowed =
+        !!ConfigController.getInstance().config.teams.allowEmailMismatchForInvites;
+      // an email-bound invitation is accepted by the verified owner of that address; an
+      // unverified holder of the address is treated like any other user (accepted only
+      // when `allowEmailMismatchForInvites` is on)
+      const verifiedOwner = emailMatches && user.isVerified === true;
+      if (!verifiedOwner && !mismatchAllowed) {
+        throw new ModuleError(errors.TEAM_INVITE_EMAIL_MISMATCH);
+      }
     }
     const team = await Team.getInstance().findOne({ _id: inviteToken!.data.teamId });
     if (!team) {
@@ -197,9 +243,14 @@ export class TeamsHandler implements IAuthenticationStrategy {
   }
 
   async getUserInvites(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+    const { email, isVerified } = call.request.context.user;
+    // invitations are listed only for a verified, non-empty address
+    if (typeof email !== 'string' || email.length === 0 || isVerified !== true) {
+      return { invites: [] };
+    }
     const invites = await Token.getInstance().findMany({
       tokenType: TokenType.TEAM_INVITE_TOKEN,
-      'data.email': call.request.context.user.email,
+      'data.email': email,
     } as Query<Token>);
     return {
       invites: invites.map(invite => ({
@@ -290,6 +341,9 @@ export class TeamsHandler implements IAuthenticationStrategy {
     call: ParsedRouterRequest,
   ): Promise<UnparsedRouterResponse> {
     const { invitationToken } = call.request.params;
+    if (!invitationToken) {
+      throw new ModuleError(errors.TEAM_INVITE_NOT_FOUND);
+    }
     const inviteToken = await Token.getInstance().findOne(
       {
         tokenType: TokenType.TEAM_INVITE_TOKEN,
@@ -320,7 +374,9 @@ export class TeamsHandler implements IAuthenticationStrategy {
         throw new ModuleError(errors.TEAM_PERMISSION_DENIED);
       }
     }
-    const existingTeam = await Team.getInstance().findOne({ name, parentTeam });
+    const existingTeam = await Team.getInstance().findOne(
+      parentTeam ? { name, parentTeam } : { name },
+    );
     if (existingTeam) {
       throw new ModuleError(errors.TEAM_EXISTS);
     }
@@ -428,15 +484,11 @@ export class TeamsHandler implements IAuthenticationStrategy {
     const removedMembers: string[] = [];
     try {
       for (const member of members) {
-        const relation = await requireAuthorization(this.grpcSdk).findRelation({
-          subject: 'User:' + member,
-          resource: 'Team:' + teamId,
-        });
-        if (!relation || relation.relations.length === 0) {
+        const memberRoles = await this.findMemberRoles(String(member), teamId);
+        if (memberRoles.length === 0) {
           continue;
         }
-        const memberRole = relation.relations[0].relation;
-        if (memberRole === 'owner') {
+        if (memberRoles.includes('owner')) {
           const allowed = await requireAuthorization(this.grpcSdk).can({
             subject: 'User:' + user._id,
             actions: ['deleteOwners'],
@@ -463,11 +515,33 @@ export class TeamsHandler implements IAuthenticationStrategy {
     return 'Users removed from team';
   }
 
+  // every relation the user holds on the team, paging through all results
+  private async findMemberRoles(member: string, teamId: string): Promise<string[]> {
+    const pageSize = MAX_PAGE_SIZE;
+    const roles: string[] = [];
+    let skip = 0;
+    for (;;) {
+      const page = await requireAuthorization(this.grpcSdk).findRelation({
+        subject: 'User:' + member,
+        resource: 'Team:' + teamId,
+        skip,
+        limit: pageSize,
+      });
+      if (!page || page.relations.length === 0) break;
+      roles.push(...page.relations.map(r => r.relation));
+      skip += page.relations.length;
+      if (skip >= (page.count ?? 0) || page.relations.length < pageSize) break;
+    }
+    return roles;
+  }
+
   async getTeamMembers(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
     const { teamId, search, sort, populate } = call.request.params;
-    const skip = call.request.params?.skip ?? 0;
-    const limit = call.request.params?.limit ?? 25;
+    const { skip, limit } = clampPage(
+      call.request.params?.skip,
+      call.request.params?.limit,
+    );
 
     const allowed = await requireAuthorization(this.grpcSdk).can({
       subject: 'User:' + user._id,
@@ -526,8 +600,10 @@ export class TeamsHandler implements IAuthenticationStrategy {
   async getUserTeams(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
     const { search, sort, populate } = call.request.params;
-    const skip = call.request.params?.skip ?? 0;
-    const limit = call.request.params?.limit ?? 25;
+    const { skip, limit } = clampPage(
+      call.request.params?.skip,
+      call.request.params?.limit,
+    );
 
     const relations = await requireAuthorization(this.grpcSdk).findRelation({
       subject: 'User:' + user._id,
@@ -552,8 +628,10 @@ export class TeamsHandler implements IAuthenticationStrategy {
   async getSubTeams(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
     const { teamId, search, sort, populate } = call.request.params;
-    const skip = call.request.params?.skip ?? 0;
-    const limit = call.request.params?.limit ?? 25;
+    const { skip, limit } = clampPage(
+      call.request.params?.skip,
+      call.request.params?.limit,
+    );
 
     const allowed = await requireAuthorization(this.grpcSdk).can({
       subject: 'User:' + user._id,
@@ -609,6 +687,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
       throw new ModuleError(errors.TEAM_PERMISSION_DENIED);
     }
     assertTeamRole(role);
+    assertInviteUserData(userData);
     await assertCanGrantOwnerRole(this.grpcSdk, 'User:' + user._id, teamId, role);
     if (email) {
       assertEmailAllowed(email);
@@ -618,14 +697,16 @@ export class TeamsHandler implements IAuthenticationStrategy {
 
     const invitation = await this.grpcSdk.database!.withOptionalTransaction(async db => {
       // Delete any existing invite for the same email and team
-      await Token.getInstance().deleteOne(
-        {
-          tokenType: TokenType.TEAM_INVITE_TOKEN,
-          'data.teamId': teamId,
-          'data.email': email,
-        } as Query<Token>,
-        { transaction: db },
-      );
+      if (typeof email === 'string' && email.length > 0) {
+        await Token.getInstance().deleteOne(
+          {
+            tokenType: TokenType.TEAM_INVITE_TOKEN,
+            'data.teamId': teamId,
+            'data.email': email,
+          } as Query<Token>,
+          { transaction: db },
+        );
+      }
 
       return this.createUserInvitation(
         {
@@ -683,12 +764,15 @@ export class TeamsHandler implements IAuthenticationStrategy {
       throw new ModuleError(errors.TEAM_PERMISSION_DENIED);
     }
 
-    // Delete any existing invite for the same email and team
-    await Token.getInstance().deleteOne({
-      tokenType: TokenType.TEAM_INVITE_TOKEN,
-      'data.teamId': teamId,
-      'data.email': email,
-    } as Query<Token>);
+    // only email-bound invitations are removed here; persistent invitations are
+    // removed by token
+    if (typeof email === 'string' && email.length > 0) {
+      await Token.getInstance().deleteOne({
+        tokenType: TokenType.TEAM_INVITE_TOKEN,
+        'data.teamId': teamId,
+        'data.email': email,
+      } as Query<Token>);
+    }
 
     return 'OK';
   }
@@ -696,6 +780,10 @@ export class TeamsHandler implements IAuthenticationStrategy {
   async getTeamInvites(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { user } = call.request.context;
     const { teamId } = call.request.urlParams;
+    const { skip, limit } = clampPage(
+      call.request.queryParams?.skip,
+      call.request.queryParams?.limit,
+    );
     const config: Config = ConfigController.getInstance().config;
     if (!config.teams.invites.enabled) {
       throw new ModuleError(errors.TEAM_INVITES_DISABLED);
@@ -719,7 +807,10 @@ export class TeamsHandler implements IAuthenticationStrategy {
       'data.teamId': teamId,
     } as Query<Token>;
 
-    const invites = await Token.getInstance().findMany(teamInvitesQuery);
+    const invites = await Token.getInstance().findMany(teamInvitesQuery, {
+      skip,
+      limit,
+    });
 
     const count = await Token.getInstance().countDocuments(teamInvitesQuery);
 
@@ -742,6 +833,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
     }
     await assertTeamOwner(this.grpcSdk, 'User:' + user._id, teamId);
     assertTeamRole(role);
+    assertInviteUserData(userData);
     const invitation = await this.createUserInvitation({
       teamId,
       role,
@@ -765,6 +857,9 @@ export class TeamsHandler implements IAuthenticationStrategy {
       throw new ModuleError(errors.TEAM_NOT_FOUND);
     }
     await assertTeamOwner(this.grpcSdk, 'User:' + user._id, teamId);
+    if (!invitationToken) {
+      throw new ModuleError(errors.TEAM_INVITE_NOT_FOUND);
+    }
     const foundToken = await Token.getInstance().findOne(
       {
         token: invitationToken,
@@ -1081,6 +1176,10 @@ export class TeamsHandler implements IAuthenticationStrategy {
         urlParams: {
           teamId: ConduitObjectId.Required,
         },
+        queryParams: {
+          skip: ConduitNumber.Optional,
+          limit: ConduitNumber.Optional,
+        },
         action: ConduitRouteActions.GET,
         middlewares: authRouteMiddlewares,
         errors: [
@@ -1190,6 +1289,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
           errors.TEAM_NOT_FOUND,
           errors.USER_NOT_FOUND,
           errors.TEAM_PERMISSION_DENIED,
+          errors.USER_DATA_INVALID,
           errors.EMAIL_NOT_ALLOWED,
           errors.GUESTS_NOT_ALLOWED,
           errors.REDIRECT_URI_NOT_ALLOWED,
@@ -1242,6 +1342,7 @@ export class TeamsHandler implements IAuthenticationStrategy {
           errors.TEAM_INVITES_DISABLED,
           errors.TEAM_NOT_FOUND,
           errors.TEAM_PERMISSION_DENIED,
+          errors.USER_DATA_INVALID,
           errors.AUTHORIZATION_UNAVAILABLE,
           ...ANONYMOUS_DENIED_ERRORS,
           ...SESSION_AUTH_ERRORS,

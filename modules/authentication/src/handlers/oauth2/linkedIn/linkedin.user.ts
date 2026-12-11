@@ -1,9 +1,11 @@
+/** Response of the OpenID Connect userinfo endpoint. */
 export interface LinkedInUser {
-  firstname: string;
-  lastname: string;
-  localizedFirstName: string;
-  localizedLastName: string;
-  profilePicture: {
-    displayImage: string;
-  };
+  sub: string;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+  given_name?: string;
+  family_name?: string;
+  picture?: string;
+  locale?: string | { country?: string; language?: string };
 }

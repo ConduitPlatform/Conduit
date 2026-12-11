@@ -395,7 +395,13 @@ export class PermissionsController {
                   objectType,
                   action,
                 )
-              : getSQLAccessListQuery(objectTypeCollection, subject, objectType, action),
+              : getSQLAccessListQuery(
+                  objectTypeCollection,
+                  subject,
+                  objectType,
+                  action,
+                  dbType === 'sqlite' || dbType === 'mariadb' ? dbType : 'mysql',
+                ),
         },
       );
       return viewName;

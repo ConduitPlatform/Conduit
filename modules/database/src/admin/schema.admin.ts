@@ -21,7 +21,8 @@ import {
 } from '../interfaces/index.js';
 import { SchemaConverter } from '../utils/SchemaConverter.js';
 import { parseSortParam } from '../handlers/utils.js';
-import escapeStringRegexp from 'escape-string-regexp';
+import { findSchemaCollision } from '../utils/schemaCollision.js';
+import { containsLikePattern } from '../utils/likePattern.js';
 import {
   ADMIN_INDEX_CALLER,
   canonicalizeDeclaredIndexFields,
@@ -120,6 +121,9 @@ export class SchemaAdmin {
         });
       }
       const operation = model ? 'update' : 'create';
+      if (!model) {
+        this.assertSchemaNameAvailable(schema.name, schema.collectionName);
+      }
       const imported = !!(model ?? schema).modelOptions.conduit?.imported;
       const modelOptions = SchemaConverter.getModelOptions({
         cmsSchema: true,
@@ -185,10 +189,8 @@ export class SchemaAdmin {
     if (owner && owner?.length !== 0) {
       queryArray.push({ ownerModule: { $in: owner } });
     }
-    let identifier;
     if (!isNil(search)) {
-      identifier = escapeStringRegexp(search);
-      queryArray.push({ name: { $ilike: `%${identifier}%` } });
+      queryArray.push({ name: { $ilike: containsLikePattern(search) } });
     }
     if (!isNil(enabled)) {
       if (enabled) {
@@ -252,6 +254,7 @@ export class SchemaAdmin {
     if (existingSchema) {
       throw new ModuleError(errors.SCHEMA_NAME_TAKEN);
     }
+    this.assertSchemaNameAvailable(name);
     const modelOptions = SchemaConverter.getModelOptions({
       cmsSchema: true,
       cms: call.request.params.conduitOptions?.cms,
@@ -274,6 +277,20 @@ export class SchemaAdmin {
     return await this.database
       .getSchemaModel('_DeclaredSchema')
       .model.findOne({ name }, { readPreference: 'primary' });
+  }
+
+  private assertSchemaNameAvailable(name: string, collectionName?: string) {
+    const collision = findSchemaCollision(
+      { name, collectionName },
+      this.database.registeredSchemas.values(),
+      schema => this.database.getCollectionName(schema as ConduitSchema),
+    );
+    if (collision) {
+      throw new ModuleError({
+        ...errors.SCHEMA_NAME_TAKEN,
+        message: `Schema ${collision.reason} conflicts with existing schema '${collision.with}'`,
+      });
+    }
   }
 
   async putSchema(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -590,8 +607,7 @@ export class SchemaAdmin {
     const limit = call.request.params?.limit ?? 25;
     let query = {};
     if (!isNil(search)) {
-      const identifier = escapeStringRegexp(search);
-      query = { name: { $ilike: `%${identifier}%` } };
+      query = { name: { $ilike: containsLikePattern(search) } };
     }
     let parsedSort: { [key: string]: -1 | 1 } | undefined = undefined;
     if (sort) {

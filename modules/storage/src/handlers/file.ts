@@ -14,6 +14,8 @@ import {
   _updateFile,
   _updateFileUploadUrl,
   applyCdnHost,
+  assertBase64WithinLimit,
+  assertUploadSizeDeclared,
   assertValidFileName,
   normalizeFolderPath,
   resolvePublicFileAccessUrl,
@@ -23,10 +25,12 @@ import {
 } from '../utils/index.js';
 import {
   actorSubject,
+  canAccessUnmanagedFile,
   isAuthzEnabled,
   isDefaultContainer,
   rethrowGrpcOrInternal,
   resolveClientFolder,
+  requireFileId,
   resolveFileId,
   resolveScope,
   resolveUserId,
@@ -78,6 +82,28 @@ export class FileHandlers {
       throw new ModuleError(errors.FILE_ACCESS_NOT_PUBLIC);
     }
     if (!isAuthzEnabled()) {
+      if (action === 'create') {
+        return;
+      }
+      if (!file) {
+        throw new ModuleError(errors.FILE_NOT_FOUND);
+      }
+      if (action === 'read' && file.isPublic) {
+        return;
+      }
+      if (
+        !canAccessUnmanagedFile(
+          file,
+          userId,
+          ConfigController.getInstance().config,
+          action,
+        )
+      ) {
+        throw new ModuleError({
+          ...errors.FILE_ACTION_NOT_ALLOWED,
+          message: `You are not allowed to ${action} this file`,
+        });
+      }
       return;
     }
 
@@ -120,7 +146,7 @@ export class FileHandlers {
   }
 
   async getFile(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const file = await File.getInstance().findOne({ _id: resolveFileId(call.request) });
+    const file = await File.getInstance().findOne({ _id: requireFileId(call.request) });
     if (isNil(file)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
@@ -137,6 +163,7 @@ export class FileHandlers {
     if (!userId) {
       throw new ModuleError(errors.FILE_ACCESS_NOT_PUBLIC);
     }
+    assertBase64WithinLimit(data);
     const usedContainer = await this.resolveClientContainer(container);
     const scope = await this.verifiedScope(call.request, userId);
     await this.fileAccessCheck('create', call.request, undefined, usedContainer, scope);
@@ -152,6 +179,7 @@ export class FileHandlers {
         folder,
         isPublic,
         mimeType,
+        owner: userId,
       });
       await createFileRelations(this.grpcSdk, file, { scope, userId });
       return file;
@@ -161,11 +189,12 @@ export class FileHandlers {
   }
 
   async createFileUploadUrl(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const { name, alias, container, size = 0, mimeType, isPublic } = call.request.params;
+    const { name, alias, container, size, mimeType, isPublic } = call.request.params;
     const userId = resolveUserId(call.request);
     if (!userId) {
       throw new ModuleError(errors.FILE_ACCESS_NOT_PUBLIC);
     }
+    assertUploadSizeDeclared(size);
     const usedContainer = await this.resolveClientContainer(container);
     const scope = await this.verifiedScope(call.request, userId);
     await this.fileAccessCheck('create', call.request, undefined, usedContainer, scope);
@@ -181,6 +210,7 @@ export class FileHandlers {
         alias,
         size,
         mimeType,
+        owner: userId,
       });
       await createFileRelations(this.grpcSdk, file, { scope, userId });
       return { file, url };
@@ -191,7 +221,8 @@ export class FileHandlers {
 
   async updateFileUploadUrl(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { alias, mimeType, size } = call.request.params;
-    const found = await File.getInstance().findOne({ _id: resolveFileId(call.request) });
+    assertUploadSizeDeclared(size);
+    const found = await File.getInstance().findOne({ _id: requireFileId(call.request) });
     if (isNil(found)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
@@ -224,7 +255,8 @@ export class FileHandlers {
 
   async updateFile(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { alias, data, mimeType } = call.request.params;
-    const found = await File.getInstance().findOne({ _id: resolveFileId(call.request) });
+    assertBase64WithinLimit(data);
+    const found = await File.getInstance().findOne({ _id: requireFileId(call.request) });
     if (isNil(found)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
@@ -285,7 +317,7 @@ export class FileHandlers {
   async getFileUrl(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     try {
       const found = await File.getInstance().findOne({
-        _id: resolveFileId(call.request),
+        _id: requireFileId(call.request),
       });
       if (isNil(found)) {
         throw new ModuleError(errors.FILE_NOT_FOUND);
@@ -394,6 +426,7 @@ export class FileHandlers {
     await findOrCreateFolders(this.grpcSdk, this.storageProvider, folder, container, {
       isPublic,
       scope: subject,
+      healUnmanaged: false,
     });
   }
 
@@ -413,7 +446,7 @@ export class FileHandlers {
       await this.fileAccessCheck('create', call.request, undefined, newContainer, scope);
     }
     const newFolder = isNil(folder) ? file.folder : normalizeFolderPath(folder);
-    if (newFolder !== file.folder) {
+    if (newFolder !== file.folder || newContainer !== file.container) {
       await this.prepareClientFolder(call, newContainer, newFolder, file.isPublic, scope);
     }
     const isDataUpdate =

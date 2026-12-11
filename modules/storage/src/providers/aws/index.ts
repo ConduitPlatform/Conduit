@@ -1,4 +1,9 @@
-import { IStorageProvider, StorageConfig, UrlOptions } from '../../interfaces/index.js';
+import {
+  IStorageProvider,
+  StorageConfig,
+  UploadUrlOptions,
+  UrlOptions,
+} from '../../interfaces/index.js';
 import {
   CreateBucketCommand,
   DeleteBucketCommand,
@@ -10,6 +15,7 @@ import {
   ListObjectsCommand,
   PutBucketPolicyCommand,
   PutObjectCommand,
+  PutObjectCommandInput,
   PutPublicAccessBlockCommand,
   S3Client,
   S3ClientConfig,
@@ -40,6 +46,22 @@ export function awsObjectGrantRead(options: {
     return undefined;
   }
   return ALL_USERS_GRANT_READ;
+}
+
+/**
+ * The presigned PUT input. The declared size is signed as the content length, so an upload
+ * of another size does not match the signature.
+ */
+export function buildUploadUrlInput(
+  bucket: string,
+  key: string,
+  size?: number,
+): PutObjectCommandInput {
+  return {
+    Bucket: bucket,
+    Key: key,
+    ...(typeof size === 'number' ? { ContentLength: size } : {}),
+  };
 }
 
 export function buildPutObjectInput(
@@ -325,11 +347,10 @@ export class AWSS3Storage implements IStorageProvider {
     return `https://${this._activeContainer}.s3.amazonaws.com/${fileName}`;
   }
 
-  getUploadUrl(fileName: string): Promise<string | Error> {
-    const command = new PutObjectCommand({
-      Bucket: this._activeContainer,
-      Key: fileName,
-    });
+  getUploadUrl(fileName: string, options?: UploadUrlOptions): Promise<string | Error> {
+    const command = new PutObjectCommand(
+      buildUploadUrlInput(this._activeContainer, fileName, options?.size),
+    );
     return awsGetSignedUrl(this._storage, command, {
       expiresIn: SIGNED_URL_EXPIRY_SECONDS,
     });

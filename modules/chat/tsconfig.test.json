@@ -14,7 +14,13 @@
     "src/utils/editMessage.ts",
     "src/utils/editMessage.test.ts",
     "src/utils/deleteMessage.ts",
-    "src/utils/deleteMessage.test.ts"
+    "src/utils/deleteMessage.test.ts",
+    "src/utils/userProjection.ts",
+    "src/utils/userProjection.test.ts",
+    "src/utils/populate.ts",
+    "src/utils/populate.test.ts",
+    "src/utils/attachments.ts",
+    "src/utils/attachments.test.ts"
   ],
   "exclude": []
 }

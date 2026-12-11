@@ -5,10 +5,13 @@ import {
   GrpcError,
   ParsedRouterRequest,
 } from '@conduitplatform/grpc-sdk';
-import { ConfigController } from '@conduitplatform/module-tools';
+import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
+import { errors } from '../errors.js';
 import { status } from '@grpc/grpc-js';
 import { LocalHandlers } from './local.js';
-import { issuePasswordReset } from './local.logic.js';
+import { authenticateChecks } from './utils.js';
+import { isAccountStateError, issuePasswordReset } from './local.logic.js';
+import { AuthUtils } from '../utils/index.js';
 import { Token, User } from '../models/index.js';
 import { TokenType } from '../constants/index.js';
 import { createFakeDatabase, Doc } from '../utils/fakeDatabase.testutil.js';
@@ -144,5 +147,239 @@ describe('forgotPassword', () => {
     assert.equal(missing, result);
     assert.equal(table('Token').length, 1);
     assert.equal(emails.length, 0);
+  });
+});
+
+const GENERIC_RESET =
+  'If the email address is valid, a password reset link will be sent to it.';
+
+describe('account enumeration', () => {
+  it('answers a reset request the same for guests, passwordless and throttled accounts', async () => {
+    table('User').push(
+      { _id: 'u-guest', email: 'guest@example.com', isAnonymous: true, active: true },
+      { _id: 'u-nopass', email: 'nopass@example.com', active: true },
+      {
+        _id: 'u-throttled',
+        email: 'wait@example.com',
+        hashedPassword: 'h',
+        active: true,
+      },
+    );
+    table('Token').push({
+      _id: 't1',
+      user: 'u-throttled',
+      tokenType: TokenType.PASSWORD_RESET_TOKEN,
+      token: 'x',
+      createdAt: new Date(),
+    });
+    for (const email of ['guest@example.com', 'nopass@example.com', 'wait@example.com']) {
+      assert.equal(await handlers.forgotPassword(call({ email }, {})), GENERIC_RESET);
+    }
+    assert.equal(emails.length, 0);
+  });
+
+  it('answers a verification resend the same for unknown and verified accounts', async () => {
+    table('User').push(
+      { _id: 'u-ok', email: 'ok@example.com', isVerified: true, active: true },
+      { _id: 'u-new', email: 'new@example.com', isVerified: false, active: true },
+    );
+    const unknown = await handlers.resendVerificationEmail(
+      call({ email: 'missing@example.com' }),
+    );
+    const verified = await handlers.resendVerificationEmail(
+      call({ email: 'ok@example.com' }),
+    );
+    assert.equal(unknown, verified);
+    assert.equal(table('Token').length, 0);
+    assert.equal(emails.length, 0);
+  });
+
+  it('classifies account state errors only', () => {
+    assert.equal(
+      isAccountStateError(new ModuleError(errors.ANONYMOUS_USER_NOT_ELIGIBLE)),
+      true,
+    );
+    assert.equal(
+      isAccountStateError(new ModuleError(errors.VERIFICATION_RESEND_THROTTLED)),
+      true,
+    );
+    assert.equal(
+      isAccountStateError(new ModuleError(errors.AUTH_EMAIL_DELIVERY_FAILED)),
+      false,
+    );
+    assert.equal(isAccountStateError(new Error('boom')), false);
+  });
+});
+
+describe('one time codes', () => {
+  it('are six digits', () => {
+    for (let i = 0; i < 200; i++) {
+      assert.match(AuthUtils.generateOtp(), /^\d{6}$/);
+    }
+  });
+});
+
+describe('token lifetime', () => {
+  it('sets an expiry on new tokens unless one is given', async () => {
+    const created = await Token.getInstance().create({
+      tokenType: TokenType.PASSWORD_RESET_TOKEN,
+      user: 'u1',
+      token: 'a',
+    });
+    assert.ok(created.expiresAt instanceof Date);
+    assert.ok(created.expiresAt.getTime() > Date.now());
+    const opted = await Token.getInstance().create({
+      tokenType: TokenType.PASSWORD_RESET_TOKEN,
+      user: 'u1',
+      token: 'b',
+      expiresAt: null as unknown as Date,
+    });
+    assert.equal(opted.expiresAt, null);
+    const magic = await Token.getInstance().create({
+      tokenType: TokenType.MAGIC_LINK,
+      user: 'u1',
+      token: 'c',
+    });
+    assert.equal(magic.expiresAt, undefined);
+  });
+
+  it('does not return expired or legacy over-age tokens', async () => {
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    table('Token').push(
+      {
+        _id: 'e1',
+        tokenType: TokenType.VERIFICATION_TOKEN,
+        token: 'legacy',
+        createdAt: old,
+      },
+      {
+        _id: 'e2',
+        tokenType: TokenType.VERIFICATION_TOKEN,
+        token: 'expired',
+        createdAt: new Date(),
+        expiresAt: new Date(Date.now() - 1000),
+      },
+      {
+        _id: 'e3',
+        tokenType: TokenType.VERIFICATION_TOKEN,
+        token: 'fresh',
+        createdAt: new Date(),
+      },
+    );
+    assert.equal(await Token.getInstance().findOne({ token: 'legacy' }), null);
+    assert.equal(await Token.getInstance().findOne({ token: 'expired' }), null);
+    assert.equal((await Token.getInstance().findOne({ token: 'fresh' }))?._id, 'e3');
+    const all = await Token.getInstance().findMany({
+      tokenType: TokenType.VERIFICATION_TOKEN,
+    });
+    assert.deepEqual(
+      all.map(t => t._id),
+      ['e3'],
+    );
+  });
+});
+
+describe('verifyCode', () => {
+  const sms = (verified: boolean) =>
+    ({ sms: { verify: async () => ({ verified }) } }) as unknown as ConduitGrpcSdk;
+
+  it('consumes the token and the other codes sent to the number', async () => {
+    table('Token').push(
+      {
+        _id: 'p1',
+        tokenType: TokenType.LOGIN_WITH_PHONE_NUMBER_TOKEN,
+        token: 'one',
+        data: { phone: '+3069', verification: 'sid1' },
+      },
+      {
+        _id: 'p2',
+        tokenType: TokenType.LOGIN_WITH_PHONE_NUMBER_TOKEN,
+        token: 'two',
+        data: { phone: '+3069', verification: 'sid2' },
+      },
+      {
+        _id: 'p3',
+        tokenType: TokenType.LOGIN_WITH_PHONE_NUMBER_TOKEN,
+        token: 'three',
+        data: { phone: '+3070', verification: 'sid3' },
+      },
+    );
+    const token = table('Token')[0] as unknown as Token;
+    assert.equal(await AuthUtils.verifyCode(sms(true), token, '123456'), true);
+    assert.deepEqual(
+      table('Token').map(t => t._id),
+      ['p3'],
+    );
+    // the same token cannot be verified a second time
+    assert.equal(await AuthUtils.verifyCode(sms(true), token, '123456'), false);
+  });
+
+  it('keeps the token when the code is wrong', async () => {
+    table('Token').push({
+      _id: 'p1',
+      tokenType: TokenType.LOGIN_WITH_PHONE_NUMBER_TOKEN,
+      token: 'one',
+      data: { phone: '+3069', verification: 'sid1' },
+    });
+    const token = table('Token')[0] as unknown as Token;
+    assert.equal(await AuthUtils.verifyCode(sms(false), token, '000000'), false);
+    assert.equal(table('Token').length, 1);
+  });
+});
+
+describe('authenticateChecks', () => {
+  const config = { local: { verification: { required: true } } } as never;
+  const codeOfError = (error: unknown) =>
+    error instanceof GrpcError
+      ? (JSON.parse(error.message) as { conduitCode?: string }).conduitCode
+      : undefined;
+
+  async function outcome(user: Doc, password: string) {
+    try {
+      await authenticateChecks(password, config, user as never);
+      return 'ok';
+    } catch (error) {
+      return codeOfError(error) ?? String(error);
+    }
+  }
+
+  it('reveals nothing about the account before the password matched', async () => {
+    const hashedPassword = await AuthUtils.hashPassword('right-password', 4);
+    const blocked = { active: false, isVerified: false, hashedPassword };
+    assert.equal(await outcome(blocked, 'wrong'), 'INVALID_CREDENTIALS');
+    assert.equal(
+      await outcome({ active: true, isVerified: false, hashedPassword }, 'wrong'),
+      'INVALID_CREDENTIALS',
+    );
+    assert.equal(
+      await outcome({ active: false, isVerified: true }, 'x'),
+      'INVALID_CREDENTIALS',
+    );
+    assert.equal(
+      await outcome({ active: true, isVerified: true }, 'x'),
+      'INVALID_CREDENTIALS',
+    );
+  });
+
+  it('reveals the account state only after a matching password', async () => {
+    const hashedPassword = await AuthUtils.hashPassword('right-password', 4);
+    assert.equal(
+      await outcome(
+        { active: false, isVerified: true, hashedPassword },
+        'right-password',
+      ),
+      'USER_BLOCKED',
+    );
+    assert.equal(
+      await outcome(
+        { active: true, isVerified: false, hashedPassword },
+        'right-password',
+      ),
+      'ACCOUNT_NOT_VERIFIED',
+    );
+    assert.equal(
+      await outcome({ active: true, isVerified: true, hashedPassword }, 'right-password'),
+      'ok',
+    );
   });
 });

@@ -18,7 +18,7 @@ import { CustomEndpointController } from '../../controllers/customEndpoints/cust
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
 import { SequelizeSchema } from '../../adapters/sequelize-adapter/SequelizeSchema.js';
-import escapeStringRegexp from 'escape-string-regexp';
+import { containsLikePattern } from '../../utils/likePattern.js';
 import {
   ConduitPermissions,
   ICustomEndpoint,
@@ -136,11 +136,9 @@ export class CustomEndpointsAdmin {
     const { schemaName, sort } = call.request.params;
     const skip = call.request.params?.skip ?? 0;
     const limit = call.request.params?.limit ?? 25;
-    let identifier,
-      query: Query<Indexable> = {};
+    let query: Query<Indexable> = {};
     if (!isNil(call.request.params.search)) {
-      identifier = escapeStringRegexp(call.request.params.search);
-      query = { name: { $ilike: `%${identifier}%` } };
+      query = { name: { $ilike: containsLikePattern(call.request.params.search) } };
     }
     if (!isNil(call.request.params.operation)) {
       query = {
