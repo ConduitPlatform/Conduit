@@ -32,6 +32,11 @@ export default {
         format: 'Number',
         default: 60000,
       },
+      login_on_verify: {
+        doc: 'Defines if verifying the email with a code also logs the user in (code method only)',
+        format: 'Boolean',
+        default: false,
+      },
     },
     forgot_password_redirect_uri: {
       doc: 'Defines where the user should be redirected once they click the forgot password link',

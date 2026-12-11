@@ -101,6 +101,7 @@ import { TeamsAdmin } from './admin/team.js';
 import { User as UserAuthz } from './authz/index.js';
 import { handleAuthentication } from './routes/middleware.js';
 import { fileURLToPath } from 'node:url';
+import { sendEmailVerificationCode } from './handlers/verificationCode.logic.js';
 import { TeamsHandler } from './handlers/team.js';
 import { validateAppleClients } from './handlers/oauth2/utils/validateAppleClients.js';
 import { totpIssuerConfigError } from './handlers/totpIssuer.js';
@@ -902,24 +903,39 @@ export default class Authentication extends ManagedModule<Config> {
         ConfigController.getInstance().config.local.verification.send_email;
       const emailAvailable = this.grpcSdk.isAvailable('email');
       if (verify && sendEmail && emailAvailable) {
-        const serverConfig = await this.grpcSdk.config.get('router');
-        const url = serverConfig.hostUrl;
         const verificationToken: models.Token = await models.Token.getInstance().create({
           tokenType: TokenType.VERIFICATION_TOKEN,
           user: user._id,
           token: uuid(),
         });
-        const result = { verificationToken, hostUrl: url };
-        const link = `${result.hostUrl}/hook/authentication/verify-email/${result.verificationToken.token}`;
-        const safeUser = { ...user };
-        delete safeUser.hashedPassword;
-        await this.grpcSdk.emailProvider!.sendEmail('EmailVerification', {
-          email: user.email,
-          variables: {
-            link,
-            user: safeUser,
-          },
-        });
+        if (verificationConfig.method === 'code') {
+          // the user and token stay on a failed send; /local/resend-verification recovers
+          await sendEmailVerificationCode(user, {
+            sendEmail: (template, params) =>
+              this.grpcSdk.emailProvider!.sendEmail(template, params),
+            clearKey: key => this.grpcSdk.state!.clearKey(key),
+            setKey: (key, value, ttl) => this.grpcSdk.state!.setKey(key, value, ttl),
+          }).catch(e => {
+            throw new ModuleError(
+              errors.AUTH_EMAIL_DELIVERY_FAILED,
+              parseErrorPayload(e).message,
+            );
+          });
+        } else {
+          const serverConfig = await this.grpcSdk.config.get('router');
+          const url = serverConfig.hostUrl;
+          const result = { verificationToken, hostUrl: url };
+          const link = `${result.hostUrl}/hook/authentication/verify-email/${result.verificationToken.token}`;
+          const safeUser = { ...user };
+          delete safeUser.hashedPassword;
+          await this.grpcSdk.emailProvider!.sendEmail('EmailVerification', {
+            email: user.email,
+            variables: {
+              link,
+              user: safeUser,
+            },
+          });
+        }
       } else if (verify) {
         ConduitGrpcSdk.Logger.error(
           'Failed to send verification email.' + ' Email service not online!',

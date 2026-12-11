@@ -45,8 +45,7 @@ import {
 import { issuePasswordReset } from './local.logic.js';
 import {
   consumeEmailVerificationCode,
-  EMAIL_CODE_TTL_MS,
-  emailCodeKeys,
+  sendEmailVerificationCode,
 } from './verificationCode.logic.js';
 import { errors } from '../errors.js';
 import {
@@ -340,11 +339,18 @@ export class LocalHandlers implements IAuthenticationStrategy {
             errors.ANONYMOUS_USER_NOT_ELIGIBLE,
             errors.VERIFICATION_TOKEN_NOT_FOUND,
             errors.VERIFICATION_CODE_INVALID,
+            errors.VERIFICATION_CODE_EXPIRED,
+            ...(config.local.verification.login_on_verify ? LOGIN_ROUTE_ERRORS : []),
             ...REALM_RESOLUTION_ERRORS,
           ],
           rateLimit: EMAIL_CODE_VERIFY,
         },
-        new ConduitRouteReturnDefinition('VerifyEmailWithCode', 'String'),
+        config.local.verification.login_on_verify
+          ? new ConduitRouteReturnDefinition('VerifyEmailWithCodeLoginResponse', {
+              accessToken: ConduitString.Optional,
+              refreshToken: ConduitString.Optional,
+            })
+          : new ConduitRouteReturnDefinition('VerifyEmailWithCode', 'String'),
         this.verifyEmailWithCode.bind(this),
       );
     }
@@ -845,6 +851,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
     }
     await consumeEmailVerificationCode(
       (...args) => this.grpcSdk.state!.consumeKeyIfMatches(...args),
+      key => this.grpcSdk.state!.getKey(key),
       email,
       code,
     );
@@ -861,7 +868,16 @@ export class LocalHandlers implements IAuthenticationStrategy {
     });
     this.grpcSdk.bus?.publish('authentication:verified:user', JSON.stringify(foundUser));
 
-    return 'OK';
+    const config = ConfigController.getInstance().config;
+    if (!config.local.verification.login_on_verify) return 'OK';
+    const context = call.request.context;
+    if (isNil(context)) throw new ModuleError(errors.AUTHENTICATION_REQUIRED);
+    return TokenProvider.getInstance().provideUserTokens({
+      user: { ...foundUser, isVerified: true } as User,
+      clientId: context.clientId,
+      config,
+      realm: realmIdOf(realmCtx),
+    });
   }
 
   private async resolveRegistrationRealm(
@@ -1084,17 +1100,11 @@ export class LocalHandlers implements IAuthenticationStrategy {
         },
       });
     } else {
-      const otp = AuthUtils.generateOtp();
-      const { codeKey, attemptsKey } = emailCodeKeys(user.email);
-      await this.emailModule.sendEmail('EmailVerificationWithCode', {
-        email: user.email,
-        variables: {
-          code: otp,
-          user: safeUser,
-        },
+      await sendEmailVerificationCode(user, {
+        sendEmail: (template, params) => this.emailModule.sendEmail(template, params),
+        clearKey: key => this.grpcSdk.state!.clearKey(key),
+        setKey: (key, value, ttl) => this.grpcSdk.state!.setKey(key, value, ttl),
       });
-      await this.grpcSdk.state!.clearKey(attemptsKey);
-      await this.grpcSdk.state!.setKey(codeKey, otp, EMAIL_CODE_TTL_MS);
     }
   }
 }
