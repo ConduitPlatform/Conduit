@@ -8,7 +8,7 @@ alerting:
         - targets: []
       scheme: http
       timeout: 10s
-      api_version: v1
+      api_version: v2
 scrape_configs:
   - job_name: prometheus
     honor_timestamps: true
@@ -16,6 +16,7 @@ scrape_configs:
     scrape_timeout: 3s
     metrics_path: /metrics
     scheme: http
+    fallback_scrape_protocol: PrometheusText0.0.4
     static_configs:
       - labels:
           module: 'Core'

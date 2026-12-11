@@ -10,6 +10,7 @@
 # (ADMIN_HTTP_PORT/ADMIN_SOCKET_PORT), admin UI (UI_PORT), client API
 # (CLIENT_HTTP_PORT/CLIENT_SOCKET_PORT). Redis and MongoDB are published on
 # 127.0.0.1 only.
+# DB_USER, DB_PASS and REDIS_PASSWORD are required too ('openssl rand -hex 24').
 # On first start, core generates a random initial 'admin' password and prints it
 # once to its container logs ('docker logs conduit'). You must change it on first login.
 # Embeddings is not included in standalone v1. After a compatible embeddings
@@ -42,13 +43,18 @@ services:
     environment:
       REDIS_HOST: 'conduit-redis'
       REDIS_PORT: '${REDIS_PORT:-6379}'
+      REDIS_PASSWORD: '${REDIS_PASSWORD:?}'
       REDIS_KEY_PREFIX: '${REDIS_KEY_PREFIX:-}'
       MASTER_KEY: '${CORE_MASTER_KEY:?set CORE_MASTER_KEY (openssl rand -hex 32)}'
       ADMIN_HTTP_PORT: '${ADMIN_HTTP_PORT:-3030}'
       ADMIN_SOCKET_PORT: '${ADMIN_SOCKET_PORT:-3031}'
       __DEFAULT_HOST_URL: '${ADMIN_DEFAULT_HOST_URL:-http://localhost:3030}'
       GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
-      DB_CONN_URI: '${DB_CONN_URI:-mongodb://conduit:pass@conduit-mongo:27017/conduit?authSource=admin&replicaSet=rs0}'
+      # Client IP resolution (optional): see deploy/docker/README.md
+      # TRUSTED_PROXY_CIDRS: '${TRUSTED_PROXY_CIDRS:-}'
+      # TRUSTED_PROXY_HOPS: '${TRUSTED_PROXY_HOPS:-}'
+      # TRUSTED_PROXY_DEFAULTS: '${TRUSTED_PROXY_DEFAULTS:-true}'
+      DB_CONN_URI: '${DB_CONN_URI:-mongodb://${DB_USER:?set DB_USER}:${DB_PASS:?}@conduit-mongo:27017/conduit?authSource=admin&replicaSet=rs0}'
     networks:
       default:
         aliases:
@@ -69,49 +75,60 @@ services:
   # Dependencies
   redis:
     container_name: 'conduit-redis'
-    image: 'docker.io/library/redis:7.0.2'
+    image: 'docker.io/library/redis:8.12.2@sha256:ff2d5c1a874e9405c678240a9ba675906e78947d50cd564d34bcf6ba4c6125da'
     restart: unless-stopped
+    command: [
+        'sh',
+        '-c',
+        'exec docker-entrypoint.sh redis-server --requirepass "$$REDIS_PASSWORD"', # ggignore
+      ]
+    environment:
+      REDIS_PASSWORD: '${REDIS_PASSWORD:?}'
     ports:
       - '127.0.0.1:${REDIS_PORT:-6379}:6379'
 
   mongodb:
     container_name: 'conduit-mongo'
-    image: 'docker.io/library/mongo:4.4.15'
+    image: 'docker.io/library/mongo:8.0.40@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6'
     restart: unless-stopped
     ports:
       - '127.0.0.1:${DB_PORT:-27017}:27017'
     environment:
       MONGO_INITDB_DATABASE: 'conduit'
-      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:-conduit}'
-      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:-pass}'
+      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:?set DB_USER}'
+      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:?}'
     # Existing volumes created before rs0 will not elect a replica set.
     # Remove the mongo volume (or start with an empty data dir) if hello stays standalone.
     entrypoint:
       - bash
       - -c
       - |
-        cp /mongo-keyfile /tmp/keyfile
-        chmod 400 /tmp/keyfile
-        chown mongodb:mongodb /tmp/keyfile
-        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile /tmp/keyfile
+        set -e
+        mkdir -p /data/keyfile
+        if [ ! -s /data/keyfile/keyfile ]; then
+          head -c 756 /dev/urandom | base64 | tr -d '\n' > /data/keyfile/keyfile
+        fi
+        chmod 400 /data/keyfile/keyfile
+        chown mongodb:mongodb /data/keyfile/keyfile
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile /data/keyfile/keyfile
     networks:
       default:
         aliases:
           - conduit-mongo
     volumes:
       - mongo:/data/db
-      - ./mongo/keyfile:/mongo-keyfile:ro
+      - mongo-keyfile:/data/keyfile
 
   mongo-init-replica:
     container_name: 'conduit-mongo-init'
-    image: 'docker.io/library/mongo:4.4.15'
+    image: 'docker.io/library/mongo:8.0.40@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6'
     restart: on-failure
     depends_on:
       - mongodb
     environment:
       MONGO_HOST: 'conduit-mongo'
-      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:-conduit}'
-      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:-pass}'
+      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:?set DB_USER}'
+      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:?}'
     volumes:
       - ./mongo/init-replica.sh:/init-replica.sh:ro
     command: ['bash', '/init-replica.sh']
@@ -119,4 +136,6 @@ services:
 # Persistent Volumes
 volumes:
   mongo:
+    external: false
+  mongo-keyfile:
     external: false

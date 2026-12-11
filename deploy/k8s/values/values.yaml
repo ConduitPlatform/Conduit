@@ -29,23 +29,59 @@ admin:
     enabled: true
     # -- Hostnames must be provided if Ingress is enabled.
     hostName: "admin.conduit"
+    # -- TLS secret, e.g. issued by cert-manager
+    # annotations:
+    #   cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    tls:
+      - secretName: conduit-admin-tls
+        hosts:
+          - admin.conduit
 
 # -- Core module
 core:
+  # -- REQUIRED. Master key and gRPC key are read from a pre-created Secret:
+  # kubectl create secret generic conduit-secrets \
+  #   --from-literal=masterKey="$(openssl rand -hex 32)" \
+  #   --from-literal=grpcKey="$(openssl rand -hex 32)"
+  masterKey:
+    existingSecret: "conduit-secrets"
+    existingSecretKey: "masterKey"
+  grpcKey:
+    existingSecret: "conduit-secrets"
+    existingSecretKey: "grpcKey"
   # -- Enable an ingress resource for the Core
   ingress:
     enabled: true
     # -- Hostnames must be provided if Ingress is enabled.
     hostName: "admin-api.conduit"
+    # -- TLS secret, e.g. issued by cert-manager
+    # annotations:
+    #   cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    tls:
+      - secretName: conduit-core-tls
+        hosts:
+          - admin-api.conduit
 
 # -- Router module
 router:
+  # -- Client IP resolution (optional), see deploy/k8s/README.md
+  # env:
+  #   TRUSTED_PROXY_CIDRS: "34.120.0.0/16"
+  #   TRUSTED_PROXY_HOPS: "1"
+  #   TRUSTED_PROXY_DEFAULTS: "false"
   # -- Enable an ingress resource for the Router
   ingress:
     enabled: true
 
     # -- Hostnames must be provided if Ingress is enabled.
     hostName: "router.conduit"
+    # -- TLS secret, e.g. issued by cert-manager
+    # annotations:
+    #   cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    tls:
+      - secretName: conduit-router-tls
+        hosts:
+          - router.conduit
 
 prometheus:
   setup: true

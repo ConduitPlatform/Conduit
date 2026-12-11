@@ -52,7 +52,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "ssh://git@github.com/ConduitPlatform/conduit.git",
+    "url": "git+https://github.com/ConduitPlatform/Conduit.git",
     "directory": "libraries/module-tools"
   },
   "devDependencies": {

@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { SHARED_BUNDLE_EXTERNALS } from './externals.js';
 import {
+  applyDirectOverrides,
+  readWorkspaceOverrides,
+  toNpmOverrides,
+} from './overrides.js';
+import {
   findWorkspaceRoot,
   grpcSdkPackageJsonPath,
   moduleToolsPackageJsonPath,
@@ -148,6 +153,9 @@ export function generateBundleManifest(
     );
   }
 
+  const workspaceOverrides = readWorkspaceOverrides(workspaceRoot);
+  applyDirectOverrides(dependencies, workspaceOverrides);
+
   const manifest = {
     name: servicePkg.name,
     version: servicePkg.version ?? '1.0.0',
@@ -157,6 +165,7 @@ export function generateBundleManifest(
     engines: servicePkg.engines ?? { node: '>=24' },
     ...(servicePkg.conduit ? { conduit: servicePkg.conduit } : {}),
     dependencies,
+    overrides: toNpmOverrides(workspaceOverrides, dependencies),
   };
 
   const outPath = path.join(serviceRoot, 'package.bundle.json');
