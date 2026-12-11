@@ -542,7 +542,6 @@ export class LocalHandlers implements IAuthenticationStrategy {
       select: '+hashedPassword',
     });
     if (isNil(principal)) {
-      // an unknown account answers as slowly as a wrong password
       await AuthUtils.dummyPasswordCheck(password);
       throw new ModuleError(errors.INVALID_CREDENTIALS);
     }
@@ -582,7 +581,6 @@ export class LocalHandlers implements IAuthenticationStrategy {
     try {
       await issuePasswordReset(this.grpcSdk, user, redirectUri);
     } catch (e) {
-      // the answer must not depend on the state of the account
       if (!isAccountStateError(e)) throw e;
     }
     return message;
@@ -803,7 +801,6 @@ export class LocalHandlers implements IAuthenticationStrategy {
     const user: User | null = await User.getInstance().findOne(
       scopedUserQuery({ email }, realmCtx),
     );
-    // the answer is the same for unknown, verified, guest and throttled accounts
     const message = 'Verification code sent';
     if (isNil(user) || user.isVerified || user.isAnonymous) return message;
 

@@ -117,17 +117,9 @@ export class PushService implements IChannel {
 
   async setNotificationToken(token: string, platform: string, userId: string) {
     return this.grpcSdk.database!.withOptionalTransaction(async db => {
-      // A device token is registered to one user at a time: drop rows that bind the
-      // same token and platform to a different user before storing the new one.
-      const tokenOwners = await NotificationToken.getInstance()
-        .findMany({ token, platform }, { transaction: db })
+      await NotificationToken.getInstance()
+        .deleteMany({ token, platform, userId: { $ne: userId } }, { transaction: db })
         .catch(ModuleError.rethrow(errors.COMMUNICATIONS_DATABASE_ERROR));
-      for (const owner of tokenOwners) {
-        if (String(owner.userId) === String(userId)) continue;
-        await NotificationToken.getInstance()
-          .deleteOne({ _id: owner._id }, { transaction: db })
-          .catch(ModuleError.rethrow(errors.COMMUNICATIONS_DATABASE_ERROR));
-      }
 
       await NotificationToken.getInstance()
         .findOne({ userId, platform }, { transaction: db })

@@ -38,8 +38,7 @@ function constructOrArray(value: any) {
   return orArray;
 }
 
-// Only `%` stays a wildcard; `_` and `\` match literally. Postgres and MySQL use
-// backslash as the default LIKE escape character, SQLite needs an explicit clause.
+// only `%` stays a wildcard; SQLite needs an explicit ESCAPE clause
 function likeValue(value: unknown, dialect: string) {
   const escaped = escapeSqlLikePattern(normalizeLikePattern(value));
   if (dialect === 'sqlite') {
@@ -104,12 +103,8 @@ function matchOperation(
     case '$like':
       return { [Op.like]: likeValue(value, dialect) };
     case '$ilike':
-      if (dialect === 'postgres') {
-        return { [Op.iLike]: likeValue(value, dialect) };
-      } else {
-        // fall back to case-sensitive $like
-        return { [Op.like]: likeValue(value, dialect) };
-      }
+      // falls back to case-sensitive $like outside postgres
+      return { [dialect === 'postgres' ? Op.iLike : Op.like]: likeValue(value, dialect) };
     default:
       return value;
   }

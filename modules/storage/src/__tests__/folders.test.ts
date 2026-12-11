@@ -360,7 +360,7 @@ describe('findOrCreateFolders without healing', () => {
       storage as never,
       'docs/sub/',
       'photos',
-      { scope: 'User:mallory', healUnmanaged: false },
+      { scope: 'User:bob', healUnmanaged: false },
     );
     assert.equal(result.length, 1);
     // only the newly created folder is owned: by its parent folder

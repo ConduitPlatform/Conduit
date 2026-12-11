@@ -1,4 +1,3 @@
-/** The user lookups the Slack id migration needs. */
 export interface SlackUserStore {
   findMany(query: Record<string, unknown>): Promise<Array<Record<string, any>>>;
   updateMany(
@@ -7,13 +6,8 @@ export interface SlackUserStore {
   ): Promise<unknown>;
 }
 
-/**
- * Accounts linked before the Slack user id was available hold the profile's avatar hash
- * as their provider id. When no account holds the user id yet, the account with the
- * avatar hash as its id is moved over to the user id. The avatar hash is not unique (users
- * with the same avatar share it), so the account is taken only when it is the single match
- * and, where the stored profile names a workspace, that workspace is the current one.
- */
+// accounts linked before the user id was available hold the profile's avatar hash as id;
+// the hash is not unique, so only a single match in the current workspace is migrated
 export async function migrateLegacySlackId(
   store: SlackUserStore,
   ids: { userId: string; legacyId?: string; teamId?: string },

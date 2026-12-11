@@ -118,7 +118,7 @@ export default class Storage extends ManagedModule<Config> {
     this.storageParamAdapter = new StorageParamAdapter();
   }
 
-  /** Single-use upload urls are tracked in redis so every replica sees a used nonce. */
+  // single-use upload urls are tracked in redis so every replica sees a used nonce
   private shareUploadNonces(provider: IStorageProvider) {
     if (!(provider instanceof LocalStorage)) return;
     try {

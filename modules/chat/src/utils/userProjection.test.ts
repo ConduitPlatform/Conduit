@@ -26,11 +26,11 @@ describe('projectUser', () => {
   });
 
   it('passes non-populated references through', () => {
-    assert.equal(projectUser('u1'), 'u1');
-    assert.equal(projectUser(null), null);
-    assert.equal(projectUser(undefined), undefined);
+    assert.equal(projectUser('u1', ['username']), 'u1');
+    assert.equal(projectUser(null, ['username']), null);
+    assert.equal(projectUser(undefined, ['username']), undefined);
     const objectIdLike = { _bsontype: 'ObjectId', id: 'abc' };
-    assert.equal(projectUser(objectIdLike), objectIdLike);
+    assert.equal(projectUser(objectIdLike, ['username']), objectIdLike);
   });
 });
 
@@ -73,11 +73,5 @@ describe('projectUsers', () => {
       room: { _id: 'r1', participants: [projected] },
     });
     assert.deepEqual(result[1], messages[1]);
-  });
-
-  it('defaults to the username field', () => {
-    assert.deepEqual(projectUsers({ sender: populatedUser }, ['sender']), {
-      sender: { _id: 'u1', username: 'alice' },
-    });
   });
 });

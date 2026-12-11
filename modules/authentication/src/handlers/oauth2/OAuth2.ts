@@ -174,7 +174,7 @@ export abstract class OAuth2<
     });
   }
 
-  /** The global settings (static provider params) with realm credentials. */
+  /** The global settings with realm credentials. */
   protected buildRealmSettings(effective: {
     clientId: string;
     clientSecret: string;
@@ -327,7 +327,6 @@ export abstract class OAuth2<
           expiresAt: new Date(Date.now() + 10 * 60 * 1000),
           customRedirectUri: call.request.params.redirectUri,
           anonymousUserId: anonymousUser?._id,
-          // native flows complete in the app and are not bound to a browser cookie
           native: true,
           mode: resolveOAuthMode(call.request.params?.mode),
           ...(realmCtx
@@ -370,7 +369,6 @@ export abstract class OAuth2<
     const realmCtx = await this.resolveRealmContext(call.request.params?.realm);
     const settings = this.getSettingsFor(realmCtx);
     const conduitUrl = (await this.grpcSdk.config.get('router')).hostUrl;
-    // a PKCE verifier per flow, kept in the state token
     let codeVerifier: string | undefined;
     let codeChallenge: string | undefined;
     if (!isNil(settings.codeChallengeMethod)) {
@@ -391,10 +389,10 @@ export abstract class OAuth2<
     const baseUrl = settings.authorizeUrl.endsWith('?')
       ? settings.authorizeUrl.slice(0, -1)
       : settings.authorizeUrl;
-    // ties the callback to the browser that started the flow
-    const stateBinding = shouldBindState(ConfigController.getInstance().config, {
-      browser: isBrowserRequest(call.request.headers),
-    })
+    const stateBinding = shouldBindState(
+      ConfigController.getInstance().config,
+      isBrowserRequest(call.request.headers),
+    )
       ? createStateNonce()
       : undefined;
     const stateToken = await Token.getInstance()
@@ -441,41 +439,27 @@ export abstract class OAuth2<
     };
   }
 
-  /**
-   * Checks that the callback comes from the browser that started the flow: the state token
-   * carries the hash of a nonce that the browser holds in a cookie. Native flows are not
-   * bound. A state created without a nonce is accepted unless the binding is `required`
-   * (in `auto` mode the init only binds browser requests). The state token is left in
-   * place on a mismatch.
-   */
-  protected assertStateBinding(call: ParsedRouterRequest, stateToken: Token): void {
-    const data = stateToken.data ?? {};
-    if (data.native === true) return;
-    const hash = data.stateNonceHash;
-    if (isNil(hash)) {
-      if (resolveStateBindingMode(ConfigController.getInstance().config) === 'required') {
-        throw new ModuleError(errors.OAUTH_STATE_INVALID);
-      }
-      return;
-    }
-    const cookie = call.request.cookies?.[OAUTH_STATE_COOKIE];
-    if (!verifyStateNonce(hash, cookie)) {
-      throw new ModuleError(errors.OAUTH_STATE_INVALID);
-    }
-  }
-
-  /**
-   * The binding check of a callback. A failure is sent back to the app's redirect as a
-   * `conduitCode` redirect like the other callback errors, and thrown when the flow has
-   * no redirect to go back to. Returns the redirect to answer with, if any.
-   */
+  // the state token holds the hash of the nonce the browser keeps in a cookie; it stays
+  // in place on a mismatch
   protected async checkStateBinding(
     call: ParsedRouterRequest,
     stateToken: Token,
   ): Promise<{ redirect: string } | undefined> {
+    const data = stateToken.data ?? {};
+    if (data.native === true) return;
     try {
-      this.assertStateBinding(call, stateToken);
-      return undefined;
+      const hash = data.stateNonceHash;
+      if (isNil(hash)) {
+        if (
+          resolveStateBindingMode(ConfigController.getInstance().config) === 'required'
+        ) {
+          throw new ModuleError(errors.OAUTH_STATE_INVALID);
+        }
+        return;
+      }
+      if (!verifyStateNonce(hash, call.request.cookies?.[OAUTH_STATE_COOKIE])) {
+        throw new ModuleError(errors.OAUTH_STATE_INVALID);
+      }
     } catch (err) {
       return redirectOnRegistrationNotAllowed(
         err,
@@ -597,8 +581,6 @@ export abstract class OAuth2<
     realmCtx: RealmContext | null = null,
   ): Promise<User> {
     let user: User | null = null;
-    // whether the account was found by the provider's own id (a returning sign-in) or only
-    // by an email the provider attested (a link into an existing account)
     let matchedByEmail = false;
     const providerKey = `oauth.${this.providerName}`;
     const hasProviderId = !isNil(payload.id) && (payload.id as unknown) !== '';
@@ -632,8 +614,7 @@ export abstract class OAuth2<
       }
     }
     if (isNil(user) && hasEmail) {
-      // the provider attests the email (see the providers): the realm's own account, or its
-      // linked guest with direct sign-in
+      // the realm's own account, or its linked guest with direct sign-in
       user =
         (await resolveSignInPrincipal(realmCtx, { email: payload.email }, providerKey))
           ?.user ?? null;
@@ -676,11 +657,9 @@ export abstract class OAuth2<
         if (!accountLinking) {
           throw new ModuleError(errors.OAUTH_ACCOUNT_LINKING_DISABLED);
         }
-        // only an account whose email was verified can take in a provider account
         if (user!.isVerified !== true) {
           throw new ModuleError(errors.OAUTH_LINK_UNVERIFIED_ACCOUNT);
         }
-        // an account linked to one provider account does not switch to another
         // @ts-ignore
         const linkedId = user[this.providerName]?.id;
         if (

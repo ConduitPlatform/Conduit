@@ -15,10 +15,6 @@ const ACCOUNT_STATE_ERRORS = [
   errors.VERIFICATION_RESEND_THROTTLED,
 ];
 
-/**
- * Whether an error only reflects the state of an existing account (no password, guest,
- * no email, recent request). Public routes answer these like an unknown address.
- */
 export function isAccountStateError(error: unknown): boolean {
   return ACCOUNT_STATE_ERRORS.some(definition => hasConduitCode(error, definition));
 }

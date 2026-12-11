@@ -100,7 +100,6 @@ export async function findOrCreateFolders(
   options?: {
     isPublic?: boolean;
     scope?: string;
-    /** Grant ownership of pre-existing unmanaged containers/folders. Defaults to true. */
     healUnmanaged?: boolean;
     lastExistsHandler?: () => void;
   },

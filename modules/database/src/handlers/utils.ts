@@ -20,7 +20,7 @@ export function constructSortObj(sort: string[]) {
 
 const ALWAYS_SORTABLE_FIELDS = new Set(['_id', 'createdAt', 'updatedAt']);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -32,15 +32,11 @@ function resolveSortField(fields: Record<string, unknown>, path: string[]): bool
   if (isPlainObject(field) && field.select === false) return false;
   if (rest.length === 0) return true;
   if (!isPlainObject(field)) return false;
-  // nested object: either a bare sub-field map or `{ type: { ...subFields } }`
+  // a bare sub-field map or `{ type: { ...subFields } }`
   const nested = isPlainObject(field.type) ? field.type : field;
   return resolveSortField(nested, rest);
 }
 
-/**
- * Rejects sort keys that are missing from the schema or point at fields that are
- * excluded from reads (`select: false`).
- */
 export function assertSortableFields(
   sort: { [field: string]: -1 | 1 } | undefined,
   fields: Record<string, unknown>,

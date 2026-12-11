@@ -24,8 +24,6 @@ export class GithubHandlers extends OAuth2<GithubUser, OAuth2Settings> {
         Authorization: `token ${github_access_token}`,
       },
     });
-    // the public profile email is user-set: only the primary, verified address is used to
-    // match accounts (it needs the user:email scope)
     let email: string | undefined;
     try {
       const githubEmails = await axios.get('https://api.github.com/user/emails', {
@@ -35,7 +33,7 @@ export class GithubHandlers extends OAuth2<GithubUser, OAuth2Settings> {
       });
       email = pickVerifiedEmail(githubEmails.data);
     } catch {
-      email = undefined;
+      // the token may lack the email scope
     }
     return {
       id: githubProfile.data.id,

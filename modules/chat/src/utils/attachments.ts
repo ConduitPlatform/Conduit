@@ -1,17 +1,12 @@
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 
-export const MAX_MESSAGE_FILES = 20;
+const MAX_MESSAGE_FILES = 20;
 
 interface StorageLike {
-  getFile(id: string, userId?: string, scope?: string): Promise<unknown>;
+  getFile(id: string, userId?: string): Promise<unknown>;
 }
 
-/**
- * Ensures every attached file id refers to a file the sender may access
- * (storage enforces public-or-owned when a user id is supplied).
- * Non-empty attachments are rejected when the storage module is unavailable.
- */
 export async function assertFilesAccessible(
   storage: StorageLike | null | undefined,
   files: unknown,

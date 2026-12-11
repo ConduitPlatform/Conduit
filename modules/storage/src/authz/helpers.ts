@@ -10,8 +10,6 @@ export function isAuthzEnabled(): boolean {
   return ConfigController.getInstance().config.authorization?.enabled === true;
 }
 
-export { SYSTEM_FILE_OWNER };
-
 export interface FileOwnershipConfig {
   enforceFileOwnership?: boolean;
   legacyUnownedFileAccess?: string;
@@ -30,15 +28,9 @@ function ownerId(owner: unknown): string | undefined {
   return value.length > 0 ? value : undefined;
 }
 
-/**
- * Decides private file access for a user when authorization is disabled.
- * - The owner may do everything.
- * - Other users may read a user-owned file when `privateFileReadAccess` is
- *   `authenticated` (the default); they never update or delete it.
- * - Files owned by the system (created without a user) are not client accessible.
- * - Files without an owner (created before ownership was recorded) are read-only for
- *   clients and follow `legacyUnownedFileAccess`.
- */
+// Private file access when authorization is disabled: the owner may do everything, others
+// may only read (per `privateFileReadAccess`), system-owned files are not client accessible
+// and unowned legacy files are read-only (per `legacyUnownedFileAccess`).
 export function canAccessUnmanagedFile(
   file: { owner?: unknown },
   userId: string,
@@ -105,7 +97,6 @@ export function resolveFileId(request: Indexable): string | undefined {
   return typeof id === 'string' && id.length > 0 ? id : undefined;
 }
 
-/** The file id of the request; a missing id is rejected instead of matching any file. */
 export function requireFileId(request: Indexable): string {
   const id = resolveFileId(request);
   if (!id) {

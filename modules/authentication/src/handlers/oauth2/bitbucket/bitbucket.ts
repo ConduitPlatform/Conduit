@@ -31,7 +31,6 @@ export class BitbucketHandlers extends OAuth2<BitbucketUser, OAuth2Settings> {
       },
     });
 
-    // only the primary, confirmed address is used to match accounts
     let email: string | undefined;
     try {
       const bitbucketUserEmail = await axios.get(
@@ -53,8 +52,7 @@ export class BitbucketHandlers extends OAuth2<BitbucketUser, OAuth2Settings> {
         ),
       );
     } catch {
-      // the token may lack the email scope: the account is then matched by its id
-      email = undefined;
+      // the token may lack the email scope
     }
     return {
       id: bitbucketProfile.data.uuid,

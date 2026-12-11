@@ -1,5 +1,6 @@
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import { isPlainObject } from '../utils.js';
 
 export interface PopulateSchemaInfo {
   name: string;
@@ -17,11 +18,8 @@ export interface PopulateSchemaInfo {
 }
 
 export interface PopulatePolicyContext {
-  /** Looks up a registered schema by name. */
   resolveSchema: (name: string) => PopulateSchemaInfo | undefined;
-  /** Module-owned schema names that may be populated. */
   allowedModuleSchemas?: readonly string[];
-  /** Whether the request carries an authenticated user. */
   authenticated: boolean;
 }
 
@@ -33,10 +31,6 @@ const NON_FIELD_KEYS = new Set([
   'required',
   'select',
 ]);
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function invalid(message: string): never {
   throw new ModuleError({ ...errors.POPULATE_INVALID, message });
@@ -91,10 +85,7 @@ function assertTargetPopulatable(
     return;
   }
   const read = conduit?.cms?.crudOperations?.read;
-  if (!conduit?.cms?.enabled || !read?.enabled) {
-    invalid(`Populating '${path}' is not permitted`);
-  }
-  if (conduit.authorization?.enabled) {
+  if (!conduit?.cms?.enabled || !read?.enabled || conduit.authorization?.enabled) {
     invalid(`Populating '${path}' is not permitted`);
   }
   if (read.authenticated && !context.authenticated) {
@@ -102,11 +93,6 @@ function assertTargetPopulatable(
   }
 }
 
-/**
- * Checks every hop of each requested populate path against the read rules of the
- * relation targets. Throws a ModuleError when a path cannot be resolved or a hop
- * targets a schema the caller may not read through populate.
- */
 export function assertPopulateAllowed(
   populate: readonly string[] | undefined | null,
   root: PopulateSchemaInfo,

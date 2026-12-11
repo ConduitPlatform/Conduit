@@ -101,13 +101,8 @@ export const constructObjectIndex = (
 
 export type SqlLiteralDialect = 'postgres' | 'mysql' | 'mariadb' | 'sqlite';
 
-/**
- * Escape a value for safe literal interpolation in generated SQL views.
- * Single quotes are doubled for every dialect. MySQL and MariaDB also treat backslash
- * as an escape character inside string literals, so backslashes are doubled there.
- * Values containing NUL are rejected for every dialect.
- */
-function escapeSqlLiteral(value: string, dialect: SqlLiteralDialect = 'mysql'): string {
+// MySQL and MariaDB also treat backslash as an escape character in string literals.
+function escapeSqlLiteral(value: string, dialect: SqlLiteralDialect): string {
   if (value.includes('\0')) {
     throw new Error('SQL literal values must not contain NUL characters');
   }

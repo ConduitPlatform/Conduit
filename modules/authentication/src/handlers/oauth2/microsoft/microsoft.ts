@@ -47,8 +47,6 @@ export class MicrosoftHandlers extends OAuth2<MicrosoftUser, OAuth2Settings> {
       },
     );
 
-    // the profile mail is not proof of ownership in a multi-tenant app: it matches accounts
-    // only for a single-tenant app or with `microsoft.trustEmail`, else the id is the key
     const trusted = isMicrosoftEmailTrusted(
       ConfigController.getInstance().config.microsoft,
     );

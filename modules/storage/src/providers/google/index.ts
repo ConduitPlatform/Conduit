@@ -336,7 +336,11 @@ export class GoogleCloudStorage implements IStorageProvider {
   getUploadUrl(fileName: string): Promise<string | Error> {
     return this.bucket()
       .file(fileName)
-      .getSignedUrl(buildUploadUrlOptions(SIGNED_URL_EXPIRY_DATE()))
+      .getSignedUrl({
+        version: 'v4',
+        action: 'write',
+        expires: SIGNED_URL_EXPIRY_DATE(),
+      })
       .then(([url]) => url);
   }
 
@@ -347,19 +351,6 @@ export class GoogleCloudStorage implements IStorageProvider {
   private folderMarkerKey(name: string): string {
     return `${name}${FOLDER_MARKER_SUFFIX}`;
   }
-}
-
-/**
- * The v4 signing options of an upload URL. The declared size is not bound into the
- * signature: a signed `x-goog-content-length-range` header would require every client
- * to send that header, so the size limit is checked when the URL is requested.
- */
-export function buildUploadUrlOptions(expires: number | Date | string) {
-  return {
-    version: 'v4' as const,
-    action: 'write' as const,
-    expires,
-  };
 }
 
 function createGoogleStorageClient(options: StorageConfig): Storage {

@@ -194,37 +194,22 @@ export function assertSizeWithinLimit(bytes: number): void {
   }
 }
 
-export function assertDeclaredSizeWithinLimit(size?: number | null): void {
+// cloud providers cannot check an upload that goes straight to the bucket
+export function assertUploadSizeDeclared(size?: number | null): void {
   if (typeof size === 'number') {
     assertSizeWithinLimit(size);
   }
-}
-
-/**
- * Cloud providers cannot check the size of an upload that goes straight to the bucket, so
- * their upload URLs are generated for a declared size. The local provider checks the
- * request itself.
- */
-export function requiresDeclaredUploadSize(): boolean {
   const config = ConfigController.getInstance().config;
-  const provider = config?.provider;
-  return (
-    typeof provider === 'string' &&
-    provider !== 'local' &&
-    typeof config?.maxFileSize === 'number' &&
-    config.maxFileSize > 0
-  );
-}
-
-/** The size to sign into an upload URL: declared, within `maxFileSize`, when required. */
-export function assertUploadSizeDeclared(size?: number | null): void {
-  assertDeclaredSizeWithinLimit(size);
-  if (requiresDeclaredUploadSize() && (typeof size !== 'number' || !(size >= 0))) {
+  const sizeRequired =
+    typeof config?.provider === 'string' &&
+    config.provider !== 'local' &&
+    typeof config.maxFileSize === 'number' &&
+    config.maxFileSize > 0;
+  if (sizeRequired && (typeof size !== 'number' || !(size >= 0))) {
     throw new ModuleError(errors.FILE_SIZE_REQUIRED);
   }
 }
 
-/** Upper bound of the decoded size of a base64 string, without decoding it. */
 export function base64DecodedSize(data: string): number {
   let padding = 0;
   if (data.endsWith('==')) padding = 2;
@@ -317,7 +302,7 @@ export async function _createFileUploadUrl(
       : file;
   const uploadUrl = (await storageProvider
     .container(container)
-    .getUploadUrl(fileName, { size: declaredSize })) as string;
+    .getUploadUrl(fileName, declaredSize)) as string;
   return {
     file: await sanitizeFileForResponse(storedFile),
     url: uploadUrl,
@@ -419,9 +404,7 @@ export async function _updateFileUploadUrl(
   if (!isNil(size)) updateFileMetrics(file.size, size!);
   const uploadUrl = (await storageProvider
     .container(container)
-    .getUploadUrl(getStorageFileKey(folder, name), {
-      size: size ?? file.size,
-    })) as string;
+    .getUploadUrl(getStorageFileKey(folder, name), size ?? file.size)) as string;
   return { file: await sanitizeFileForResponse(updatedFile!), url: uploadUrl };
 }
 
@@ -524,17 +507,12 @@ const ACTIVE_CONTENT_TYPES = new Set([
   'text/ecmascript',
 ]);
 
-/** Content types a browser may render or execute when opened inline. */
 export function isActiveContentType(mimeType?: string | null): boolean {
   if (!mimeType) return false;
   const base = mimeType.split(';')[0].trim().toLowerCase();
   return ACTIVE_CONTENT_TYPES.has(base) || base.endsWith('+xml');
 }
 
-/**
- * Like constructDispositionHeader, but active content types are always served as an
- * attachment so they are not rendered in the storage origin.
- */
 export function constructServedDispositionHeader(
   fileName: string,
   mimeType: string | undefined,
@@ -611,22 +589,17 @@ export function stripPrivateContainerUrls<T extends Pick<File, 'url' | 'sourceUr
   return sanitized;
 }
 
-export interface ResponseOptions {
-  /** Keep the internal `owner` field (admin responses only). */
-  includeOwner?: boolean;
-}
-
 export async function sanitizeFileForResponse(
   file: File,
-  options: ResponseOptions = {},
+  includeOwner = false,
 ): Promise<File> {
-  const [sanitized] = await sanitizeFilesForResponse([file], options);
+  const [sanitized] = await sanitizeFilesForResponse([file], includeOwner);
   return sanitized;
 }
 
 export async function sanitizeFilesForResponse(
   files: File[],
-  options: ResponseOptions = {},
+  includeOwner = false,
 ): Promise<File[]> {
   if (files.length === 0) {
     return files;
@@ -648,7 +621,7 @@ export async function sanitizeFilesForResponse(
       file,
       containerIsPublic.get(file.container) ?? false,
     );
-    if (options.includeOwner) {
+    if (includeOwner) {
       return stripped;
     }
     const { owner: _owner, ...rest } = stripped as File;

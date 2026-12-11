@@ -405,7 +405,7 @@ export class InvitationRoutes {
       invitations: projectUsers(
         invitations,
         INVITATION_USER_PATHS,
-        ConfigController.getInstance().config?.publicUserFields,
+        ConfigController.getInstance().config.publicUserFields,
       ),
       count,
     };
@@ -435,7 +435,7 @@ export class InvitationRoutes {
       invitations: projectUsers(
         invitations,
         INVITATION_USER_PATHS,
-        ConfigController.getInstance().config?.publicUserFields,
+        ConfigController.getInstance().config.publicUserFields,
       ),
       count,
     };

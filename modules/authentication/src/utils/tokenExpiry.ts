@@ -4,11 +4,7 @@ const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-/**
- * Default lifetime per token type, in milliseconds. `null` means the token does not
- * expire on its own (magic links carry their own expiry, persistent invites are revoked
- * explicitly).
- */
+// `null`: no default expiry (magic links carry their own, persistent invites are revoked)
 export const TOKEN_TTL_MS: Record<TokenType, number | null> = {
   [TokenType.PASSWORD_RESET_TOKEN]: HOUR,
   [TokenType.VERIFICATION_TOKEN]: DAY,
@@ -24,7 +20,6 @@ export const TOKEN_TTL_MS: Record<TokenType, number | null> = {
   [TokenType.STATE_TOKEN]: 10 * MINUTE,
   [TokenType.REALM_LINK_PROOF]: 10 * MINUTE,
   [TokenType.MAGIC_LINK]: null,
-  // email-bound invites only, see `tokenTtlMs`
   [TokenType.TEAM_INVITE_TOKEN]: null,
 };
 
@@ -37,7 +32,6 @@ interface TokenLike {
   createdAt?: Date | string | null;
 }
 
-/** The lifetime of a token of this type, `null` when it does not expire by default. */
 export function tokenTtlMs(tokenType: string | undefined, data?: unknown): number | null {
   if (tokenType === TokenType.TEAM_INVITE_TOKEN) {
     const email = (data as { email?: unknown } | null | undefined)?.email;
@@ -49,7 +43,6 @@ export function tokenTtlMs(tokenType: string | undefined, data?: unknown): numbe
   return TOKEN_TTL_MS[tokenType as TokenType];
 }
 
-/** The expiry a new token of this kind gets, `null` when it should not expire. */
 export function defaultTokenExpiry(
   doc: Pick<TokenLike, 'tokenType' | 'data'>,
   now: number = Date.now(),
@@ -62,11 +55,7 @@ function toTime(value: Date | string): number {
   return new Date(value).getTime();
 }
 
-/**
- * Whether a stored token is past its lifetime. Uses `expiresAt` when set, otherwise
- * `createdAt` plus the default lifetime of its type, so rows stored before tokens
- * carried an expiry expire as well.
- */
+// rows stored before tokens carried an expiry fall back to `createdAt` plus the type's lifetime
 export function isTokenExpired(token: TokenLike, now: number = Date.now()): boolean {
   if (token.expiresAt !== undefined && token.expiresAt !== null) {
     const expiry = toTime(token.expiresAt);

@@ -85,7 +85,6 @@ export async function changePassword(
   const { newPassword } = call.request.bodyParams;
   const hashedPassword = await AuthUtils.hashPassword(newPassword);
   await User.getInstance().findByIdAndUpdate(user._id, { hashedPassword });
-  // every other session of the user ends, the one making the change stays
   const authToken = AuthUtils.getToken(
     call.request.headers,
     call.request.cookies,
@@ -110,8 +109,6 @@ export async function authenticateChecks(
   user: User,
   overrides?: { verificationRequired?: boolean },
 ) {
-  // nothing about the account is revealed before the password matched: an account
-  // without a password answers as slowly as a wrong one
   if (!user.hashedPassword) {
     await AuthUtils.dummyPasswordCheck(password);
     throw new ModuleError(errors.INVALID_CREDENTIALS);

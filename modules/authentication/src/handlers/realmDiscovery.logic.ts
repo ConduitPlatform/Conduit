@@ -268,9 +268,8 @@ export function oauthAccountLinking(
 /**
  * Whether an account is listed by an OAuth discovery. A provider-id match always counts. An
  * email-only match counts only when account linking is allowed for the account's scope
- * (see oauthAccountLinking) and the account's own email is verified, the same conditions a
- * sign-in applies before linking: an account that cannot be linked by email must not be
- * revealed through it. The identity carries an email only when the provider attested it.
+ * (see oauthAccountLinking) and the account is verified, as a sign-in requires before
+ * linking: an account that cannot be linked by email must not be revealed through it.
  */
 export function oauthAccountListed(
   match: OAuthAccountMatch,

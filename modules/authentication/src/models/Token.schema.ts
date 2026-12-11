@@ -57,7 +57,7 @@ function withDefaultExpiry(query: Query<Token>): Query<Token> {
   return expiresAt ? { ...query, expiresAt } : query;
 }
 
-/** A lookup by a missing or empty token value would match any token of the other filters. */
+// a missing or empty token value would match any token of the other filters
 function hasBlankTokenFilter(query: Query<Token>): boolean {
   if (!Object.prototype.hasOwnProperty.call(query, 'token')) return false;
   const value = (query as { token?: unknown }).token;
@@ -79,7 +79,7 @@ export class Token extends ConduitActiveSchema<Token> {
     super(database, Token.name, schema, modelOptions, collectionName);
   }
 
-  /** Tokens get the default expiry of their type unless `expiresAt` is passed (null opts out). */
+  // `expiresAt: null` opts out of the default expiry
   create(
     query: Query<Token>,
     options?: Parameters<ConduitActiveSchema<Token>['create']>[1],
@@ -94,7 +94,6 @@ export class Token extends ConduitActiveSchema<Token> {
     return super.createMany(query.map(withDefaultExpiry), options);
   }
 
-  /** Expired tokens are not returned, whether or not the database already removed them. */
   async findOne(
     query: Query<Token>,
     options?: Parameters<ConduitActiveSchema<Token>['findOne']>[1],

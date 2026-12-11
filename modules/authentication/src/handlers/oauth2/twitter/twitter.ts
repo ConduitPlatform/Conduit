@@ -12,7 +12,7 @@ import {
 } from '../interfaces/index.js';
 import twitterParameters from './twitter.json' with { type: 'json' };
 import { TwitterUser } from './twitter.user.js';
-import { mapTwitterProfile, TWITTER_PROFILE_FIELDS } from './twitter.profile.js';
+import { mapTwitterProfile } from './twitter.profile.js';
 
 export class TwitterHandlers extends OAuth2<TwitterUser, OAuth2Settings> {
   constructor(grpcSdk: ConduitGrpcSdk, config: { twitter: ProviderConfig }) {
@@ -23,7 +23,7 @@ export class TwitterHandlers extends OAuth2<TwitterUser, OAuth2Settings> {
   async connectWithProvider(details: ConnectionParams): Promise<Payload<TwitterUser>> {
     const twitter_access_token = details.accessToken;
     const twitterProfile = await axios.get(
-      `https://api.twitter.com/2/users/me?${TWITTER_PROFILE_FIELDS}`,
+      'https://api.twitter.com/2/users/me?user.fields=confirmed_email',
       {
         headers: {
           Authorization: `Bearer ${twitter_access_token}`,

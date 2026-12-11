@@ -44,32 +44,28 @@ describe('resolveStateBindingMode', () => {
 
 describe('shouldBindState', () => {
   it('auto binds when a token cookie is enabled', () => {
-    assert.equal(shouldBindState(accessCookie, { browser: true }), true);
+    assert.equal(shouldBindState(accessCookie, true), true);
     assert.equal(shouldBindState(refreshCookie), true);
   });
 
   it('auto does not bind without cookie transport', () => {
-    assert.equal(shouldBindState(noCookies, { browser: true }), false);
+    assert.equal(shouldBindState(noCookies, true), false);
     assert.equal(shouldBindState({}), false);
   });
 
   it('auto does not bind a request that does not come from a browser', () => {
-    assert.equal(shouldBindState(accessCookie, { browser: false }), false);
-  });
-
-  it('auto does not force binding for an anonymous-user upgrade without cookies', () => {
-    assert.equal(shouldBindState(noCookies, { browser: true }), false);
+    assert.equal(shouldBindState(accessCookie, false), false);
   });
 
   it('required always binds', () => {
     const config = { ...noCookies, oAuth: { stateBinding: 'required' } };
-    assert.equal(shouldBindState(config, { browser: false }), true);
+    assert.equal(shouldBindState(config, false), true);
     assert.equal(shouldBindState(config), true);
   });
 
   it('off never binds', () => {
     const config = { ...accessCookie, oAuth: { stateBinding: 'off' } };
-    assert.equal(shouldBindState(config, { browser: true }), false);
+    assert.equal(shouldBindState(config, true), false);
   });
 });
 
@@ -99,11 +95,6 @@ describe('stateCookiePath', () => {
   it('falls back to the bare prefix', () => {
     assert.equal(stateCookiePath(undefined), '/hook/authentication');
     assert.equal(stateCookiePath('not a url'), '/hook/authentication');
-  });
-
-  it('is used by the cookie builder', () => {
-    const cookie = buildStateCookie('n', false, '/conduit/hook/authentication');
-    assert.equal(cookie.options.path, '/conduit/hook/authentication');
   });
 });
 
@@ -138,6 +129,11 @@ describe('buildStateCookie', () => {
       maxAge: 600000,
       path: '/hook/authentication',
     });
+  });
+
+  it('takes the callback path', () => {
+    const cookie = buildStateCookie('n', false, '/conduit/hook/authentication');
+    assert.equal(cookie.options.path, '/conduit/hook/authentication');
   });
 
   it('uses SameSite=None for a cross-site callback', () => {

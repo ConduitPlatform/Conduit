@@ -42,15 +42,6 @@ export interface PlannedPostgresVectorSearch {
   distanceOperator: string;
 }
 
-export function schemaFieldNames(schemaFields: Record<string, unknown>): string[] {
-  const fields = Object.keys(schemaFields);
-  if (!fields.includes('_id')) {
-    fields.unshift('_id');
-  }
-  return fields;
-}
-
-/** Schema fields that may appear in a Postgres vector search filter (excludes `select: false`). */
 export function filterableFieldNames(schemaFields: Record<string, unknown>): string[] {
   const fields = Object.entries(schemaFields)
     .filter(([, field]) => {
