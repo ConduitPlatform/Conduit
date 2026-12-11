@@ -8,9 +8,10 @@ export type RetryUntilSuccessOptions = {
   sleep?: (ms: number) => Promise<void>;
 };
 
+// unref: a pending retry must not keep the process alive during shutdown.
 const defaultSleep = (ms: number) =>
   new Promise<void>(resolve => {
-    setTimeout(resolve, ms);
+    setTimeout(resolve, ms).unref();
   });
 
 /**

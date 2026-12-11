@@ -20,6 +20,8 @@ import convict from 'convict';
 import { fileURLToPath } from 'node:url';
 
 const CORE_SERVICES = ['Config', 'Admin'];
+/** Failed database model initialization attempts logged as warnings before errors. */
+const DB_INIT_WARN_ATTEMPTS = 5;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -132,9 +134,14 @@ export class GrpcServer {
         retryUntilSuccess(() => this.configManager.initializeModels(), {
           onRetry: (attempt, err, delayMs) => {
             const reason = err instanceof Error ? err.message : String(err);
-            ConduitGrpcSdk.Logger.warn(
-              `Database model initialization failed (attempt ${attempt}), retrying in ${delayMs}ms: ${reason}`,
-            );
+            const message = `Database model initialization failed (attempt ${attempt}), retrying in ${delayMs}ms: ${reason}`;
+            // A short outage is expected during startup; past that, a failure that keeps
+            // repeating (such as a broken migration) must stand out in the logs.
+            if (attempt >= DB_INIT_WARN_ATTEMPTS) {
+              ConduitGrpcSdk.Logger.error(message);
+            } else {
+              ConduitGrpcSdk.Logger.warn(message);
+            }
           },
         }),
       )
