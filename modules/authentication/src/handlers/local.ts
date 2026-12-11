@@ -82,6 +82,23 @@ import {
   uniqueIdentifierQuery,
 } from '../utils/realm.js';
 
+/** With login_on_verify, verifying the code also signs the user in. */
+function verifyEmailWithCodeRoute(loginOnVerify: boolean) {
+  if (!loginOnVerify) {
+    return {
+      errors: [],
+      returns: new ConduitRouteReturnDefinition('VerifyEmailWithCode', 'String'),
+    };
+  }
+  return {
+    errors: LOGIN_ROUTE_ERRORS,
+    returns: new ConduitRouteReturnDefinition('VerifyEmailWithCodeLoginResponse', {
+      accessToken: ConduitString.Optional,
+      refreshToken: ConduitString.Optional,
+    }),
+  };
+}
+
 function emailDeliveryFailed(e: unknown): never {
   throw new ModuleError(errors.AUTH_EMAIL_DELIVERY_FAILED, parseErrorPayload(e).message);
 }
@@ -323,6 +340,9 @@ export class LocalHandlers implements IAuthenticationStrategy {
     );
 
     if (config.local.verification.method === 'code') {
+      const verifyWithCode = verifyEmailWithCodeRoute(
+        config.local.verification.login_on_verify,
+      );
       routingManager.route(
         {
           path: '/local/verify-email',
@@ -340,17 +360,12 @@ export class LocalHandlers implements IAuthenticationStrategy {
             errors.VERIFICATION_TOKEN_NOT_FOUND,
             errors.VERIFICATION_CODE_INVALID,
             errors.VERIFICATION_CODE_EXPIRED,
-            ...(config.local.verification.login_on_verify ? LOGIN_ROUTE_ERRORS : []),
+            ...verifyWithCode.errors,
             ...REALM_RESOLUTION_ERRORS,
           ],
           rateLimit: EMAIL_CODE_VERIFY,
         },
-        config.local.verification.login_on_verify
-          ? new ConduitRouteReturnDefinition('VerifyEmailWithCodeLoginResponse', {
-              accessToken: ConduitString.Optional,
-              refreshToken: ConduitString.Optional,
-            })
-          : new ConduitRouteReturnDefinition('VerifyEmailWithCode', 'String'),
+        verifyWithCode.returns,
         this.verifyEmailWithCode.bind(this),
       );
     }
