@@ -138,7 +138,6 @@ export class CustomEndpointHandler {
         this.database,
         endpoint.selectedSchemaName,
         params['populate'],
-        call.request.context.user?._id,
       );
     }
 

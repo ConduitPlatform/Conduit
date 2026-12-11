@@ -1,5 +1,4 @@
 import { Indexable } from '@conduitplatform/grpc-sdk';
-import { ConfigController } from '@conduitplatform/module-tools';
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
 import { SequelizeSchema } from '../../adapters/sequelize-adapter/SequelizeSchema.js';
@@ -30,17 +29,11 @@ export function assertClientPopulate(
   database: DatabaseAdapter<MongooseSchema | SequelizeSchema>,
   schemaName: string,
   populate: string[] | undefined,
-  userId: string | undefined,
 ) {
   if (!populate || populate.length === 0) return;
   const root = schemaInfo(database, schemaName);
   if (!root) return;
-  assertPopulateAllowed(populate, root, {
-    resolveSchema: name => schemaInfo(database, name),
-    allowedModuleSchemas:
-      ConfigController.getInstance().config.cms.populatableModuleSchemas,
-    authenticated: !!userId,
-  });
+  assertPopulateAllowed(populate, root, name => schemaInfo(database, name));
 }
 
 export function getSortableFields(model: Schema): Record<string, unknown> {

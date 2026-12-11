@@ -4,23 +4,7 @@ import { isPlainObject } from '../utils.js';
 
 export interface PopulateSchemaInfo {
   name: string;
-  ownerModule?: string;
   fields: Record<string, unknown>;
-  modelOptions?: {
-    conduit?: {
-      authorization?: { enabled?: boolean };
-      cms?: {
-        enabled?: boolean;
-        crudOperations?: { read?: { enabled?: boolean; authenticated?: boolean } };
-      };
-    };
-  };
-}
-
-export interface PopulatePolicyContext {
-  resolveSchema: (name: string) => PopulateSchemaInfo | undefined;
-  allowedModuleSchemas?: readonly string[];
-  authenticated: boolean;
 }
 
 const NON_FIELD_KEYS = new Set([
@@ -68,35 +52,10 @@ function describeField(field: unknown): FieldTarget {
   return { kind: 'other' };
 }
 
-function assertTargetPopulatable(
-  target: PopulateSchemaInfo | undefined,
-  modelName: string,
-  path: string,
-  context: PopulatePolicyContext,
-) {
-  if (!target) {
-    invalid(`Failed populating '${path}'`);
-  }
-  const conduit = target.modelOptions?.conduit;
-  if (target.ownerModule && target.ownerModule !== 'database') {
-    if (!(context.allowedModuleSchemas ?? []).includes(modelName)) {
-      invalid(`Populating '${path}' is not permitted`);
-    }
-    return;
-  }
-  const read = conduit?.cms?.crudOperations?.read;
-  if (!conduit?.cms?.enabled || !read?.enabled || conduit.authorization?.enabled) {
-    invalid(`Populating '${path}' is not permitted`);
-  }
-  if (read.authenticated && !context.authenticated) {
-    throw new ModuleError(errors.RESOURCE_ACCESS_DENIED);
-  }
-}
-
 export function assertPopulateAllowed(
   populate: readonly string[] | undefined | null,
   root: PopulateSchemaInfo,
-  context: PopulatePolicyContext,
+  resolveSchema: (name: string) => PopulateSchemaInfo | undefined,
 ): void {
   if (!populate || populate.length === 0) return;
   for (const raw of populate) {
@@ -117,9 +76,9 @@ export function assertPopulateAllowed(
       if (field.kind !== 'relation') {
         invalid(`Failed populating '${path}'`);
       }
-      const target = context.resolveSchema(field.model);
-      assertTargetPopulatable(target, field.model, path, context);
-      fields = target!.fields;
+      const target = resolveSchema(field.model);
+      if (!target) invalid(`Failed populating '${path}'`);
+      fields = target.fields;
       relationReached = true;
     }
     if (!relationReached) {
