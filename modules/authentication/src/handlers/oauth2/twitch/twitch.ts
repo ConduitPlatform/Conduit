@@ -26,6 +26,7 @@ export class TwitchHandlers extends OAuth2<TwitchUser, OAuth2Settings> {
     });
 
     const id = response2.data.data[0].id;
+    // Twitch only returns the verified email of the account
     const email = response2.data.data[0].email;
 
     return {

@@ -38,6 +38,11 @@ import {
 import MetricsSchema from './metrics/index.js';
 import { IStorageProvider } from './interfaces/index.js';
 import { createStorageProvider } from './providers/index.js';
+import { LocalStorage } from './providers/local/index.js';
+import {
+  RedisNoncePort,
+  RedisUploadNonceStore,
+} from './providers/local/redisNonceStore.js';
 import { getAwsAccountId } from './utils/index.js';
 import {
   ConfigController,
@@ -107,9 +112,25 @@ export default class Storage extends ManagedModule<Config> {
     await this.registerSchemas();
     await runMigrations(this.grpcSdk);
     this.storageProvider = createStorageProvider('local', {} as Config);
+    this.shareUploadNonces(this.storageProvider);
     this._fileHandlers = new FileHandlers(this.grpcSdk, this.storageProvider);
     this._adminFileHandlers = new AdminFileHandlers(this.grpcSdk, this.storageProvider);
     this.storageParamAdapter = new StorageParamAdapter();
+  }
+
+  /** Single-use upload urls are tracked in redis so every replica sees a used nonce. */
+  private shareUploadNonces(provider: IStorageProvider) {
+    if (!(provider instanceof LocalStorage)) return;
+    try {
+      const client = this.grpcSdk.redisManager.getClient();
+      provider.setUploadNonceStore(
+        new RedisUploadNonceStore(client as unknown as RedisNoncePort),
+      );
+    } catch {
+      ConduitGrpcSdk.Logger.warn(
+        'Redis is not available: single-use upload urls are tracked in memory',
+      );
+    }
   }
 
   // Framework export/import (GitOps)
@@ -283,6 +304,7 @@ export default class Storage extends ManagedModule<Config> {
         aws,
         aliyun,
       });
+      this.shareUploadNonces(this.storageProvider);
       this._fileHandlers.updateProvider(this.storageProvider);
       this._adminFileHandlers.updateProvider(this.storageProvider);
       await ensureDefaultContainer(this.storageProvider);

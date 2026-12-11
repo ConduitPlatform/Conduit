@@ -913,7 +913,6 @@ export default class Authentication extends ManagedModule<Config> {
           await sendEmailVerificationCode(user, {
             sendEmail: (template, params) =>
               this.grpcSdk.emailProvider!.sendEmail(template, params),
-            clearKey: key => this.grpcSdk.state!.clearKey(key),
             setKey: (key, value, ttl) => this.grpcSdk.state!.setKey(key, value, ttl),
           }).catch(e => {
             throw new ModuleError(
@@ -1394,6 +1393,10 @@ export default class Authentication extends ManagedModule<Config> {
     const { email, teamId } = call.request;
 
     try {
+      // only email-bound invitations are removed here
+      if (!email || !teamId) {
+        return callback(grpcCallbackError(errors.TEAM_INVITE_NOT_FOUND));
+      }
       const deletedToken = await Token.getInstance().deleteOne({
         'data.teamId': teamId,
         'data.email': email,

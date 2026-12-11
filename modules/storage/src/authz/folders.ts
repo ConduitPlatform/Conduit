@@ -100,6 +100,8 @@ export async function findOrCreateFolders(
   options?: {
     isPublic?: boolean;
     scope?: string;
+    /** Grant ownership of pre-existing unmanaged containers/folders. Defaults to true. */
+    healUnmanaged?: boolean;
     lastExistsHandler?: () => void;
   },
 ): Promise<_StorageFolder[]> {
@@ -107,7 +109,10 @@ export async function findOrCreateFolders(
   if (!containerDoc) {
     throw new ModuleError(errors.CONTAINER_NOT_FOUND);
   }
-  await healUnmanagedContainer(grpcSdk, containerDoc, options?.scope);
+  const heal = options?.healUnmanaged !== false;
+  if (heal) {
+    await healUnmanagedContainer(grpcSdk, containerDoc, options?.scope);
+  }
 
   const createdFolders: _StorageFolder[] = [];
   const nestedPaths = getNestedPaths(folderPath);
@@ -138,12 +143,14 @@ export async function findOrCreateFolders(
         scope: options?.scope,
       });
     } else {
-      await healUnmanagedFolder(grpcSdk, folder, {
-        isFirst: i === 0,
-        containerId: containerDoc._id,
-        parentFolderId: previousFolder?._id,
-        scope: options?.scope,
-      });
+      if (heal) {
+        await healUnmanagedFolder(grpcSdk, folder, {
+          isFirst: i === 0,
+          containerId: containerDoc._id,
+          parentFolderId: previousFolder?._id,
+          scope: options?.scope,
+        });
+      }
       if (isLast) {
         options?.lastExistsHandler?.();
       }

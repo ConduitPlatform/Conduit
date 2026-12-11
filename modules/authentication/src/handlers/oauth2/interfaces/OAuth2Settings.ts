@@ -1,6 +1,4 @@
 import { ProviderConfig } from './ProviderConfig.js';
-import { v4 as uuid } from 'uuid';
-import { isNil } from 'lodash-es';
 
 export class OAuth2Settings {
   providerName: string;
@@ -19,7 +17,6 @@ export class OAuth2Settings {
   responseMode?: 'query' | 'form_post';
   scopeSeperator?: string;
   codeChallengeMethod?: string;
-  codeVerifier?: string;
   supportNative: boolean;
 
   constructor(
@@ -47,7 +44,6 @@ export class OAuth2Settings {
     this.responseMode =
       providerParams.responseMode === 'form_post' ? 'form_post' : 'query';
     this.codeChallengeMethod = providerParams.codeChallengeMethod;
-    this.codeVerifier = !isNil(this.codeChallengeMethod) ? uuid() : undefined;
     this.supportNative = providerParams.supportNative ?? false;
   }
 

@@ -35,6 +35,18 @@ import {
 import { InvitationRoutes } from './InvitationRoutes.js';
 import * as templates from '../templates/index.js';
 import { MessageType } from '../enums/messageType.enum.js';
+import {
+  clampPagination,
+  MESSAGE_POPULATE_ALLOW_LIST,
+  ROOM_POPULATE_ALLOW_LIST,
+  sanitizePopulate,
+} from '../utils/populate.js';
+import {
+  MESSAGE_USER_PATHS,
+  projectUsers,
+  ROOM_USER_PATHS,
+} from '../utils/userProjection.js';
+import { assertFilesAccessible } from '../utils/attachments.js';
 
 // Redis TTL for chat message nonce deduplication.
 const CHAT_NONCE_TTL_MS = 5 * 60 * 1000;
@@ -318,7 +330,15 @@ export class ChatRoutes {
   }
 
   async getMessages(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const { roomId, skip, limit, populate } = call.request.params;
+    const { roomId } = call.request.params;
+    const { skip, limit } = clampPagination(
+      call.request.params.skip,
+      call.request.params.limit,
+    );
+    const populate = sanitizePopulate(
+      call.request.params.populate,
+      MESSAGE_POPULATE_ALLOW_LIST,
+    );
     const { user } = call.request.context;
     let messagesPromise;
     let countPromise;
@@ -367,7 +387,7 @@ export class ChatRoutes {
     const [messages, count] = await Promise.all([messagesPromise, countPromise]).catch(
       ModuleError.rethrow(errors.CHAT_DATABASE_ERROR),
     );
-    return { messages, count };
+    return { messages: this.projectMessageUsers(messages), count };
   }
 
   async getMessage(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -379,11 +399,18 @@ export class ChatRoutes {
     if (!message || (message.room as ChatRoom).participants.indexOf(user._id) === -1) {
       throw new ModuleError(errors.MESSAGE_NOT_FOUND);
     }
-    return message;
+    return this.projectMessageUsers(message);
   }
 
   async getRooms(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const { skip, limit, populate } = call.request.params;
+    const { skip, limit } = clampPagination(
+      call.request.params.skip,
+      call.request.params.limit,
+    );
+    const populate = sanitizePopulate(
+      call.request.params.populate,
+      ROOM_POPULATE_ALLOW_LIST,
+    );
     const { user } = call.request.context;
     const rooms = await ChatRoom.getInstance()
       .findMany({ participants: user._id, deleted: false }, { skip, limit, populate })
@@ -391,11 +418,15 @@ export class ChatRoutes {
     const roomsCount = await ChatRoom.getInstance()
       .countDocuments({ participants: user._id, deleted: false })
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
-    return { rooms, count: roomsCount };
+    return { rooms: this.projectRoomUsers(rooms), count: roomsCount };
   }
 
   async getRoom(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const { id, populate } = call.request.params;
+    const { id } = call.request.params;
+    const populate = sanitizePopulate(
+      call.request.params.populate,
+      ROOM_POPULATE_ALLOW_LIST,
+    );
     const { user } = call.request.context;
     const room = await ChatRoom.getInstance()
       .findOne({ _id: id, participants: user._id, deleted: false }, { populate })
@@ -403,7 +434,7 @@ export class ChatRoutes {
     if (!room) {
       throw new ModuleError(errors.ROOM_NOT_FOUND_OR_NO_ACCESS);
     }
-    return room;
+    return this.projectRoomUsers(room);
   }
 
   async deleteMessage(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -468,9 +499,7 @@ export class ChatRoutes {
       if (!message.hasOwnProperty('contentType')) {
         throw new ModuleError(errors.MESSAGE_CONTENT_TYPE_MISSING);
       }
-      if (
-        !['text', 'file', 'typing', 'multimedia', 'system'].includes(message.contentType)
-      ) {
+      if (!['text', 'file', 'typing', 'multimedia'].includes(message.contentType)) {
         throw new ModuleError(errors.INVALID_MESSAGE_TYPE);
       }
       if (
@@ -486,9 +515,7 @@ export class ChatRoutes {
         throw new ModuleError(errors.MESSAGE_FILES_INVALID);
       }
       if (
-        [MessageType.Text, MessageType.Multimedia, MessageType.System].includes(
-          message.contentType,
-        ) &&
+        [MessageType.Text, MessageType.Multimedia].includes(message.contentType) &&
         !message.content
       ) {
         throw new ModuleError(errors.MESSAGE_CONTENT_REQUIRED);
@@ -532,6 +559,8 @@ export class ChatRoutes {
         };
       }
     }
+
+    await assertFilesAccessible(this.grpcSdk.storage, formattedMessage.files, user._id);
 
     const messageId = await this.grpcSdk.database!.generateId();
     const createdAt = new Date().toISOString();
@@ -842,6 +871,18 @@ export class ChatRoutes {
       },
     );
     return this._routingManager.registerRoutes();
+  }
+
+  private projectMessageUsers<T>(value: T): T {
+    return projectUsers(value, MESSAGE_USER_PATHS, this.publicUserFields());
+  }
+
+  private projectRoomUsers<T>(value: T): T {
+    return projectUsers(value, ROOM_USER_PATHS, this.publicUserFields());
+  }
+
+  private publicUserFields(): string[] | undefined {
+    return ConfigController.getInstance().config?.publicUserFields;
   }
 
   private async checkNonceDedup(

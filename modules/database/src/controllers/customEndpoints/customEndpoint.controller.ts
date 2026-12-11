@@ -1,4 +1,8 @@
-import { ConduitGrpcSdk, UntypedArray } from '@conduitplatform/grpc-sdk';
+import {
+  ConduitGrpcSdk,
+  ParsedRouterRequest,
+  UntypedArray,
+} from '@conduitplatform/grpc-sdk';
 import { CustomEndpointHandler } from '../../handlers/CustomEndpoints/customEndpoint.handler.js';
 import { PopulatedCustomEndpoint } from '../../interfaces/index.js';
 import { DatabaseRoutes } from '../../routes/index.js';
@@ -51,9 +55,8 @@ export class CustomEndpointController {
         const routes: UntypedArray = [];
         r.forEach(endpoint => {
           routes.push(
-            createCustomEndpointRoute(
-              endpoint,
-              this.handler.entryPoint.bind(this.handler),
+            createCustomEndpointRoute(endpoint, (call: ParsedRouterRequest) =>
+              this.handler.entryPoint(call, endpoint.name),
             ),
           );
           CustomEndpointHandler.addNewCustomOperationControl(endpoint);

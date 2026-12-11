@@ -4,7 +4,9 @@ import {
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
 import { constructAssignment, constructQuery, validateInputs } from './utils.js';
-import { constructSortObj } from '../utils.js';
+import { assertSortableFields, constructSortObj } from '../utils.js';
+import { clampClientPage } from '../cms/pagination.js';
+import { assertClientPopulate, getSortableFields } from '../cms/utils.js';
 import { ICustomEndpoint, PopulatedCustomEndpoint } from '../../interfaces/index.js';
 import { isNil } from 'lodash-es';
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
@@ -28,12 +30,14 @@ export class CustomEndpointHandler {
     CustomEndpointHandler.routeControllers[endpoint.name] = endpoint;
   }
 
-  entryPoint(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    //use it to find the right controller
-    const path = call.request.path.split('/')[3];
-    const endpoint: ICustomEndpoint = CustomEndpointHandler.routeControllers[path];
+  entryPoint(
+    call: ParsedRouterRequest,
+    endpointName: string,
+  ): Promise<UnparsedRouterResponse> {
+    const endpoint: ICustomEndpoint =
+      CustomEndpointHandler.routeControllers[endpointName];
     if (!endpoint) {
-      throw new ModuleError(errors.CUSTOM_ENDPOINT_NOT_FOUND, path);
+      throw new ModuleError(errors.CUSTOM_ENDPOINT_NOT_FOUND, endpointName);
     }
     const params = call.request.params;
     const scope = call.request.queryParams.scope;
@@ -122,6 +126,20 @@ export class CustomEndpointHandler {
     let sort: { [field: string]: -1 | 1 } | undefined = undefined;
     if (endpoint.sorted && params.sort && params.sort.length > 0) {
       sort = constructSortObj(params.sort);
+      assertSortableFields(
+        sort,
+        getSortableFields(
+          this.database.getSchemaModel(endpoint.selectedSchemaName).model,
+        ),
+      );
+    }
+    if (endpoint.operation === OperationsEnum.GET) {
+      assertClientPopulate(
+        this.database,
+        endpoint.selectedSchemaName,
+        params['populate'],
+        call.request.context.user?._id,
+      );
     }
 
     let createObj: Indexable;
@@ -133,11 +151,12 @@ export class CustomEndpointHandler {
     let promise;
     if (endpoint.operation === OperationsEnum.GET) {
       if (endpoint.paginated) {
+        const page = clampClientPage(params['skip'], params['limit']);
         const documentsPromise = this.database
           .getSchemaModel(endpoint.selectedSchemaName)
           .model.findMany(searchQuery, {
-            skip: params['skip'],
-            limit: params['limit'],
+            skip: page.skip,
+            limit: page.limit,
             scope,
             userId: call.request.context.user?._id,
             sort,

@@ -44,12 +44,14 @@ export interface VerificationCodeDeps {
     template: string,
     params: { email: string; variables: Record<string, unknown> },
   ) => Promise<unknown>;
-  clearKey: (keyName: string) => Promise<unknown>;
   setKey: (keyName: string, value: string, expiryMs: number) => Promise<unknown>;
   generateOtp?: () => string;
 }
 
-/** Emails a fresh code, then stores it (send first, so a failed send leaves no code). */
+/**
+ * Emails a fresh code, then stores it (send first, so a failed send leaves no code).
+ * The attempt count is kept, so resending does not reset the brute-force limit.
+ */
 export async function sendEmailVerificationCode(
   user: VerificationCodeUser,
   deps: VerificationCodeDeps,
@@ -57,11 +59,10 @@ export async function sendEmailVerificationCode(
   const safeUser: Partial<VerificationCodeUser> = { ...user };
   delete safeUser.hashedPassword;
   const otp = (deps.generateOtp ?? AuthUtils.generateOtp)();
-  const { codeKey, attemptsKey } = emailCodeKeys(user.email);
+  const { codeKey } = emailCodeKeys(user.email);
   await deps.sendEmail('EmailVerificationWithCode', {
     email: user.email,
     variables: { code: otp, user: safeUser },
   });
-  await deps.clearKey(attemptsKey);
   await deps.setKey(codeKey, otp, EMAIL_CODE_TTL_MS);
 }

@@ -91,7 +91,7 @@ describe('Authentication.userCreate verification email', () => {
     assert.equal(sent.length, 1);
     assert.equal(sent[0].template, 'EmailVerificationWithCode');
     assert.equal(sent[0].email, 'new@example.com');
-    assert.match(sent[0].variables.code, /^\d{4}$/);
+    assert.match(sent[0].variables.code, /^\d{6}$/);
     assert.equal('hashedPassword' in sent[0].variables.user, false);
     assert.equal(
       store.get(emailCodeKeys('new@example.com').codeKey),

@@ -20,7 +20,11 @@ import {
   Payload,
   ProviderConfig,
 } from '../interfaces/index.js';
-import { OAUTH_CLIENT_ROUTE_ERRORS, OAUTH_MODE_PARAM } from '../utils/index.js';
+import {
+  emailIfVerified,
+  OAUTH_CLIENT_ROUTE_ERRORS,
+  OAUTH_MODE_PARAM,
+} from '../utils/index.js';
 import { realmParam } from '../../realmRequest.js';
 import jwksRsa from 'jwks-rsa';
 import { verifyGoogleIdToken } from '../utils/providerTokenAudience.js';
@@ -37,7 +41,7 @@ export class GoogleHandlers extends OAuth2<GoogleUser, OAuth2Settings> {
     super(grpcSdk, 'google', new OAuth2Settings(config.google, googleParameters));
     this.defaultScopes = [
       'https://www.googleapis.com/auth/userinfo.email',
-      ' https://www.googleapis.com/auth/userinfo.profile',
+      'https://www.googleapis.com/auth/userinfo.profile',
     ];
   }
 
@@ -77,9 +81,10 @@ export class GoogleHandlers extends OAuth2<GoogleUser, OAuth2Settings> {
         throw new ModuleError(errors.OAUTH_PROVIDER_REQUEST_FAILED, error?.message);
       });
 
+    // the address matches accounts only when Google reports it as verified
     return {
       id: googleUser.id,
-      email: googleUser.email,
+      email: emailIfVerified(googleUser.email, googleUser.verified_email),
       data: {
         name: googleUser.name,
         given_name: googleUser.givenName,

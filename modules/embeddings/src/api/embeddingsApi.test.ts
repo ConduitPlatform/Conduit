@@ -18,6 +18,7 @@ import {
 } from './embeddingsApi.js';
 import type { Config } from '../config/index.js';
 import type { QueueJobCounts } from '../controllers/queue.controller.js';
+import { assertSearchReadable } from '../utils/schemaPolicy.js';
 import { SearchGateError } from '../utils/operationalStatus.js';
 
 const articleSchema = {
@@ -25,7 +26,10 @@ const articleSchema = {
   fields: { title: { type: TYPE.String }, body: { type: TYPE.String } },
   modelOptions: {
     conduit: {
-      cms: { enabled: true },
+      cms: {
+        enabled: true,
+        crudOperations: { read: { enabled: true, authenticated: true } },
+      },
       permissions: { extendable: true },
       authorization: { enabled: true },
     },
@@ -1445,5 +1449,135 @@ describe('typed embeddings API handlers', () => {
     assert.equal(schemaExtensions.length, 1);
     assert.equal('otherEmbedding' in schemaExtensions[0].fields, true);
     assert.equal('embedding' in schemaExtensions[0].fields, true);
+  });
+});
+
+describe('client search read permissions', () => {
+  const enabledConfig = {
+    _id: 'cfg1',
+    schemaName: 'Article',
+    sourceFields: ['title'],
+    targetField: 'embedding',
+    provider: 'openai-compatible',
+    modelName: 'text-embedding-3-small',
+    dimensions: 3,
+    similarity: VectorSimilarity.Cosine,
+    enabled: true,
+  } as EmbeddingConfigRecord;
+  const withRead = (
+    read?: { enabled?: boolean; authenticated?: boolean },
+    cms = true,
+  ) => ({
+    name: 'Article',
+    fields: {},
+    modelOptions: {
+      conduit: { cms: { enabled: cms, crudOperations: read ? { read } : undefined } },
+    },
+  });
+
+  it('assertSearchReadable enforces ownership, CMS read and authentication', () => {
+    const database = { ownerModule: 'database' };
+    assert.doesNotThrow(() =>
+      assertSearchReadable(withRead({ enabled: true, authenticated: true }), database, {
+        userId: 'u1',
+      }),
+    );
+    assert.doesNotThrow(() =>
+      assertSearchReadable(
+        withRead({ enabled: true, authenticated: false }),
+        database,
+        {},
+      ),
+    );
+    const denied = (err: unknown) =>
+      err instanceof GrpcError && err.code === status.PERMISSION_DENIED;
+    assert.throws(
+      () =>
+        assertSearchReadable(
+          withRead({ enabled: true }),
+          { ownerModule: 'chat' },
+          {
+            userId: 'u1',
+          },
+        ),
+      denied,
+    );
+    assert.throws(
+      () => assertSearchReadable(withRead({ enabled: true }, false), database, {}),
+      denied,
+    );
+    assert.throws(() => assertSearchReadable(withRead(), database, {}), denied);
+    assert.throws(
+      () => assertSearchReadable(withRead({ enabled: false }), database, {}),
+      denied,
+    );
+    assert.throws(
+      () =>
+        assertSearchReadable(
+          withRead({ enabled: true, authenticated: true }),
+          database,
+          {},
+        ),
+      denied,
+    );
+  });
+
+  it('rejects router search on schemas without CMS read and allows other callers', async () => {
+    let searches = 0;
+    const { api } = createApi({
+      configs: [enabledConfig],
+      schemas: {
+        Article: withRead({ enabled: false }) as unknown as SchemaInfo,
+      },
+      vectorSearch: async () => {
+        searches++;
+        return [];
+      },
+    });
+    await assert.rejects(
+      () =>
+        api.semanticSearch(
+          { schemaName: 'Article', text: 'hello', userId: 'user-1' },
+          { callerModule: 'router' },
+        ),
+      (err: unknown) => err instanceof GrpcError && err.code === status.PERMISSION_DENIED,
+    );
+    assert.equal(searches, 0);
+    await api.semanticSearch(
+      { schemaName: 'Article', text: 'hello', userId: 'user-1' },
+      { callerModule: 'database' },
+    );
+    assert.equal(searches, 1);
+  });
+
+  it('strips hidden fields from router search hits only', async () => {
+    const { api } = createApi({
+      configs: [enabledConfig],
+      schemas: {
+        Article: {
+          ...withRead({ enabled: true, authenticated: true }),
+          fields: {
+            title: { type: TYPE.String },
+            internalNote: { type: TYPE.String, select: false },
+          },
+        } as unknown as SchemaInfo,
+      },
+      vectorSearch: async () => [
+        {
+          document: { _id: 'd1', title: 'Hi', internalNote: 'x', embedding: [1, 2, 3] },
+          score: 1,
+        },
+      ],
+    });
+    const client = await api.semanticSearch(
+      { schemaName: 'Article', text: 'hello', userId: 'user-1' },
+      { callerModule: 'router' },
+    );
+    assert.deepEqual(JSON.parse(client.hits[0].document), { _id: 'd1', title: 'Hi' });
+    const internal = await api.semanticSearch(
+      { schemaName: 'Article', text: 'hello', userId: 'user-1' },
+      { callerModule: 'database' },
+    );
+    assert.ok('internalNote' in JSON.parse(internal.hits[0].document));
   });
 });

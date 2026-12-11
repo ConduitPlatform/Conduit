@@ -85,10 +85,9 @@ describe('sendEmailVerificationCode', () => {
     await sendEmailVerificationCode(user, {
       generateOtp: () => '4321',
       sendEmail: async (...args) => void calls.push(['send', ...args]),
-      clearKey: async key => void calls.push(['clear', key]),
       setKey: async (...args) => void calls.push(['set', ...args]),
     });
-    const { codeKey, attemptsKey } = emailCodeKeys(user.email);
+    const { codeKey } = emailCodeKeys(user.email);
     assert.deepEqual(calls, [
       [
         'send',
@@ -98,7 +97,6 @@ describe('sendEmailVerificationCode', () => {
           variables: { code: '4321', user: { _id: 'u1', email: user.email } },
         },
       ],
-      ['clear', attemptsKey],
       ['set', codeKey, '4321', EMAIL_CODE_TTL_MS],
     ]);
   });
@@ -110,7 +108,6 @@ describe('sendEmailVerificationCode', () => {
         sendEmail: async () => {
           throw new Error('mail down');
         },
-        clearKey: async key => void stored.push(key),
         setKey: async key => void stored.push(key),
       }),
     );

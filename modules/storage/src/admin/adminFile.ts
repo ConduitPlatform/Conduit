@@ -14,6 +14,7 @@ import {
   _updateFile,
   _updateFileUploadUrl,
   applyCdnHost,
+  assertUploadSizeDeclared,
   assertValidFileName,
   normalizeFolderPath,
   resolvePublicFileAccessUrl,
@@ -21,7 +22,12 @@ import {
   storeNewFile,
   validateName,
 } from '../utils/index.js';
-import { rethrowGrpcOrInternal, resolveFileId, resolveScope } from '../authz/helpers.js';
+import {
+  requireFileId,
+  rethrowGrpcOrInternal,
+  resolveFileId,
+  resolveScope,
+} from '../authz/helpers.js';
 import { findOrCreateFolders } from '../authz/folders.js';
 import {
   createFileRelations,
@@ -53,12 +59,12 @@ export class AdminFileHandlers {
   }
 
   async getFile(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const file = await File.getInstance().findOne({ _id: resolveFileId(call.request) });
+    const file = await File.getInstance().findOne({ _id: requireFileId(call.request) });
     if (isNil(file)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
 
-    return sanitizeFileForResponse(file);
+    return sanitizeFileForResponse(file, { includeOwner: true });
   }
 
   async createFile(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -90,7 +96,8 @@ export class AdminFileHandlers {
   }
 
   async createFileUploadUrl(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const { name, alias, container, size = 0, mimeType, isPublic } = call.request.params;
+    const { name, alias, container, size, mimeType, isPublic } = call.request.params;
+    assertUploadSizeDeclared(size);
     const scope = resolveScope(call.request);
     const folder = normalizeFolderPath(call.request.params.folder);
     const usedContainer = await this.resolveAdminContainer(container, isPublic);
@@ -115,7 +122,7 @@ export class AdminFileHandlers {
   }
 
   async updateFileUploadUrl(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const found = await File.getInstance().findOne({ _id: resolveFileId(call.request) });
+    const found = await File.getInstance().findOne({ _id: requireFileId(call.request) });
     if (isNil(found)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
@@ -143,7 +150,7 @@ export class AdminFileHandlers {
 
   async updateFile(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { alias, data, mimeType } = call.request.params;
-    const found = await File.getInstance().findOne({ _id: resolveFileId(call.request) });
+    const found = await File.getInstance().findOne({ _id: requireFileId(call.request) });
     if (isNil(found)) {
       throw new ModuleError(errors.FILE_NOT_FOUND);
     }
@@ -198,7 +205,7 @@ export class AdminFileHandlers {
   async getFileUrl(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     try {
       const found = await File.getInstance().findOne({
-        _id: resolveFileId(call.request),
+        _id: requireFileId(call.request),
       });
       if (isNil(found)) {
         throw new ModuleError(errors.FILE_NOT_FOUND);

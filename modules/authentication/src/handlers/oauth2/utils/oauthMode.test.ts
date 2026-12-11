@@ -87,6 +87,14 @@ describe('redirectOnRegistrationNotAllowed', () => {
     });
   });
 
+  it('sends a state binding failure back to the app redirect', () => {
+    const err = new ModuleError(errors.OAUTH_STATE_INVALID);
+    assert.deepEqual(redirectOnRegistrationNotAllowed(err, 'https://app.example/oauth'), {
+      redirect: 'https://app.example/oauth?conduitCode=OAUTH_STATE_INVALID',
+    });
+    assert.throws(() => redirectOnRegistrationNotAllowed(err, undefined));
+  });
+
   it('preserves existing query params on the redirect', () => {
     const err = new ModuleError(errors.REGISTRATION_NOT_ALLOWED);
     assert.deepEqual(

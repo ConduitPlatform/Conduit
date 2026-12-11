@@ -5,6 +5,7 @@ import { errors } from '../errors.js';
 import { hasConduitCode } from './common.logic.js';
 import {
   assertUserData,
+  DEFAULT_PROTECTED_USER_FIELDS,
   hasOperatorKey,
   pickUserExtensionData,
 } from './userData.logic.js';
@@ -135,6 +136,32 @@ describe('pickUserExtensionData', () => {
         baseFields,
       ),
       {},
+    );
+  });
+});
+
+describe('protected extension fields', () => {
+  it('rejects the default protected fields', () => {
+    for (const field of DEFAULT_PROTECTED_USER_FIELDS) rejects({ [field]: 'x' });
+    rejects({ nickname: 'x', role: 'admin' });
+  });
+
+  it('rejects the configured protected fields instead of the defaults', () => {
+    assert.throws(
+      () => assertUserData({ tier: 'gold' }, baseFields, ['tier']),
+      isUserDataInvalid,
+    );
+    assert.doesNotThrow(() => assertUserData({ role: 'x' }, baseFields, ['tier']));
+  });
+
+  it('does not pick protected fields', () => {
+    assert.deepEqual(
+      pickUserExtensionData({ role: 'admin', plan: 'pro', nickname: 'x' }, baseFields),
+      { nickname: 'x' },
+    );
+    assert.deepEqual(
+      pickUserExtensionData({ tier: 'gold', role: 'x' }, baseFields, ['tier']),
+      { role: 'x' },
     );
   });
 });

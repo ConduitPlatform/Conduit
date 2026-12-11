@@ -1,17 +1,20 @@
 import {
   ArrayConduitModel,
+  ConduitGrpcSdk,
   ConduitModel,
   ConduitModelField,
   ConduitModelFieldRelation,
   ConduitRouteActions,
   ConduitSchema,
   Indexable,
+  ParsedRouterRequest,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { CmsHandlers } from '../../handlers/cms/crud.handler.js';
 import { ConduitBuiltRoute } from '../../interfaces/index.js';
 import { RouteBuilder } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import { findSchemaCollision, SchemaRef } from '../../utils/schemaCollision.js';
 
 export function compareFunction(schemaA: ConduitModel, schemaB: ConduitModel): number {
   const hasA = [];
@@ -216,9 +219,10 @@ export function getOps(
         errors.RESOURCE_ACCESS_DENIED,
         errors.SCHEMA_AUTHORIZATION_UNAVAILABLE,
         errors.POPULATE_INVALID,
+        errors.SORT_INVALID,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.getDocuments.bind(handlers));
+      .handler((call: ParsedRouterRequest) => handlers.getDocuments(call, schemaName));
     if (authenticatedRead) route.middleware('authMiddleware');
     routesArray.push(route.build());
     route = new RouteBuilder()
@@ -242,7 +246,7 @@ export function getOps(
         errors.POPULATE_INVALID,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.getDocumentById.bind(handlers));
+      .handler((call: ParsedRouterRequest) => handlers.getDocumentById(call, schemaName));
     if (authenticatedRead) route.middleware('authMiddleware');
     routesArray.push(route.build());
   }
@@ -275,7 +279,7 @@ export function getOps(
         errors.DOCUMENT_VALIDATION_FAILED,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.createDocument.bind(handlers));
+      .handler((call: ParsedRouterRequest) => handlers.createDocument(call, schemaName));
 
     if (authenticatedCreate) route.middleware('authMiddleware');
 
@@ -303,7 +307,9 @@ export function getOps(
         errors.DOCUMENT_VALIDATION_FAILED,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.createManyDocuments.bind(handlers));
+      .handler((call: ParsedRouterRequest) =>
+        handlers.createManyDocuments(call, schemaName),
+      );
     if (authenticatedCreate) route.middleware('authMiddleware');
     routesArray.push(route.build());
   }
@@ -342,7 +348,9 @@ export function getOps(
         errors.DOCUMENT_VALIDATION_FAILED,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.updateManyDocuments.bind(handlers));
+      .handler((call: ParsedRouterRequest) =>
+        handlers.updateManyDocuments(call, schemaName),
+      );
 
     if (authenticatedUpdate) route.middleware('authMiddleware');
     routesArray.push(route.build());
@@ -377,7 +385,9 @@ export function getOps(
         errors.DOCUMENT_VALIDATION_FAILED,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.patchManyDocuments.bind(handlers));
+      .handler((call: ParsedRouterRequest) =>
+        handlers.patchManyDocuments(call, schemaName),
+      );
     if (authenticatedUpdate) route.middleware('authMiddleware');
 
     routesArray.push(route.build());
@@ -405,7 +415,7 @@ export function getOps(
         errors.DOCUMENT_VALIDATION_FAILED,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.updateDocument.bind(handlers));
+      .handler((call: ParsedRouterRequest) => handlers.updateDocument(call, schemaName));
     if (authenticatedUpdate) route.middleware('authMiddleware');
 
     routesArray.push(route.build());
@@ -437,7 +447,7 @@ export function getOps(
         errors.DOCUMENT_VALIDATION_FAILED,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.patchDocument.bind(handlers));
+      .handler((call: ParsedRouterRequest) => handlers.patchDocument(call, schemaName));
     if (authenticatedUpdate) route.middleware('authMiddleware');
 
     routesArray.push(route.build());
@@ -465,7 +475,7 @@ export function getOps(
         errors.SCHEMA_AUTHORIZATION_UNAVAILABLE,
         errors.DATABASE_OPERATION_FAILED,
       )
-      .handler(handlers.deleteDocument.bind(handlers));
+      .handler((call: ParsedRouterRequest) => handlers.deleteDocument(call, schemaName));
     if (authenticatedDelete) route.middleware('authMiddleware');
     routesArray.push(route.build());
   }
@@ -473,10 +483,37 @@ export function getOps(
   return routesArray;
 }
 
-export function sortAndConstructRoutes(schemas: Indexable, handlers: CmsHandlers) {
+export interface RouteCollisionContext {
+  registered: Iterable<SchemaRef>;
+  getCollectionName: (schema: { name: string; collectionName?: string }) => string;
+}
+
+export function sortAndConstructRoutes(
+  schemas: Indexable,
+  handlers: CmsHandlers,
+  collisions?: RouteCollisionContext,
+) {
   let routesArray: ConduitBuiltRoute[] = [];
   const schemaSort = [];
+  // the registry may be a single-pass iterator; materialise it once for all schemas
+  const registered = collisions ? Array.from(collisions.registered) : [];
   for (const k in schemas) {
+    const schema = schemas[k];
+    if (collisions && (!schema.ownerModule || schema.ownerModule === 'database')) {
+      const clash = findSchemaCollision(
+        schema,
+        registered.filter(
+          other => other.name !== schema.name && other.ownerModule !== 'database',
+        ),
+        collisions.getCollectionName,
+      );
+      if (clash) {
+        ConduitGrpcSdk.Logger.warn(
+          `Skipping CMS routes for schema '${schema.name}': its ${clash.reason} collides with schema '${clash.with}' owned by another module`,
+        );
+        continue;
+      }
+    }
     schemaSort.push(k);
   }
   schemaSort.sort((a: string, b: string) => {

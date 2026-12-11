@@ -2,7 +2,12 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { IStorageProvider, UrlOptions } from '../interfaces/index.js';
 import { _StorageContainer } from '../models/index.js';
-import { constructDispositionHeader, resolvePublicFileAccessUrl } from './index.js';
+import {
+  constructDispositionHeader,
+  constructServedDispositionHeader,
+  isActiveContentType,
+  resolvePublicFileAccessUrl,
+} from './index.js';
 
 const originalGetInstance = _StorageContainer.getInstance.bind(_StorageContainer);
 
@@ -139,5 +144,43 @@ describe('constructDispositionHeader', () => {
     assert.equal(quotedFilename(header), 'Renee Resume.pdf');
     assert.equal(extendedFilename(header).decoded, alias);
     assert.equal(header.includes(storedName), false);
+  });
+});
+
+describe('active content types', () => {
+  it('recognises types a browser can render or execute', () => {
+    for (const type of [
+      'text/html',
+      'text/html; charset=utf-8',
+      'image/svg+xml',
+      'application/xhtml+xml',
+      'application/xml',
+      'text/xml',
+      'text/javascript',
+      'application/atom+xml',
+    ]) {
+      assert.equal(isActiveContentType(type), true, type);
+    }
+    for (const type of ['image/png', 'application/pdf', 'text/plain', undefined]) {
+      assert.equal(isActiveContentType(type), false, String(type));
+    }
+  });
+
+  it('forces an attachment disposition for active types only', () => {
+    const html = constructServedDispositionHeader('page.html', 'text/html');
+    assert.ok(html);
+    assert.match(html, /^attachment;/);
+    const svg = constructServedDispositionHeader('a.svg', 'image/svg+xml', {
+      download: false,
+      fileName: 'a.svg',
+    });
+    assert.ok(svg);
+    assert.match(svg, /^attachment;/);
+    assert.equal(constructServedDispositionHeader('a.png', 'image/png'), undefined);
+    const inline = constructServedDispositionHeader('a.png', 'image/png', {
+      fileName: 'a.png',
+    });
+    assert.ok(inline);
+    assert.match(inline, /^inline;/);
   });
 });

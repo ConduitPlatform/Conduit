@@ -43,6 +43,17 @@ export const errors = defineErrors({
     message: 'The provided id is invalid',
     description: 'The file id is missing or is not a string.',
   },
+  FILE_TOO_LARGE: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'File exceeds the maximum allowed size',
+    description: 'The file is larger than the configured maxFileSize (bytes).',
+  },
+  FILE_SIZE_REQUIRED: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'File size must be declared',
+    description:
+      'Upload URLs for cloud storage providers require the size of the file (bytes) so that maxFileSize can be enforced on the upload.',
+  },
   INVALID_FILE_DATA: {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'Invalid data provided',

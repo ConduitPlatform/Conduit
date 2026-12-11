@@ -84,8 +84,6 @@ export class MagicLinkHandlers implements IAuthenticationStrategy {
         },
         errors: [
           errors.REDIRECT_URI_NOT_ALLOWED,
-          errors.USER_NOT_FOUND,
-          errors.ANONYMOUS_USER_NOT_ELIGIBLE,
           errors.AUTH_EMAIL_DELIVERY_FAILED,
           ...REALM_RESOLUTION_ERRORS,
         ],
@@ -151,8 +149,8 @@ export class MagicLinkHandlers implements IAuthenticationStrategy {
     if (!realmCtx) assertGlobalStrategyAvailable('magicLink');
     const user: User | null =
       (await resolveSignInPrincipal(realmCtx, { email }, 'magicLink'))?.user ?? null;
-    if (isNil(user)) throw new ModuleError(errors.USER_NOT_FOUND);
-    if (user.isAnonymous) throw new ModuleError(errors.ANONYMOUS_USER_NOT_ELIGIBLE);
+    // unknown addresses and guests get the same answer as everyone else
+    if (isNil(user) || user.isAnonymous) return 'token sent';
 
     await issueMagicLinkToken({
       userId: user._id,

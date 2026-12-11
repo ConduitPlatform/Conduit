@@ -32,6 +32,7 @@ export interface RedisKeyValuePort {
   set(key: string, value: string, mode: 'PX', ttlMs: number, nx: 'NX'): Promise<unknown>;
   del(key: string): Promise<unknown>;
   sadd(key: string, ...members: string[]): Promise<unknown>;
+  srem(key: string, ...members: string[]): Promise<unknown>;
   smembers(key: string): Promise<string[]>;
   pexpire(key: string, ttlMs: number): Promise<unknown>;
 }
@@ -124,15 +125,29 @@ export async function indexUserSession(
   }
 }
 
-async function takeIndexedSessions(userIds: string[]): Promise<string[]> {
+/**
+ * The indexed uuid sessions of the users, removed from the index. The `keep` sessions stay
+ * indexed and are not returned.
+ */
+async function takeIndexedSessions(
+  userIds: string[],
+  keep: string[] = [],
+): Promise<string[]> {
   const redis = getRedisKeyValue();
   if (!redis || userIds.length === 0) return [];
   const sids: string[] = [];
   for (const userId of userIds) {
     try {
       const key = userSessionsKey(userId);
-      sids.push(...(await redis.smembers(key)));
-      await redis.del(key);
+      const members = await redis.smembers(key);
+      if (keep.length === 0) {
+        sids.push(...members);
+        await redis.del(key);
+      } else {
+        const taken = members.filter(sid => !keep.includes(sid));
+        sids.push(...taken);
+        if (taken.length > 0) await redis.srem(key, ...taken);
+      }
     } catch (e) {
       warn('Session index read failed', e);
     }
@@ -142,15 +157,18 @@ async function takeIndexedSessions(userIds: string[]): Promise<string[]> {
 
 /**
  * Revokes sessions in the registry. Never throws: failures are logged.
- * `userIds` (user-scoped sweeps only) adds the user's indexed uuid sessions; sweeps
- * scoped by realm or client cannot reach those.
+ * `userIds` (user-scoped sweeps only) adds the user's indexed uuid sessions, except the
+ * `keep` ones; sweeps scoped by realm or client cannot reach those.
  */
 export async function revokeSessions(
   sids: string[],
   context: string,
-  options: { userIds?: string[] } = {},
+  options: { userIds?: string[]; keep?: string[] } = {},
 ): Promise<void> {
-  const indexed = await takeIndexedSessions((options.userIds ?? []).map(String));
+  const indexed = await takeIndexedSessions(
+    (options.userIds ?? []).map(String),
+    (options.keep ?? []).map(String),
+  );
   const ids = Array.from(new Set([...sids, ...indexed].map(String).filter(Boolean)));
   if (ids.length === 0) return;
   const registry = getSessionRegistry();

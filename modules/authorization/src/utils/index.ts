@@ -99,9 +99,23 @@ export const constructObjectIndex = (
   };
 };
 
-/** Escape single quotes for safe literal interpolation in generated SQL views. */
-function escapeSqlLiteral(value: string): string {
-  return value.replace(/'/g, "''");
+export type SqlLiteralDialect = 'postgres' | 'mysql' | 'mariadb' | 'sqlite';
+
+/**
+ * Escape a value for safe literal interpolation in generated SQL views.
+ * Single quotes are doubled for every dialect. MySQL and MariaDB also treat backslash
+ * as an escape character inside string literals, so backslashes are doubled there.
+ * Values containing NUL are rejected for every dialect.
+ */
+function escapeSqlLiteral(value: string, dialect: SqlLiteralDialect = 'mysql'): string {
+  if (value.includes('\0')) {
+    throw new Error('SQL literal values must not contain NUL characters');
+  }
+  const quoted = value.replace(/'/g, "''");
+  if (dialect === 'mysql' || dialect === 'mariadb') {
+    return quoted.replace(/\\/g, '\\\\');
+  }
+  return quoted;
 }
 
 export function getPostgresAccessListQuery(
@@ -110,9 +124,9 @@ export function getPostgresAccessListQuery(
   objectType: string,
   action: string,
 ) {
-  const s = escapeSqlLiteral(subject);
-  const ot = escapeSqlLiteral(objectType);
-  const a = escapeSqlLiteral(action);
+  const s = escapeSqlLiteral(subject, 'postgres');
+  const ot = escapeSqlLiteral(objectType, 'postgres');
+  const a = escapeSqlLiteral(action, 'postgres');
   return `
       SELECT s.*
       FROM "${objectTypeCollection}" AS s
@@ -145,10 +159,11 @@ export function getSQLAccessListQuery(
   subject: string,
   objectType: string,
   action: string,
+  dialect: SqlLiteralDialect = 'mysql',
 ) {
-  const s = escapeSqlLiteral(subject);
-  const ot = escapeSqlLiteral(objectType);
-  const a = escapeSqlLiteral(action);
+  const s = escapeSqlLiteral(subject, dialect);
+  const ot = escapeSqlLiteral(objectType, dialect);
+  const a = escapeSqlLiteral(action, dialect);
   return `SELECT ${objectTypeCollection}.*
           FROM ${objectTypeCollection}
           WHERE CAST(${objectTypeCollection}._id AS CHAR) IN (

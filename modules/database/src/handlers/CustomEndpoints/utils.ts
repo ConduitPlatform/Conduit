@@ -3,6 +3,7 @@ import { Indexable, TYPE } from '@conduitplatform/grpc-sdk';
 import { CustomEndpointsQuery } from '../../interfaces/index.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import { containsLikePattern } from '../../utils/likePattern.js';
 
 interface Inputs {
   name: string;
@@ -155,6 +156,12 @@ function _constructQuery(
         });
       }
     }
+    if (isNil(context)) {
+      throw new ModuleError({
+        ...errors.CUSTOM_ENDPOINT_CONTEXT_MISSING,
+        message: `Field ${query.comparisonField.value} is missing from context`,
+      });
+    }
     return _translateQuery(
       query.schemaField,
       query.operation,
@@ -191,9 +198,9 @@ function _translateQuery(
   //   CONTAIN: 8, //'an array containing'
   if (like) {
     if (caseSensitiveLike) {
-      comparisonField = { $like: `%${comparisonField}%` };
+      comparisonField = { $like: containsLikePattern(comparisonField) };
     } else {
-      comparisonField = { $ilike: `%${comparisonField}%` };
+      comparisonField = { $ilike: containsLikePattern(comparisonField) };
     }
   }
 

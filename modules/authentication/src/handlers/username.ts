@@ -24,6 +24,7 @@ import {
   SESSION_AUTH_ERRORS,
 } from './utils.js';
 import { Config } from '../config/index.js';
+import { AuthUtils } from '../utils/index.js';
 import { ALT_STRATEGY_AUTH } from '../constants/index.js';
 import { errors } from '../errors.js';
 import {
@@ -145,6 +146,8 @@ export class UsernameHandlers implements IAuthenticationStrategy {
       select: '+hashedPassword',
     });
     if (isNil(principal)) {
+      // an unknown account answers as slowly as a wrong password
+      await AuthUtils.dummyPasswordCheck(password);
       throw new ModuleError(errors.INVALID_CREDENTIALS);
     }
 

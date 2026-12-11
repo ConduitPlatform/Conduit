@@ -63,7 +63,10 @@ export class AdminRoutes {
     const files = await File.getInstance().findMany(query, { skip, limit, sort });
     const filesCount = await File.getInstance().countDocuments(query);
 
-    return { files: await sanitizeFilesForResponse(files), filesCount };
+    return {
+      files: await sanitizeFilesForResponse(files, { includeOwner: true }),
+      filesCount,
+    };
   }
 
   async getFolders(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {

@@ -6,6 +6,22 @@ import { TokenType } from '../constants/index.js';
 import { Token, User } from '../models/index.js';
 import { AuthUtils } from '../utils/index.js';
 import { errors } from '../errors.js';
+import { hasConduitCode } from '../utils/common.logic.js';
+
+const ACCOUNT_STATE_ERRORS = [
+  errors.ANONYMOUS_USER_NOT_ELIGIBLE,
+  errors.PASSWORD_AUTH_NOT_AVAILABLE,
+  errors.USER_EMAIL_MISSING,
+  errors.VERIFICATION_RESEND_THROTTLED,
+];
+
+/**
+ * Whether an error only reflects the state of an existing account (no password, guest,
+ * no email, recent request). Public routes answer these like an unknown address.
+ */
+export function isAccountStateError(error: unknown): boolean {
+  return ACCOUNT_STATE_ERRORS.some(definition => hasConduitCode(error, definition));
+}
 
 /**
  * Creates a password-reset token and emails the link. Shared by the client

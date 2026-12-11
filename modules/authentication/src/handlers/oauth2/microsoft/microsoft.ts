@@ -10,7 +10,7 @@ import {
   Payload,
   ProviderConfig,
 } from '../interfaces/index.js';
-import { makeRequest } from '../utils/index.js';
+import { isMicrosoftEmailTrusted, makeRequest } from '../utils/index.js';
 import { ConfigController } from '@conduitplatform/module-tools';
 
 export class MicrosoftHandlers extends OAuth2<MicrosoftUser, OAuth2Settings> {
@@ -47,9 +47,14 @@ export class MicrosoftHandlers extends OAuth2<MicrosoftUser, OAuth2Settings> {
       },
     );
 
+    // the profile mail is not proof of ownership in a multi-tenant app: it matches accounts
+    // only for a single-tenant app or with `microsoft.trustEmail`, else the id is the key
+    const trusted = isMicrosoftEmailTrusted(
+      ConfigController.getInstance().config.microsoft,
+    );
     return {
       id: microsoftResponse.data.id,
-      email: microsoftResponse.data.mail,
+      email: trusted ? microsoftResponse.data.mail || undefined : undefined,
       data: { ...microsoftResponse.data },
     };
   }

@@ -29,7 +29,7 @@
     "prepare": "npm run build",
     "build:docker": "docker build -t ghcr.io/conduitplatform/chat:latest -f ./Dockerfile ../../ && docker push ghcr.io/conduitplatform/chat:latest",
     "generateTypes": "sh build.sh",
-    "test": "npx tsc -p tsconfig.test.json && node --test dist-test/utils/invitationHelpers.test.js dist-test/utils/editMessage.test.js dist-test/utils/deleteMessage.test.js"
+    "test": "npx tsc -p tsconfig.test.json && node --test dist-test/utils/invitationHelpers.test.js dist-test/utils/editMessage.test.js dist-test/utils/deleteMessage.test.js dist-test/utils/userProjection.test.js dist-test/utils/populate.test.js dist-test/utils/attachments.test.js"
   },
   "directories": {
     "lib": "src"

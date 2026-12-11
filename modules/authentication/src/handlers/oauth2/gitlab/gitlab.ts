@@ -9,6 +9,7 @@ import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import gitlabParameters from '../gitlab/gitlab.json' with { type: 'json' };
 import axios from 'axios';
 import { GitlabUser } from './gitlab.user.js';
+import { emailIfVerified } from '../utils/index.js';
 
 export class GitlabHandlers extends OAuth2<GitlabUser, OAuth2Settings> {
   constructor(grpcSdk: ConduitGrpcSdk, config: { gitlab: ProviderConfig }) {
@@ -25,7 +26,8 @@ export class GitlabHandlers extends OAuth2<GitlabUser, OAuth2Settings> {
     });
     return {
       id: gitlabProfile.data.id,
-      email: gitlabProfile.data.email,
+      // GitLab only sets confirmed_at once the primary email is confirmed
+      email: emailIfVerified(gitlabProfile.data.email, !!gitlabProfile.data.confirmed_at),
       data: { ...gitlabProfile.data },
     };
   }

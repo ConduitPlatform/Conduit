@@ -34,6 +34,18 @@ export class NotificationTokensHandler {
       .registerDeviceToken(token, platform as PlatformTypesEnum)
       .catch(ModuleError.rethrow(errors.PUSH_PROVIDER_ERROR));
 
+    // A device token is registered to one user at a time: drop rows that bind the
+    // same token and platform to a different user before storing the new one.
+    const tokenOwners = await NotificationToken.getInstance()
+      .findMany({ token: registeredToken, platform })
+      .catch(ModuleError.rethrow(errors.COMMUNICATIONS_DATABASE_ERROR));
+    for (const owner of tokenOwners) {
+      if (String(owner.userId) === String(context.user._id)) continue;
+      await NotificationToken.getInstance()
+        .deleteOne({ _id: owner._id })
+        .catch(ModuleError.rethrow(errors.COMMUNICATIONS_DATABASE_ERROR));
+    }
+
     const newTokenDocument = await NotificationToken.getInstance()
       .create({
         userId: context.user._id,

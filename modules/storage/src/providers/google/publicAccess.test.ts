@@ -116,7 +116,10 @@ describe('createGcsContainer', () => {
       }),
     };
 
-    await assert.rejects(() => createGcsContainer(storage, 'uploads', true), /iam denied/);
+    await assert.rejects(
+      () => createGcsContainer(storage, 'uploads', true),
+      /iam denied/,
+    );
     assert.deepEqual(calls, ['createBucket', 'setPolicy', 'deleteFiles', 'deleteBucket']);
   });
 

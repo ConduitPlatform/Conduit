@@ -147,7 +147,7 @@ export async function captchaMiddleware(call: ParsedRouterRequest) {
   }
 
   if (clientId === 'anonymous-client') clientPlatform = 'anonymous-client';
-  const client = await Client.getInstance().findOne({ clientId: clientId });
+  const client = clientId ? await Client.getInstance().findOne({ clientId }) : null;
   if (!isNil(client)) clientPlatform = client!.platform;
 
   switch (clientPlatform) {

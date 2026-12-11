@@ -1,4 +1,9 @@
-import { ConduitModel, DatabaseProvider, TYPE } from '@conduitplatform/grpc-sdk';
+import {
+  CompatibleIndexType,
+  ConduitModel,
+  DatabaseProvider,
+  TYPE,
+} from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
 
 const schema: ConduitModel = {
@@ -26,6 +31,13 @@ const schema: ConduitModel = {
   isPublic: {
     type: TYPE.Boolean,
     default: false,
+  },
+  owner: {
+    type: TYPE.String,
+    required: false,
+    index: {
+      type: CompatibleIndexType.Ascending,
+    },
   },
   url: TYPE.String,
   uri: TYPE.String,
@@ -57,6 +69,7 @@ export class File extends ConduitActiveSchema<File> {
   container!: string;
   size!: number;
   isPublic?: boolean;
+  owner?: string;
   url?: string;
   uri?: string;
   sourceUrl?: string;

@@ -14,7 +14,10 @@ describe('GCS folder markers', () => {
   });
 
   it('normalizes trailing slashes when looking up the legacy marker', () => {
-    assert.deepEqual(folderMarkerKeys('photos/'), ['photos/.keep.txt', 'photos/keep.txt']);
+    assert.deepEqual(folderMarkerKeys('photos/'), [
+      'photos/.keep.txt',
+      'photos/keep.txt',
+    ]);
   });
 });
 

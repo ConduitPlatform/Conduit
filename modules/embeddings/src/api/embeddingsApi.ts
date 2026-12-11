@@ -53,6 +53,8 @@ import {
   resolveSourceFieldAllowlist,
   type EmbeddingSchemaOptions,
   type SchemaExtensionInfo,
+  assertSearchReadable,
+  hiddenFieldNames,
 } from '../utils/schemaPolicy.js';
 import { clampClientSearchLimit } from '../utils/clientSearchContext.js';
 import { validateEmbeddingConfigInput } from '../utils/validateEmbeddingConfig.js';
@@ -563,6 +565,10 @@ export class EmbeddingsApi {
       name: schema.name,
       ownerModule: declared?.ownerModule,
     });
+    const clientCaller = caller.callerModule === 'router' && !caller.platformAdmin;
+    if (clientCaller) {
+      assertSearchReadable(schema, declared, { userId: request.userId });
+    }
     if (schema.modelOptions?.conduit?.authorization?.enabled) {
       assertSemanticSearchAccess({
         userId: request.userId,
@@ -601,6 +607,17 @@ export class EmbeddingsApi {
       scope: request.scope,
       adminOperator,
     });
+    if (clientCaller) {
+      const hidden = hiddenFieldNames(schema.fields, [
+        config.targetField,
+        sourceHashField(config.targetField),
+      ]);
+      for (const result of results) {
+        const document = result.document as Record<string, unknown> | undefined;
+        if (!document || typeof document !== 'object') continue;
+        for (const name of hidden) delete document[name];
+      }
+    }
     return { hits: mapSearchHits(results) };
   }
 
