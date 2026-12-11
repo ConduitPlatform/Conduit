@@ -60,11 +60,6 @@ const AppConfigSchema = {
       format: 'Number',
       default: 100,
     },
-    populatableModuleSchemas: {
-      doc: 'Names of module-owned schemas (e.g. User) that client-facing reads may populate',
-      format: 'Array',
-      default: [] as string[],
-    },
   },
   transactions: {
     maxDurationMs: {

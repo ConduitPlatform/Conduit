@@ -39,12 +39,7 @@ export class CmsHandlers {
       parsedSort = constructSortObj(sort);
       assertSortableFields(parsedSort, getSortableFields(model));
     }
-    assertClientPopulate(
-      this.database,
-      schemaName,
-      populate,
-      call.request.context.user?._id,
-    );
+    assertClientPopulate(this.database, schemaName, populate);
     const documentsPromise = model
       .findMany(
         {},
@@ -72,12 +67,7 @@ export class CmsHandlers {
   ): Promise<UnparsedRouterResponse> {
     const { scope, id, populate } = call.request.params;
     const model = findSchema(schemaName, this.database);
-    assertClientPopulate(
-      this.database,
-      schemaName,
-      populate,
-      call.request.context.user?._id,
-    );
+    assertClientPopulate(this.database, schemaName, populate);
     const document: Doc | undefined = await model
       .findOne(
         { _id: id },
@@ -132,12 +122,7 @@ export class CmsHandlers {
     const { scope } = call.request.queryParams;
     const { id } = call.request.urlParams;
     const model = findSchema(schemaName, this.database);
-    assertClientPopulate(
-      this.database,
-      schemaName,
-      call.request.queryParams?.populate,
-      call.request.context.user?._id,
-    );
+    assertClientPopulate(this.database, schemaName, call.request.queryParams?.populate);
     return getUpdatedDocument(model, id, false, call.request.bodyParams, {
       userId: call.request.context.user?._id,
       scope,
@@ -174,12 +159,7 @@ export class CmsHandlers {
     const { scope } = call.request.queryParams;
     const { id } = call.request.urlParams;
     const model = findSchema(schemaName, this.database);
-    assertClientPopulate(
-      this.database,
-      schemaName,
-      call.request.queryParams?.populate,
-      call.request.context.user?._id,
-    );
+    assertClientPopulate(this.database, schemaName, call.request.queryParams?.populate);
     return getUpdatedDocument(model, id, true, call.request.bodyParams, {
       userId: call.request.context.user?._id,
       scope,

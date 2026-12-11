@@ -4,6 +4,7 @@ const TOKEN_TTL_SECONDS = 300;
 
 const decode = createDecoder();
 const cache = new Map<string, { token: string; exp: number }>();
+let lastSeed: { seed: string; moduleName: unknown } | undefined;
 
 export function signGrpcToken(moduleName: string, key: string) {
   return createSigner({ key, expiresIn: TOKEN_TTL_SECONDS * 1000 })({ moduleName });
@@ -13,12 +14,16 @@ export function signGrpcToken(moduleName: string, key: string) {
 export function refreshGrpcToken(seed: string | undefined) {
   const key = process.env.GRPC_KEY;
   if (!seed || !key) return seed;
-  let moduleName: unknown;
-  try {
-    moduleName = decode(seed).moduleName;
-  } catch {
-    return seed;
+  if (lastSeed?.seed !== seed) {
+    let moduleName: unknown;
+    try {
+      moduleName = decode(seed).moduleName;
+    } catch {
+      return seed;
+    }
+    lastSeed = { seed, moduleName };
   }
+  const { moduleName } = lastSeed;
   if (typeof moduleName !== 'string') return seed;
   const now = Date.now() / 1000;
   const cached = cache.get(moduleName);

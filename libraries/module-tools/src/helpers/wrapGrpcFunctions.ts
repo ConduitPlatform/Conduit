@@ -19,7 +19,7 @@ export function wrapGrpcFunctions(
   const grpcKey = process.env.GRPC_KEY;
   const verify =
     grpcKey && !noAuth
-      ? createVerifier({ key: grpcKey, clockTolerance: 30_000 })
+      ? createVerifier({ key: grpcKey, clockTolerance: 30_000, cache: true })
       : undefined;
   const wrappedFunctions: { [name: string]: Function } = {};
   Object.keys(functions).forEach(name => {
