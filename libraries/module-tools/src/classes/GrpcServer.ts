@@ -11,6 +11,8 @@ export class GrpcServer {
   private scheduledRestart: any;
   private _postponeRequests = 0;
   private _useForce?: boolean;
+  private closed = false;
+  private callGate?: () => string | undefined;
   private _services: {
     protoPath: string;
     protoDescription: string;
@@ -48,8 +50,15 @@ export class GrpcServer {
     protoDescription: string,
     functions: { [name: string]: Function },
     noAuth: boolean = false,
+    gated: boolean = true,
   ): Promise<GrpcServer> {
-    functions = wrapGrpcFunctions(functions, this.postponeRestart.bind(this), noAuth);
+    functions = wrapGrpcFunctions(
+      functions,
+      this.postponeRestart.bind(this),
+      noAuth,
+      // resolved per call, so the gate can be set after services were added
+      gated ? () => this.callGate?.() : undefined,
+    );
     if (this._serviceNames.indexOf(protoDescription) !== -1) {
       ConduitGrpcSdk.Logger.log('Service already exists, performing replace');
       this._services[this._serviceNames.indexOf(protoDescription)] = {
@@ -76,6 +85,35 @@ export class GrpcServer {
     }
   }
 
+  /** Calls to services added with `gated` are refused with UNAVAILABLE while this returns a reason. */
+  setCallGate(gate: () => string | undefined) {
+    this.callGate = gate;
+  }
+
+  /** Stops accepting connections and waits for in-flight calls. Never recreates the server afterwards. */
+  tryShutdown(): Promise<void> {
+    this.stopForShutdown();
+    const server = this.grpcServer;
+    if (!server) return Promise.resolve();
+    return new Promise<void>((resolve, reject) =>
+      server.tryShutdown(err => (err ? reject(err) : resolve())),
+    );
+  }
+
+  forceShutdown() {
+    this.stopForShutdown();
+    this.grpcServer?.forceShutdown();
+  }
+
+  private stopForShutdown() {
+    this.closed = true;
+    this.started = false;
+    if (this.scheduledRestart) {
+      clearTimeout(this.scheduledRestart);
+      this.scheduledRestart = undefined;
+    }
+  }
+
   async wait(time: number) {
     return new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -86,6 +124,7 @@ export class GrpcServer {
   }
 
   async refresh(): Promise<void> {
+    if (this.closed) return;
     if (this.started) {
       this.started = false;
       if (this._useForce) {
@@ -111,6 +150,7 @@ export class GrpcServer {
   }
 
   scheduleRefresh() {
+    if (this.closed) return;
     if (this.scheduledRestart) {
       clearTimeout(this.scheduledRestart);
     }

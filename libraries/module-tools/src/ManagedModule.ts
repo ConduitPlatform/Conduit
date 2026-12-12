@@ -19,11 +19,17 @@ import {
 } from './utilities/index.js';
 import type { ConduitPeersManifest } from './utilities/conduitPeers.js';
 import { convictConfigParser } from './utilities/convictConfigParser.js';
+import { registerWithRetry } from './utilities/registrationRetry.js';
+import { waitWithPeriodicWarning } from './utilities/periodicWarning.js';
+import { createShutdownController } from './utilities/shutdownSequence.js';
+import { parseNonNegativeIntEnv } from './utilities/envNumbers.js';
 import { reconcileStoredModuleConfig } from './utilities/reconcileModuleConfig.js';
 import { restoreRedactedSecrets } from './utilities/redactSensitiveConfig.js';
 import { mergePeerEdges, replayPeerEvents } from './utilities/peerTransitions.js';
 import { RoutingManager } from './routing/index.js';
 import { RoutingController } from './routing/RoutingController.js';
+
+const PEER_WAIT_WARN_INTERVAL_MS = 30_000;
 
 export abstract class ManagedModule<T> extends ConduitServiceModule {
   readonly config?: convict.Config<T>;
@@ -41,6 +47,8 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
   private _configInitialized = false;
   private _pendingConfigUpdates: string[] = [];
   private _processingConfig = false;
+  private _shutdownHooks: (() => void | Promise<void>)[] = [];
+  private _shutdownHandlersInstalled = false;
 
   protected constructor(moduleName: string, peerManifestRoot?: string) {
     super(moduleName);
@@ -55,7 +63,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       process.env.SERVICE_URL || process.env.SERVICE_IP || '0.0.0.0:' + this.servicePort;
     try {
       this.grpcSdk = initializeSdk(process.env.CONDUIT_SERVER, this.name, true, () => {
-        return this.healthState;
+        return this.reportedHealthState;
       });
     } catch (e) {
       throw new Error('Failed to initialize grpcSdk');
@@ -76,21 +84,90 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
 
   async start() {
     assertGrpcKeyConfigured();
+    // Before anything that can wait on core, so SIGTERM works at every stage.
+    this.installShutdownHandlers();
     await this.grpcSdk.initialize();
     this.initialize(this.serviceAddress, this.servicePort);
     try {
       await this.preRegisterLifecycle();
-      await this.grpcSdk.config.registerModule(this.name, this.address, this.healthState);
     } catch (err) {
       ConduitGrpcSdk.Logger.error('Failed to initialize server');
       ConduitGrpcSdk.Logger.error(err as Error);
       process.exit(-1);
     }
+    // Core restarting or being unreachable mid-startup is transient: retry with backoff.
+    // Only PERMISSION_DENIED, UNAUTHENTICATED and INVALID_ARGUMENT from core are permanent.
+    let registered = false;
+    try {
+      registered = await registerWithRetry({
+        register: () =>
+          this.grpcSdk.config.registerModule(this.name, this.address, this.healthState),
+        sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+        shouldStop: () => this.shuttingDown,
+        onRetry: (err, attempt, delayMs) =>
+          ConduitGrpcSdk.Logger.warn(
+            `Failed to register with core (attempt ${attempt + 1}): ${
+              (err as Error)?.message ?? err
+            }. Retrying in ${delayMs}ms`,
+          ),
+      });
+    } catch (err) {
+      ConduitGrpcSdk.Logger.error('Failed to register with core');
+      ConduitGrpcSdk.Logger.error(err as Error);
+      process.exit(-1);
+    }
+    if (!registered) return; // shutting down
     await this.postRegisterLifecycle().catch((err: Error) => {
       ConduitGrpcSdk.Logger.error('Failed to activate module');
       ConduitGrpcSdk.Logger.error(err);
       process.exit(-1);
     });
+  }
+
+  /**
+   * Registers cleanup that must run on SIGTERM/SIGINT (close realtime resources, quit the bus...).
+   * Hooks run once, concurrently, after the drain delay and alongside the gRPC server stop,
+   * bounded by SHUTDOWN_TIMEOUT_MS. A throwing hook is logged and does not stop the others
+   * or the shutdown. The shared handler exits the process: hooks must not call process.exit.
+   */
+  registerShutdownHook(hook: () => void | Promise<void>) {
+    this._shutdownHooks.push(hook);
+  }
+
+  /**
+   * SIGTERM/SIGINT: report NOT_SERVING and answer UNAVAILABLE, drain, stop the gRPC
+   * server, exit 0. A second signal exits at once. Does not deregister: other replicas
+   * of this module may be alive.
+   */
+  private installShutdownHandlers() {
+    if (this._shutdownHandlersInstalled) return;
+    this._shutdownHandlersInstalled = true;
+    const controller = createShutdownController({
+      beginShutdown: () => this.beginShutdown(),
+      pushHealth: () => this.reportHealthToCore(),
+      // nothing to drain if core never learned about this replica
+      drainMs: () =>
+        this.registered ? parseNonNegativeIntEnv(process.env.SHUTDOWN_DRAIN_MS, 5000) : 0,
+      timeoutMs: parseNonNegativeIntEnv(process.env.SHUTDOWN_TIMEOUT_MS, 15000),
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+      hooks: () => this._shutdownHooks.splice(0),
+      tryShutdownServer: async () => this.grpcServer?.tryShutdown(),
+      forceShutdownServer: () => this.grpcServer?.forceShutdown(),
+      exit: code => process.exit(code),
+      log: {
+        warn: msg => ConduitGrpcSdk.Logger.warn(msg),
+        error: msg => ConduitGrpcSdk.Logger.error(msg),
+      },
+    });
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+      process.on(signal, () => {
+        ConduitGrpcSdk.Logger.log(`Received ${signal}`);
+        void controller.handleSignal(signal);
+      });
+    }
   }
 
   /**
@@ -201,7 +278,21 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     const peers = manifest?.peers?.await;
     if (!peers?.length) return;
     this.validateDeclaredPeerNames(peers);
-    await Promise.all(peers.map(m => this.grpcSdk.awaitPeer(m)));
+    // Keep waiting (the module cannot work without its peers), but say what for.
+    await Promise.all(
+      peers.map(m =>
+        waitWithPeriodicWarning(
+          () => this.grpcSdk.awaitPeer(m),
+          PEER_WAIT_WARN_INTERVAL_MS,
+          elapsedMs =>
+            ConduitGrpcSdk.Logger.warn(
+              `Still waiting for required peer module "${m}" (${Math.round(
+                elapsedMs / 1000,
+              )}s)`,
+            ),
+        ),
+      ),
+    );
   }
 
   protected registerDeclaredPeerWatches(): void {
@@ -263,6 +354,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
   async createGrpcServer() {
     this.grpcServer = new GrpcServer(this._port);
     this._port = (await this.grpcServer.createNewServer()).toString();
+    this.grpcServer.setCallGate(() => this.callRejection());
   }
 
   async startGrpcServer() {

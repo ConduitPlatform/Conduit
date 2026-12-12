@@ -6,11 +6,13 @@ import {
 } from '@grpc/grpc-js';
 
 import protoLoader from '@grpc/proto-loader';
+import { connectionAgeOptions } from '../utilities/envNumbers.js';
 
 export function createServer(port: string): Promise<{ server: Server; port: number }> {
   const grpcServer: Server = new Server({
     'grpc.max_receive_message_length': 1024 * 1024 * 100,
     'grpc.max_send_message_length': 1024 * 1024 * 100,
+    ...connectionAgeOptions(process.env),
   });
   return new Promise((resolve, reject) => {
     grpcServer.bindAsync(port, ServerCredentials.createInsecure(), (err, port) => {

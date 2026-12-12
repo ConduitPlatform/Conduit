@@ -19,6 +19,17 @@ Modules log to stdout. When `LOKI_URL` is set, the same logs are also shipped to
 
 Files roll once per day and are not gzipped. Metadata in file lines is single-line JSON.
 
+## Service discovery and shutdown
+
+| Variable                           | Default  | Description                                                                                                                                                                                                           |
+| ---------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GRPC_MAX_CONNECTION_AGE_MS`       | `300000` | Max age of a client connection to the module's gRPC server. grpc-js clients re-resolve DNS only when a connection drops, so this is how they discover new replicas. `0` disables. Non-numeric values use the default. |
+| `GRPC_MAX_CONNECTION_AGE_GRACE_MS` | `30000`  | Time in-flight calls get to finish after a connection reached its max age.                                                                                                                                            |
+| `SHUTDOWN_DRAIN_MS`                | `5000`   | After SIGTERM/SIGINT the module reports NOT_SERVING and answers new calls with UNAVAILABLE, then waits this long so peers and probes notice, before stopping the gRPC server. Skipped if the module never registered. |
+| `SHUTDOWN_TIMEOUT_MS`              | `15000`  | Upper bound for the graceful gRPC stop and for shutdown hooks (`registerShutdownHook`). On expiry the server is force-stopped. A second signal exits immediately.                                                     |
+
+Health service names: `""` is the functional state core polls, `liveness` is always SERVING, `readiness` is SERVING once the module registered with core (independent of `active`, peers and config) and NOT_SERVING while starting and shutting down. Until registered, and once shutdown began, the module's own non-health RPCs fail with UNAVAILABLE.
+
 ## Errors
 
 Every error a module returns to a client should come from its catalog, so that clients can

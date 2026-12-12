@@ -11,3 +11,8 @@ export * from './accessTokenVerifier.logic.js';
 export * from './busMessage.js';
 export * from './authErrors.js';
 export * from './grpcKey.js';
+export * from './moduleHealth.js';
+export * from './envNumbers.js';
+export * from './registrationRetry.js';
+export * from './periodicWarning.js';
+export * from './shutdownSequence.js';
