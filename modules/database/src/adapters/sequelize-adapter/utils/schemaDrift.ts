@@ -21,7 +21,7 @@ export interface ModelColumn {
 
 export interface ColumnDrift {
   column: string;
-  kind: 'type' | 'nullability';
+  kind: 'type' | 'nullability' | 'extra';
   database: string;
   model: string;
 }
@@ -67,7 +67,10 @@ export function detectColumnDrift(
     if (!actual) continue; // missing columns are added by the sync
     const actualFamily = sqlTypeFamily(actual.type);
     const wantedFamily = sqlTypeFamily(wanted.sqlType);
-    if (actualFamily && wantedFamily && actualFamily !== wantedFamily) {
+    // MariaDB has no JSON type of its own: JSON is an alias for LONGTEXT there (and
+    // `describeTable` reports it that way); MySQL reports real JSON.
+    const jsonAsText = wantedFamily === 'json' && /^longtext\b/i.test(actual.type.trim());
+    if (actualFamily && wantedFamily && actualFamily !== wantedFamily && !jsonAsText) {
       drift.push({
         column,
         kind: 'type',
@@ -87,6 +90,15 @@ export function detectColumnDrift(
         model: wanted.allowNull ? 'NULL' : 'NOT NULL',
       });
     }
+  }
+  for (const [column, actual] of Object.entries(live)) {
+    if (model[column]) continue;
+    drift.push({
+      column,
+      kind: 'extra',
+      database: actual.type,
+      model: 'not in the schema',
+    });
   }
   return drift;
 }

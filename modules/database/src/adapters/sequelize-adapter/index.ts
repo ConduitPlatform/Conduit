@@ -82,10 +82,24 @@ import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
 import { detectColumnDrift, LiveColumn, ModelColumn } from './utils/schemaDrift.js';
 import {
+  DedupeDialect,
   dropRedundantUniqueSql,
+  generatedUniqueName,
+  MysqlStatisticsRow,
+  mysqlIndexDefinition,
+  postgresIndexDefinition,
   selectRedundantUniques,
   UniqueIndexInfo,
 } from './utils/uniqueDedupe.js';
+import {
+  buildMysqlModify,
+  buildPostgresAlter,
+  classifyUniqueAddError,
+  MysqlColumnInfo,
+  renderStringType,
+  selectRelaxations,
+  selectWidening,
+} from './utils/columnAlter.js';
 
 const sqlSchemaName = process.env.SQL_SCHEMA ?? 'public';
 
@@ -812,79 +826,69 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
    * Non-destructive sync for schemas owned by modules, which are migrated by every
    * start of every replica: during a rolling update an older version must not drop or
    * re-type what a newer one added. Adds missing columns and declared indexes (and
-   * unique constraints on existing columns), leaves everything else alone, and warns
+   * unique constraints on existing columns), drops NOT NULL from columns the schema
+   * no longer requires, widens string columns, leaves everything else alone and warns
    * about columns whose definition differs from the model. Emits no DDL when the
-   * table is up to date.
+   * table is up to date. Only the additive sync itself can fail this call; the passes
+   * after it are best effort (an old table that cannot be tidied must not stop a
+   * module from starting).
    */
   async migrateSchema(name: string) {
     const schema = this.models[name];
     if (!schema) throw new ModuleError(errors.SCHEMA_NOT_FOUND);
     if (schema.isView) return;
     await schema.sync();
-    const models = [schema.model];
-    for (const value of Object.values(schema.extractedRelations)) {
-      if (!Array.isArray(value)) continue;
-      const junction =
-        this.sequelize.models[`${schema.model.name}_${value[0].originalSchema.name}`];
-      if (junction) models.push(junction);
+    try {
+      const models = [schema.model];
+      for (const value of Object.values(schema.extractedRelations)) {
+        if (!Array.isArray(value)) continue;
+        const junction =
+          this.sequelize.models[`${schema.model.name}_${value[0].originalSchema.name}`];
+        if (junction) models.push(junction);
+      }
+      for (const model of models) await this.tidyTable(name, model);
+    } catch (e) {
+      ConduitGrpcSdk.Logger.warn(
+        `Could not verify tables of schema "${name}" after migration: ${(e as Error).message}`,
+      );
     }
-    for (const model of models) {
+  }
+
+  /** Each pass is independent: one failing does not skip the others. */
+  private async tidyTable(schemaName: string, model: ModelStatic<any>) {
+    const table = model.getTableName();
+    const tableName = typeof table === 'string' ? table : table.tableName;
+    let live: Record<string, any>;
+    try {
+      live = (await this.sequelize.getQueryInterface().describeTable(table)) as Record<
+        string,
+        any
+      >;
+    } catch (e) {
+      ConduitGrpcSdk.Logger.warn(
+        `Could not inspect table ${tableName} of schema "${schemaName}": ${(e as Error).message}`,
+      );
+      return;
+    }
+    const passes: [string, () => Promise<unknown>][] = [
+      ['relax NOT NULL on', () => this.relaxNotNullColumns(model, live)],
+      ['widen string columns of', () => this.widenStringColumns(model, live)],
+      ['add unique constraints to', () => this.ensureUniqueColumns(model, live)],
+      ['check columns of', () => this.warnOnColumnDrift(model, live)],
+    ];
+    for (const [what, pass] of passes) {
       try {
-        await this.ensureUniqueColumns(model);
-        await this.warnOnColumnDrift(model);
+        await pass();
       } catch (e) {
         ConduitGrpcSdk.Logger.warn(
-          `Could not verify table of schema "${name}" after migration: ${(e as Error).message}`,
+          `Could not ${what} table ${tableName} of schema "${schemaName}": ${(e as Error).message}`,
         );
       }
     }
   }
 
-  private async ensureUniqueColumns(model: ModelStatic<any>) {
-    const table = model.getTableName();
-    const tableName = typeof table === 'string' ? table : table.tableName;
-    const queryInterface = this.sequelize.getQueryInterface();
-    const liveColumns = await queryInterface.describeTable(table);
-    const covered = new Set<string>();
-    for (const index of (await queryInterface.showIndex(table)) as UntypedArray) {
-      const fields = (index.fields ?? []).map((f: any) => f.attribute ?? f);
-      if (index.unique && !index.primary && fields.length === 1) covered.add(fields[0]);
-    }
-    for (const attribute of Object.values(model.getAttributes()) as any[]) {
-      const column = attribute.field;
-      if (attribute.unique !== true || attribute.primaryKey) continue;
-      if (!liveColumns[column] || covered.has(column)) continue;
-      try {
-        await queryInterface.addConstraint(table, {
-          fields: [column],
-          type: 'unique',
-          name: `${tableName}_${column}_key`,
-        });
-        ConduitGrpcSdk.Logger.log(`Added unique constraint on ${tableName}.${column}`);
-      } catch (e) {
-        ConduitGrpcSdk.Logger.warn(
-          `Could not add unique constraint on ${tableName}.${column} (existing duplicate values?): ${(e as Error).message}`,
-        );
-      }
-    }
-  }
-
-  private readonly reportedDrift = new Set<string>();
-
-  private async warnOnColumnDrift(model: ModelStatic<any>) {
-    const table = model.getTableName();
-    const tableName = typeof table === 'string' ? table : table.tableName;
-    const liveColumns = (await this.sequelize
-      .getQueryInterface()
-      .describeTable(table)) as Record<string, any>;
-    const live: Record<string, LiveColumn> = {};
-    for (const [column, info] of Object.entries(liveColumns)) {
-      live[column] = {
-        type: String(info.type),
-        allowNull: !!info.allowNull,
-        primaryKey: !!info.primaryKey,
-      };
-    }
+  /** The Sequelize model's columns by database column name, not Conduit schema fields. */
+  private modelColumns(model: ModelStatic<any>): Record<string, ModelColumn> {
     const wanted: Record<string, ModelColumn> = {};
     for (const attribute of Object.values(model.getAttributes()) as any[]) {
       let sqlType: string | undefined;
@@ -899,13 +903,269 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
         primaryKey: !!attribute.primaryKey,
       };
     }
-    for (const drift of detectColumnDrift(live, wanted)) {
-      const key = `${tableName}.${drift.column}.${drift.kind}`;
-      if (this.reportedDrift.has(key)) continue;
-      this.reportedDrift.add(key);
+    return wanted;
+  }
+
+  private readonly reportedOnce = new Set<string>();
+
+  /** True the first time per process for `key`: startup passes run on every replica start. */
+  private firstTime(key: string) {
+    if (this.reportedOnce.has(key)) return false;
+    this.reportedOnce.add(key);
+    return true;
+  }
+
+  private async mysqlColumnInfo(
+    tableName: string,
+    column: string,
+  ): Promise<MysqlColumnInfo | undefined> {
+    const rows = (await this.sequelize.query(
+      `SELECT COLUMN_TYPE AS columnType, CHARACTER_SET_NAME AS characterSet,
+              COLLATION_NAME AS collation, COLUMN_DEFAULT AS defaultValue, EXTRA AS extra,
+              COLUMN_COMMENT AS comment, IS_NULLABLE AS nullable
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :tableName AND COLUMN_NAME = :column`,
+      { replacements: { tableName, column }, type: QueryTypes.SELECT },
+    )) as any[];
+    if (rows.length === 0) return undefined;
+    const row = rows[0];
+    return { ...row, nullable: String(row.nullable).toUpperCase() === 'YES' };
+  }
+
+  /**
+   * Drops NOT NULL from columns whose field was removed from the schema or is no longer
+   * required. Safe in a rolling update because an older version that still requires the
+   * column keeps sending values (still valid), and one that does not know it any more
+   * would otherwise fail every insert. Never adds NOT NULL, never touches primary keys,
+   * never drops a column.
+   */
+  private async relaxNotNullColumns(model: ModelStatic<any>, live: Record<string, any>) {
+    const dialect = this.sequelize.getDialect();
+    const table = model.getTableName();
+    const tableName = typeof table === 'string' ? table : table.tableName;
+    const liveState: Record<string, { allowNull: boolean; primaryKey: boolean }> = {};
+    for (const [column, info] of Object.entries(live)) {
+      liveState[column] = { allowNull: !!info.allowNull, primaryKey: !!info.primaryKey };
+    }
+    const relaxations = selectRelaxations(liveState, this.modelColumns(model));
+    if (relaxations.length === 0) return;
+    if (dialect === 'sqlite') {
+      for (const { column } of relaxations) {
+        if (this.firstTime(`relax-sqlite.${tableName}.${column}`)) {
+          ConduitGrpcSdk.Logger.warn(
+            `Column ${tableName}.${column} is NOT NULL but the schema no longer requires it; SQLite cannot relax it automatically, so inserts that omit it will fail until the table is migrated manually.`,
+          );
+        }
+      }
+      return;
+    }
+    const queryInterface = this.sequelize.getQueryInterface() as any;
+    const quotedTable = (queryInterface as any).queryGenerator.quoteTable(
+      table,
+    ) as string;
+    for (const { column, reason } of relaxations) {
+      const label = `${tableName}.${column}`;
+      try {
+        let sql: string;
+        if (dialect === 'postgres') {
+          sql = buildPostgresAlter(
+            quotedTable,
+            queryInterface.queryGenerator.quoteIdentifier(column),
+            {
+              dropNotNull: true,
+            },
+          );
+        } else {
+          const info = await this.mysqlColumnInfo(tableName, column);
+          if (!info || info.nullable) continue;
+          const built = buildMysqlModify(
+            dialect as 'mysql' | 'mariadb',
+            quotedTable,
+            column,
+            info,
+            { nullable: true },
+            v => this.sequelize.escape(v),
+          );
+          if ('skip' in built) {
+            if (this.firstTime(`relax-skip.${label}`)) {
+              ConduitGrpcSdk.Logger.warn(
+                `Column ${label} is NOT NULL but the schema no longer requires it; not relaxed automatically (${built.skip}).`,
+              );
+            }
+            continue;
+          }
+          sql = built.sql;
+        }
+        await this.sequelize.query(sql);
+        live[column].allowNull = true;
+        if (this.firstTime(`relax.${label}`)) {
+          ConduitGrpcSdk.Logger.log(
+            reason === 'removed'
+              ? `Column ${label} is no longer in the schema: it was kept, NOT NULL was relaxed so inserts keep working, and it can be dropped manually.`
+              : `Column ${label} is no longer required by the schema: NOT NULL was relaxed.`,
+          );
+        }
+      } catch (e) {
+        if (this.firstTime(`relax-fail.${label}`)) {
+          ConduitGrpcSdk.Logger.warn(
+            `Could not relax NOT NULL on ${label}: ${(e as Error).message}`,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Applies VARCHAR(n) -> VARCHAR(m > n) and VARCHAR -> TEXT. Like relaxing NOT NULL
+   * this cannot break an older version that is still running: it only ever writes
+   * values that fit the narrower type. May rebuild the table on MySQL/MariaDB.
+   */
+  private async widenStringColumns(model: ModelStatic<any>, live: Record<string, any>) {
+    const dialect = this.sequelize.getDialect();
+    if (dialect === 'sqlite') return;
+    const table = model.getTableName();
+    const tableName = typeof table === 'string' ? table : table.tableName;
+    const queryInterface = this.sequelize.getQueryInterface() as any;
+    const quotedTable = (queryInterface as any).queryGenerator.quoteTable(
+      table,
+    ) as string;
+    const wanted = this.modelColumns(model);
+    let indexedColumns: Set<string> | undefined;
+    for (const [column, info] of Object.entries(live)) {
+      if (!wanted[column] || wanted[column].primaryKey || info.primaryKey) continue;
+      const target = selectWidening(String(info.type), wanted[column].sqlType);
+      if (!target) continue;
+      const label = `${tableName}.${column}`;
+      try {
+        let sql: string;
+        if (dialect === 'postgres') {
+          sql = buildPostgresAlter(
+            quotedTable,
+            queryInterface.queryGenerator.quoteIdentifier(column),
+            {
+              type: target,
+            },
+          );
+        } else {
+          if (target.kind === 'text') {
+            indexedColumns ??= await this.mysqlIndexedColumns(tableName);
+            if (indexedColumns.has(column)) {
+              if (this.firstTime(`widen-skip.${label}`)) {
+                ConduitGrpcSdk.Logger.warn(
+                  `Column ${label} could be widened to TEXT but is part of an index or foreign key, which TEXT cannot back without a prefix length; migrate it manually if the change is intended.`,
+                );
+              }
+              continue;
+            }
+          }
+          const colInfo = await this.mysqlColumnInfo(tableName, column);
+          if (!colInfo) continue;
+          const built = buildMysqlModify(
+            dialect as 'mysql' | 'mariadb',
+            quotedTable,
+            column,
+            colInfo,
+            { type: target },
+            v => this.sequelize.escape(v),
+          );
+          if ('skip' in built) {
+            if (this.firstTime(`widen-skip.${label}`)) {
+              ConduitGrpcSdk.Logger.warn(
+                `Column ${label} could be widened but was not changed automatically (${built.skip}).`,
+              );
+            }
+            continue;
+          }
+          sql = built.sql;
+        }
+        await this.sequelize.query(sql);
+        const from = info.type;
+        info.type = renderStringType(target);
+        if (this.firstTime(`widen.${label}`)) {
+          ConduitGrpcSdk.Logger.log(
+            `Widened column ${label} from ${from} to ${info.type} to match its schema.`,
+          );
+        }
+      } catch (e) {
+        if (this.firstTime(`widen-fail.${label}`)) {
+          ConduitGrpcSdk.Logger.warn(
+            `Could not widen column ${label}: ${(e as Error).message}`,
+          );
+        }
+      }
+    }
+  }
+
+  private async mysqlIndexedColumns(tableName: string) {
+    const rows = (await this.sequelize.query(
+      `SELECT DISTINCT COLUMN_NAME AS columnName FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :tableName`,
+      { replacements: { tableName }, type: QueryTypes.SELECT },
+    )) as any[];
+    return new Set<string>(rows.map(r => r.columnName));
+  }
+
+  private async ensureUniqueColumns(
+    model: ModelStatic<any>,
+    liveColumns: Record<string, any>,
+  ) {
+    const table = model.getTableName();
+    const tableName = typeof table === 'string' ? table : table.tableName;
+    const dialect = this.sequelize.getDialect();
+    const queryInterface = this.sequelize.getQueryInterface();
+    // Matched by column list, never by name: the constraint may be hand-made, or carry
+    // the name an older version generated.
+    const covered = new Set<string>();
+    for (const index of (await queryInterface.showIndex(table)) as UntypedArray) {
+      const fields = (index.fields ?? []).map((f: any) => f.attribute ?? f);
+      if (index.unique && !index.primary && fields.length === 1) covered.add(fields[0]);
+    }
+    for (const attribute of Object.values(model.getAttributes()) as any[]) {
+      const column = attribute.field;
+      if (attribute.unique !== true || attribute.primaryKey) continue;
+      if (!liveColumns[column] || covered.has(column)) continue;
+      try {
+        await queryInterface.addConstraint(table, {
+          fields: [column],
+          type: 'unique',
+          name: generatedUniqueName(dialect as DedupeDialect, tableName, column),
+        });
+        ConduitGrpcSdk.Logger.log(`Added unique constraint on ${tableName}.${column}`);
+      } catch (e) {
+        const failure = classifyUniqueAddError(e);
+        // Another replica added it first.
+        if (failure === 'exists') continue;
+        if (!this.firstTime(`unique.${tableName}.${column}`)) continue;
+        ConduitGrpcSdk.Logger.warn(
+          failure === 'duplicates'
+            ? `Could not add unique constraint on ${tableName}.${column}: the column holds duplicate values. Remove them to enforce uniqueness.`
+            : `Could not add unique constraint on ${tableName}.${column}: ${(e as Error).message}`,
+        );
+      }
+    }
+  }
+
+  private async warnOnColumnDrift(
+    model: ModelStatic<any>,
+    liveColumns: Record<string, any>,
+  ) {
+    const table = model.getTableName();
+    const tableName = typeof table === 'string' ? table : table.tableName;
+    const live: Record<string, LiveColumn> = {};
+    for (const [column, info] of Object.entries(liveColumns)) {
+      live[column] = {
+        type: String(info.type),
+        allowNull: !!info.allowNull,
+        primaryKey: !!info.primaryKey,
+      };
+    }
+    for (const drift of detectColumnDrift(live, this.modelColumns(model))) {
+      if (!this.firstTime(`drift.${tableName}.${drift.column}.${drift.kind}`)) continue;
       ConduitGrpcSdk.Logger.warn(
-        `Column ${tableName}.${drift.column} differs from its schema definition (${drift.kind}: database has ${drift.database}, schema has ${drift.model}). ` +
-          'Existing columns are not altered on module start; migrate the column manually if the change is intended.',
+        drift.kind === 'extra'
+          ? `Column ${tableName}.${drift.column} (${drift.database}) exists in the database but not in the schema. It is kept: columns are never dropped automatically.`
+          : `Column ${tableName}.${drift.column} differs from its schema definition (${drift.kind}: database has ${drift.database}, schema has ${drift.model}). ` +
+              'Only NOT NULL relaxation and string widening are applied automatically; migrate the column manually if the change is intended.',
       );
     }
   }
@@ -946,7 +1206,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       dialect === 'postgres'
         ? await this.listPostgresUniques(names, sqlSchemaName)
         : await this.listMysqlUniques(names);
-    const redundant = selectRedundantUniques(infos, protectedNames);
+    const redundant = selectRedundantUniques(infos, protectedNames, dialect);
     result.redundant = redundant.map(r => `${r.table}.${r.name}`);
     if (!apply) return result;
     for (const entry of redundant) {
@@ -988,7 +1248,10 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
               EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype IN ('u','p') AND c.conrelid = t.oid) AS "isConstraint",
               EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype = 'f') AS "backsForeignKey",
               ARRAY(SELECT a.attname::text FROM unnest(ix.indkey::int2[]) WITH ORDINALITY k(attnum, ord)
-                    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord) AS "columns"
+                    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord) AS "columns",
+              pg_get_indexdef(i.oid) AS "indexDef",
+              (SELECT bool_or(c.condeferrable) FROM pg_constraint c WHERE c.conindid = i.oid AND c.conrelid = t.oid AND c.contype = 'u') AS "deferrable",
+              (SELECT bool_or(c.condeferred) FROM pg_constraint c WHERE c.conindid = i.oid AND c.conrelid = t.oid AND c.contype = 'u') AS "deferred"
        FROM pg_index ix
        JOIN pg_class i ON i.oid = ix.indexrelid
        JOIN pg_class t ON t.oid = ix.indrelid
@@ -1006,38 +1269,55 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       primary: r.primary,
       isConstraint: r.isConstraint,
       backsForeignKey: r.backsForeignKey,
+      definition: postgresIndexDefinition(r.indexDef, r.deferrable, r.deferred),
     }));
   }
 
   private async listMysqlUniques(tables: string[]): Promise<UniqueIndexInfo[]> {
+    // `SELECT *`: IS_VISIBLE exists on MySQL 8 only, IGNORED on recent MariaDB only.
     const rows = await this.sequelize.query(
-      `SELECT TABLE_NAME AS tableName, INDEX_NAME AS indexName, SEQ_IN_INDEX AS seq,
-              COLUMN_NAME AS columnName, SUB_PART AS subPart
-       FROM information_schema.STATISTICS
+      `SELECT * FROM information_schema.STATISTICS
        WHERE TABLE_SCHEMA = DATABASE() AND NON_UNIQUE = 0 AND TABLE_NAME IN (:tables)
        ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`,
       { replacements: { tables }, type: QueryTypes.SELECT },
     );
-    const byIndex = new Map<string, UniqueIndexInfo & { unusable?: boolean }>();
+    const byIndex = new Map<
+      string,
+      { info: UniqueIndexInfo; rows: MysqlStatisticsRow[]; unusable?: boolean }
+    >();
     for (const r of rows as any[]) {
-      const key = `${r.tableName}/${r.indexName}`;
-      let info = byIndex.get(key);
-      if (!info) {
-        info = {
-          table: r.tableName,
-          name: r.indexName,
-          columns: [],
-          primary: r.indexName === 'PRIMARY',
-          isConstraint: false,
-          backsForeignKey: false,
+      const key = `${r.TABLE_NAME}/${r.INDEX_NAME}`;
+      let entry = byIndex.get(key);
+      if (!entry) {
+        entry = {
+          info: {
+            table: r.TABLE_NAME,
+            name: r.INDEX_NAME,
+            columns: [],
+            primary: r.INDEX_NAME === 'PRIMARY',
+            isConstraint: false,
+            backsForeignKey: false,
+            definition: '',
+          },
+          rows: [],
         };
-        byIndex.set(key, info);
+        byIndex.set(key, entry);
       }
       // Prefix and functional indexes are not comparable by column list.
-      if (r.subPart !== null || r.columnName === null) info.unusable = true;
-      else info.columns.push(r.columnName);
+      if (r.SUB_PART !== null || r.COLUMN_NAME === null) entry.unusable = true;
+      else entry.info.columns.push(r.COLUMN_NAME);
+      entry.rows.push({
+        columnName: r.COLUMN_NAME,
+        collation: r.COLLATION,
+        subPart: r.SUB_PART,
+        indexType: r.INDEX_TYPE,
+        visible: r.IS_VISIBLE,
+        ignored: r.IGNORED,
+      });
     }
-    return [...byIndex.values()].filter(i => !i.unusable);
+    return [...byIndex.values()]
+      .filter(e => !e.unusable)
+      .map(e => ({ ...e.info, definition: mysqlIndexDefinition(e.rows) }));
   }
 
   protected connect() {

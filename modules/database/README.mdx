@@ -49,18 +49,45 @@ since the latter need to go through parsers that are otherwise unnecessary for M
 
 Modules call the database module's `migrate` on every start, and several versions of a
 module can run at once during a rolling update. On PostgreSQL, MySQL and MariaDB this
-sync is therefore **additive**: it adds missing columns, declared indexes and unique
-constraints, and never drops or alters anything. Starting an unchanged schema issues
-no DDL. Removing a column, changing its type, nullability or default has to be done by
-hand (or by a migration); when an existing column no longer matches the schema, the
-module logs a warning naming the table and column, for example:
+sync therefore only applies changes that an older version still running cannot be hurt by.
+Starting an unchanged schema issues no DDL.
+
+**Applied automatically**
+
+- new columns, declared indexes, and unique constraints on existing columns;
+- `NOT NULL` relaxed (never added) on columns whose field was removed from the schema or is
+  no longer `required`/`unique` (primary keys excluded). A column that is no longer in the
+  schema is kept, only its `NOT NULL` is dropped, and the module logs once that it can be
+  dropped manually. Without this, inserts from the new version fail on the old column.
+  SQLite cannot do this and logs a warning instead;
+- strictly widening string changes: `VARCHAR(n)` to `VARCHAR(m)` with `m > n`, and
+  `VARCHAR` to `TEXT` (not on MySQL/MariaDB columns that are part of an index or foreign
+  key, which `TEXT` cannot back without a prefix length; these log a warning).
+
+**Never applied, they log a warning and need a manual migration or a `runMigrations` step**
+
+- dropping a column, table or index;
+- narrowing a type (`TEXT` to `VARCHAR`, shorter `VARCHAR`), any other re-type
+  (for example number to string), adding `NOT NULL`, changing a default;
+- new `NOT NULL` or unique requirements over existing data are not enforced when the data
+  does not satisfy them (duplicates only produce a warning, once per column).
+
+Warnings name the table and column and are logged once per process, for example:
 
 ```
-Column Users.age differs from its schema definition (type: database has INTEGER, schema has VARCHAR(255)). Existing columns are not altered on module start; migrate the column manually if the change is intended.
+Column Users.age differs from its schema definition (type: database has INTEGER, schema has VARCHAR(255)). Only NOT NULL relaxation and string widening are applied automatically; migrate the column manually if the change is intended.
+Column Users.legacy (VARCHAR(255)) exists in the database but not in the schema. It is kept: columns are never dropped automatically.
 ```
 
-Schemas a user edits through the admin API (CMS schemas) are still synced destructively,
-so removing or retyping a field there takes effect, as the edit intends.
+The steps after the additive sync are best effort: if one fails, the module logs a warning
+and keeps starting. Schemas a user edits through the admin API (CMS schemas) are still synced
+destructively, so removing or retyping a field there takes effect, as the edit intends.
+
+**Guidance for module authors.** Make changes in two releases: first stop requiring/using a
+field (this version relaxes `NOT NULL` for you), and drop or retype the column in a later
+release with an explicit migration once no older replica runs. Prefer adding a new field to
+retyping an existing one. When relaxing `required`, the old column stays `NOT NULL`-free
+from then on, even if you require it again later; adding `required` back does not tighten it.
 
 ### Duplicate unique constraints from older versions
 
@@ -68,13 +95,18 @@ Earlier versions added another `UNIQUE` constraint per unique column on every st
 (`<table>_<column>_key1`, `_key2`, ... on PostgreSQL, `<column>_2`, `<column>_3`, ... on
 MySQL/MariaDB). They are harmless to correctness but slow down writes. When such duplicates
 exist the database module logs one warning with their count. Set
-`DB_DEDUPE_UNIQUE_CONSTRAINTS=true` to drop them on the next start: for every table
-of a registered schema, constraints or indexes covering exactly the same ordered columns
-as another one are dropped, keeping the original (un-suffixed) one, and each drop is logged. Primary
-keys, indexes a PostgreSQL foreign key depends on, and indexes declared by name in a
-schema are never dropped, nor is the last unique on a column set. The cleanup runs under
-the startup lock and does nothing when there are no duplicates, so the variable can stay set.
-Edits of CMS schemas through the admin API can still create a new duplicate each time.
+`DB_DEDUPE_UNIQUE_CONSTRAINTS=true` to drop them on the next start. Only names an older
+version generated for that very column are ever dropped (`<table>_<column>_key` and
+`<table>_<column>_key<N>` on PostgreSQL; `<column>` and `<column>_<N>` on MySQL/MariaDB),
+and only when another index on the same table has the same ordered columns **and an identical
+definition** (PostgreSQL: collation, operator class, options, `NULLS NOT DISTINCT`,
+deferrability, `WHERE`; MySQL/MariaDB: column order, prefix length, sort order, visibility).
+The one kept is the PostgreSQL foreign key backing index if any, else the un-suffixed name,
+else the lowest suffix. Hand-named or declared indexes, primary keys and indexes with a
+different definition are never dropped and never counted as duplicates. Each drop is logged.
+The cleanup never prevents the module from starting, runs under the startup lock and does
+nothing when there are no duplicates, so the variable can stay set. Edits of CMS schemas
+through the admin API can still create a new duplicate each time.
 
 ## Replica Set Configuration
 

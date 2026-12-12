@@ -258,12 +258,19 @@ export default class DatabaseModule extends ManagedModule<Config> {
           // start. Dropping constraints is opt-in; without it, only report.
           name: 'dedupe unique constraints',
           run: async () => {
-            const apply = process.env.DB_DEDUPE_UNIQUE_CONSTRAINTS === 'true';
-            const { redundant } = await adapter.dedupeUniqueConstraints(apply);
-            if (!apply && redundant.length > 0) {
+            // Housekeeping only: whatever goes wrong here must not stop the module.
+            try {
+              const apply = process.env.DB_DEDUPE_UNIQUE_CONSTRAINTS === 'true';
+              const { redundant } = await adapter.dedupeUniqueConstraints(apply);
+              if (!apply && redundant.length > 0) {
+                ConduitGrpcSdk.Logger.warn(
+                  `Found ${redundant.length} redundant duplicate unique constraint(s)/index(es) ` +
+                    'left by earlier versions. Set DB_DEDUPE_UNIQUE_CONSTRAINTS=true to drop them on the next start.',
+                );
+              }
+            } catch (e) {
               ConduitGrpcSdk.Logger.warn(
-                `Found ${redundant.length} redundant duplicate unique constraint(s)/index(es) ` +
-                  'left by earlier versions. Set DB_DEDUPE_UNIQUE_CONSTRAINTS=true to drop them on the next start.',
+                `Could not check for duplicate unique constraints: ${(e as Error).message}`,
               );
             }
           },
@@ -332,6 +339,10 @@ export default class DatabaseModule extends ManagedModule<Config> {
 
   async onRegister() {
     this.registerInstanceSyncEvents();
+    // Startup steps are done and calls are accepted: let type registries (router,
+    // core admin) re-read schemas. A rolling update never shows this module as down,
+    // so they cannot rely on seeing it come back up.
+    this.grpcSdk.bus?.publish('database:schemas:ready', '');
     const coreHealth = (await this.grpcSdk.core.check()) as unknown as HealthCheckStatus;
     this.onCoreHealthChange(coreHealth);
     this.grpcSdk.core.watch('');

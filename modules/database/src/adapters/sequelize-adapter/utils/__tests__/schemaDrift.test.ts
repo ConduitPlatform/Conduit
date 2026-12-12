@@ -45,7 +45,7 @@ describe('detectColumnDrift', () => {
     ).toEqual([]);
   });
 
-  it('reports type and nullability drift but ignores missing columns and unknown types', () => {
+  it('reports type and nullability drift but ignores columns the database lacks and unknown types', () => {
     expect(
       detectColumnDrift(
         {
@@ -64,6 +64,34 @@ describe('detectColumnDrift', () => {
     ).toEqual([
       { column: 'age', kind: 'type', database: 'INTEGER', model: 'VARCHAR(255)' },
       { column: 'email', kind: 'nullability', database: 'NOT NULL', model: 'NULL' },
+      { column: 'legacy', kind: 'extra', database: 'TEXT', model: 'not in the schema' },
     ]);
+  });
+
+  it('reports columns that are only in the database as extra', () => {
+    expect(
+      detectColumnDrift(
+        {
+          a: { type: 'TEXT', allowNull: true },
+          gone: { type: 'TEXT', allowNull: false },
+        },
+        { a: { sqlType: 'TEXT', allowNull: true } },
+      ),
+    ).toEqual([
+      { column: 'gone', kind: 'extra', database: 'TEXT', model: 'not in the schema' },
+    ]);
+  });
+
+  it('accepts LONGTEXT for JSON models (MariaDB aliases JSON to LONGTEXT)', () => {
+    const live = { j: { type: 'LONGTEXT', allowNull: true } };
+    expect(detectColumnDrift(live, { j: { sqlType: 'JSON', allowNull: true } })).toEqual(
+      [],
+    );
+    expect(detectColumnDrift(live, { j: { sqlType: 'JSONB', allowNull: true } })).toEqual(
+      [],
+    );
+    expect(
+      detectColumnDrift(live, { j: { sqlType: 'INTEGER', allowNull: true } }),
+    ).toHaveLength(1);
   });
 });
