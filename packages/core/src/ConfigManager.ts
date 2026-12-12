@@ -25,6 +25,7 @@ import { GrpcServer } from '@conduitplatform/module-tools';
 import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
 import { fileURLToPath } from 'node:url';
+import { settleThenThrow } from './utils/settleThenThrow.js';
 
 const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications', 'sms']);
 
@@ -153,17 +154,17 @@ export default class ConfigManager {
       const modelInstance = model.getInstance(this.grpcSdk.database!);
       return this.grpcSdk.database!.createSchemaFromAdapter(modelInstance);
     });
-    await Promise.all(promises);
+    await settleThenThrow(promises);
 
     // Migrate all schemas
     const migrationPromises = Object.values(models).map(model => {
       const modelInstance = model.getInstance(this.grpcSdk.database!);
       return this.grpcSdk.database!.migrate(modelInstance.name);
     });
-    await Promise.all(migrationPromises);
+    await settleThenThrow(migrationPromises);
 
     // Now initialize config storage
-    this._configStorage.onDatabaseAvailable();
+    await this._configStorage.onDatabaseAvailable();
   }
 
   getGrpc(call: GrpcRequest<{ key: string }>, callback: GrpcResponse<{ data: string }>) {

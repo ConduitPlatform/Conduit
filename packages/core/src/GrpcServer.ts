@@ -16,12 +16,11 @@ import CoreConfigSchema from './config/config.js';
 import { ServerWritableStream } from '@grpc/grpc-js';
 import ConfigManager from './ConfigManager.js';
 import { retryUntilSuccess } from './utils/retryUntilSuccess.js';
+import { initializeDatabaseModels } from './utils/initializeDatabaseModels.js';
 import convict from 'convict';
 import { fileURLToPath } from 'node:url';
 
 const CORE_SERVICES = ['Config', 'Admin'];
-/** Failed database model initialization attempts logged as warnings before errors. */
-const DB_INIT_WARN_ATTEMPTS = 5;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -131,23 +130,24 @@ export class GrpcServer {
     this._grpcSdk
       .waitForExistence('database')
       .then(() =>
-        retryUntilSuccess(() => this.configManager.initializeModels(), {
-          onRetry: (attempt, err, delayMs) => {
-            const reason = err instanceof Error ? err.message : String(err);
-            const message = `Database model initialization failed (attempt ${attempt}), retrying in ${delayMs}ms: ${reason}`;
-            // A short outage is expected during startup; past that, a failure that keeps
-            // repeating (such as a broken migration) must stand out in the logs.
-            if (attempt >= DB_INIT_WARN_ATTEMPTS) {
-              ConduitGrpcSdk.Logger.error(message);
-            } else {
-              ConduitGrpcSdk.Logger.warn(message);
-            }
+        initializeDatabaseModels({
+          retry: retryUntilSuccess,
+          initializeModels: () => this.configManager.initializeModels(),
+          onReady: () => this.adminModule.handleDatabase(),
+          logger: ConduitGrpcSdk.Logger,
+          // Skip the rest of the backoff once the database reports serving again.
+          retryNow: retry => {
+            const emitter = this._grpcSdk.config.getModuleWatcher();
+            const listener = (serving: boolean) => {
+              if (serving) retry();
+            };
+            emitter.on('module-connection-update:database', listener);
+            return () => {
+              emitter.removeListener('module-connection-update:database', listener);
+            };
           },
         }),
       )
-      .then(() => {
-        this.adminModule.handleDatabase();
-      })
       .catch(err => {
         ConduitGrpcSdk.Logger.error(err);
       });
