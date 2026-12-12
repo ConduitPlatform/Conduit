@@ -97,7 +97,9 @@ export class ConduitModule<T extends CompatServiceDefinition> {
       'grpc.service_config': JSON.stringify({
         loadBalancingConfig: [{ round_robin: {} }],
       }),
-      // re-resolve DNS entries every 5s so newly added Pods appear quickly (k8s)
+      // minimum interval between DNS re-resolutions. grpc-js only re-resolves when a
+      // connection drops, so new replicas are found after a drop (servers cap the
+      // connection age for that), not on a timer
       'grpc.dns_min_time_between_resolutions_ms': 5000,
       // keepalive pings to detect dead connections (10s idle)
       'grpc.keepalive_time_ms': 10000,
@@ -154,8 +156,11 @@ export class ConduitModule<T extends CompatServiceDefinition> {
   closeConnection() {
     if (!this.channel) return;
     // ConduitGrpcSdk.Logger.warn(`Closing connection for ${this._serviceName}`);
-    this.channel.close();
+    // close() fires the connectivity watcher synchronously: with the field still set,
+    // monitorChannel would see its channel as current and revive it
+    const channel = this.channel;
     this.channel = undefined;
+    channel.close();
   }
 
   check(service: string = '') {

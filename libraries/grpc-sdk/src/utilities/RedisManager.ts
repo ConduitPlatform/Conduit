@@ -1,4 +1,5 @@
 import { Cluster, ClusterOptions, Redis, RedisOptions } from 'ioredis';
+import { getLogger } from './GrpcSdkContext.js';
 
 type RedisClusterDetails = {
   nodes: { host: string; port: number }[];
@@ -8,6 +9,48 @@ type RedisDetails = RedisOptions | RedisClusterDetails;
 
 function isCluster(details: unknown): details is RedisClusterDetails {
   return !!details && Object.prototype.hasOwnProperty.call(details, 'nodes');
+}
+
+/**
+ * A READONLY reply means the connection still points at a master that was demoted
+ * (Sentinel/cluster failover). The socket stays open, so ioredis would never reconnect
+ * by itself. 2 = reconnect and resend the failed command.
+ */
+export function reconnectOnReadonly(err: Error): boolean | 1 | 2 {
+  return err?.message?.includes('READONLY') ? 2 : false;
+}
+
+const outageLogged = new WeakSet<object>();
+
+/** Whether the manager already reports this client's errors (see `silenceClientErrors`). */
+export function hasOutageLogger(client: unknown): boolean {
+  return typeof client === 'object' && client !== null && outageLogged.has(client);
+}
+
+/**
+ * ioredis prints every connection error with console.error, i.e. one line per retry for
+ * as long as Redis is away. Report an outage once through the SDK logger instead and
+ * re-arm when the client is ready again.
+ */
+export function attachOutageLogger(
+  client: Pick<Redis, 'on'> | Pick<Cluster, 'on'>,
+  log: (message: string) => void = m => getLogger().warn(m),
+) {
+  let reported = false;
+  const emitter = client as {
+    on: (event: string, listener: (...args: any[]) => void) => unknown;
+  };
+  emitter.on('error', (err: Error) => {
+    if (reported) return;
+    reported = true;
+    log(
+      `Redis connection error (further errors suppressed until it recovers): ${err?.message}`,
+    );
+  });
+  emitter.on('ready', () => {
+    reported = false;
+  });
+  outageLogged.add(client);
 }
 
 /** Returns a copy of the connection details with `prefix` as the deployment-wide key prefix. */
@@ -86,16 +129,29 @@ export class RedisManager {
     const { keyPrefix: _, ...rest } = options ?? {};
     if (isCluster(this.redisConnection)) {
       const clusterOptions = this.redisConnection.options;
-      return new Cluster(this.redisConnection.nodes, {
+      const redisOptions: RedisOptions = {
+        ...clusterOptions.redisOptions,
+        ...rest,
+        maxRetriesPerRequest: null,
+      };
+      // a function given in the config wins
+      redisOptions.reconnectOnError ??= reconnectOnReadonly;
+      const cluster = new Cluster(this.redisConnection.nodes, {
         ...clusterOptions,
         keyPrefix,
-        redisOptions: {
-          ...clusterOptions.redisOptions,
-          ...rest,
-          maxRetriesPerRequest: null,
-        },
+        redisOptions,
       });
+      attachOutageLogger(cluster);
+      return cluster;
     }
-    return new Redis({ ...this.redisConnection, ...rest, keyPrefix });
+    const standaloneOptions: RedisOptions = {
+      ...this.redisConnection,
+      ...rest,
+      keyPrefix,
+    };
+    standaloneOptions.reconnectOnError ??= reconnectOnReadonly;
+    const client = new Redis(standaloneOptions);
+    attachOutageLogger(client);
+    return client;
   }
 }
