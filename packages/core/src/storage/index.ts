@@ -13,7 +13,7 @@ export class ConfigStorage {
   reconciling: boolean = false;
   private reconcileInterval?: NodeJS.Timeout;
   private resolveDbSync!: () => void;
-  /** Resolves once the initial database -> Redis config sync has succeeded. */
+  /** Resolves once the first database -> Redis config sync attempt has settled. */
   readonly dbSynced: Promise<void> = new Promise(resolve => {
     this.resolveDbSync = resolve;
   });
@@ -28,8 +28,9 @@ export class ConfigStorage {
 
   /**
    * Runs the initial DB -> Redis sync. Rejects when it fails so that the caller can
-   * retry: `dbSynced` stays pending and the reconcile monitor is not started until a
-   * sync has succeeded.
+   * retry, and the reconcile monitor is not started until a sync has succeeded.
+   * `dbSynced` is released either way: waiters must not stall behind a persistently
+   * failing sync, they fall back to reading without it as they always have.
    */
   async onDatabaseAvailable() {
     try {
@@ -37,6 +38,7 @@ export class ConfigStorage {
     } catch (e) {
       this.changeState(false);
       ConduitGrpcSdk.Logger.error('Reconciliation with db failed!');
+      this.resolveDbSync();
       throw e;
     }
     ConduitGrpcSdk.Logger.log('Reconciliation with db successful');
@@ -46,8 +48,9 @@ export class ConfigStorage {
   }
 
   /**
-   * Once the database is up, wait (bounded) for the initial DB -> Redis sync so module
-   * config reads don't observe a Redis that has not been populated from the DB yet
+   * Once the database is up, wait (bounded) for the first DB -> Redis sync attempt to
+   * settle, so module config reads don't observe a Redis that has not been populated
+   * from the DB yet
    * (e.g. a fresh/flushed Redis after an upgrade).
    */
   async waitForDbSync(timeoutMs = 30_000) {

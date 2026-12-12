@@ -62,6 +62,11 @@ export class ConduitModule<T extends CompatServiceDefinition> {
     return !this.channel;
   }
 
+  /** The address the channel is (or will be, once reopened) connected to. */
+  get serviceUrl(): string {
+    return this._serviceUrl;
+  }
+
   get healthCheckWatcher() {
     return this.healthCheckEmitter;
   }
