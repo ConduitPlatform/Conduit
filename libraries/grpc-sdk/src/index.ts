@@ -634,7 +634,7 @@ class ConduitGrpcSdk {
         const emitter = this.config.getModuleWatcher();
         this.lastSearch = Date.now();
         r.forEach(m => {
-          // a client closed because its module is not serving must stay closed
+          // an existing client that was closed because its module is not serving stays closed
           this.createModuleClient(m.moduleName, m.url, m.serving);
           emitter.emit(`module-connection-update:${m.moduleName}`, m.serving);
           if (m.moduleName === 'communications') {

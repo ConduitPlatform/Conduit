@@ -70,15 +70,19 @@ export async function retryUntilSuccess<T>(
       let unsubscribe: (() => void) | undefined;
       try {
         let wakeUp: Promise<void> | undefined;
-        try {
-          wakeUp = retryNow
-            ? new Promise<void>(resolve => {
-                unsubscribe = retryNow(resolve);
-              })
-            : undefined;
-        } catch {
-          // A broken wake-up source must not end the loop; fall back to plain sleep.
-          wakeUp = undefined;
+        if (retryNow) {
+          let wake!: () => void;
+          wakeUp = new Promise<void>(resolve => {
+            wake = resolve;
+          });
+          // Subscribed outside the promise executor: a throw in there would become a
+          // rejection of the race below instead of reaching this catch.
+          try {
+            unsubscribe = retryNow(wake);
+          } catch {
+            // A broken wake-up source must not end the loop; fall back to plain sleep.
+            wakeUp = undefined;
+          }
         }
         await (wakeUp ? Promise.race([sleep(delayMs), wakeUp]) : sleep(delayMs));
       } finally {
