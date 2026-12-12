@@ -56,6 +56,7 @@ async function attempt(
   o: RunStartupStepsOptions,
   runWithLock: RunWithLock,
   attemptNo: number,
+  attemptTimeoutMs: number,
 ): Promise<AttemptResult> {
   let acquired = false;
   let abandoned = false;
@@ -80,7 +81,7 @@ async function attempt(
   const first = await Promise.race([
     acquiredP.then(() => 'acquired' as const),
     settled.then(() => 'settled' as const),
-    o.sleep(o.attemptTimeoutMs).then(() => 'timeout' as const),
+    o.sleep(attemptTimeoutMs).then(() => 'timeout' as const),
   ]);
 
   if (acquired) {
@@ -99,7 +100,7 @@ async function attempt(
   if (first === 'timeout') {
     abandoned = true;
     o.logger.warn(
-      `Attempt ${attemptNo} to acquire the startup lock did not answer within ${o.attemptTimeoutMs}ms (is Redis reachable?)`,
+      `Attempt ${attemptNo} to acquire the startup lock did not answer within ${attemptTimeoutMs}ms (is Redis reachable?)`,
     );
     return 'retry';
   }
@@ -139,9 +140,14 @@ export async function runStartupSteps(o: RunStartupStepsOptions): Promise<void> 
   }
   const deadline = o.now() + o.waitBudgetMs;
   for (let attemptNo = 1; ; attemptNo++) {
-    if ((await attempt(o, runWithLock, attemptNo)) === 'done') return;
+    // Neither an attempt nor the pause between attempts may run past the deadline,
+    // otherwise the unlocked fallback starts later than the documented budget.
+    const attemptTimeout = Math.min(o.attemptTimeoutMs, deadline - o.now());
+    if ((await attempt(o, runWithLock, attemptNo, attemptTimeout)) === 'done') return;
+    const remaining = deadline - o.now();
+    if (remaining <= 0) break;
+    await o.sleep(Math.min(o.retryDelayMs, remaining));
     if (o.now() >= deadline) break;
-    await o.sleep(o.retryDelayMs);
   }
   o.logger.warn(
     `Could not acquire the startup lock within ${o.waitBudgetMs}ms; running startup steps without it (they are idempotent)`,

@@ -35,6 +35,7 @@ import type {
 import { isEqual, isNil } from 'lodash-es';
 import ObjectHash from 'object-hash';
 import { DATABASE_SYSTEM_SCHEMA_NAME_SET } from '../models/systemSchemas.js';
+import { shouldPublishSchema } from '../utils/schemaPublishing.js';
 import { migratingComms } from '../permissions/index.js';
 import { errors } from '../errors.js';
 
@@ -91,8 +92,10 @@ export abstract class DatabaseAdapter<T extends Schema> {
   }
 
   async registerSystemSchema(schema: ConduitSchema, isReplica = false) {
+    // Never published: every instance registers its own system schemas on start, and
+    // a peer of another version must not rebuild its models from this instance's definition.
     // @dirty-type-cast
-    await this.createSchemaFromAdapter(schema, false, false, isReplica);
+    await this.createSchemaFromAdapter(schema, false, false, isReplica, false);
     this._systemSchemas.add(schema.name);
   }
 
@@ -117,12 +120,14 @@ export abstract class DatabaseAdapter<T extends Schema> {
    * @param {boolean} imported Whether schema is an introspected schema
    * @param {boolean} gRPC Merge existing extensions before stitching schema from gRPC
    * @param {boolean} instanceSync Do not republish schema changes for multi-instance sync calls
+   * @param {boolean} publish Set to false to save and sync the schema without notifying peers
    */
   async createSchemaFromAdapter(
     schema: ConduitSchema,
     imported = false,
     gRPC = false,
     instanceSync = false,
+    publish = true,
   ): Promise<Schema> {
     this.models = this.models || {};
     this.assignFields(schema);
@@ -142,7 +147,9 @@ export abstract class DatabaseAdapter<T extends Schema> {
         imported: imported ? 'true' : 'false',
       });
     }
-    if (!instanceSync) this.publishSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
+    if (shouldPublishSchema({ instanceSync, publish })) {
+      this.publishSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
+    }
     return createdSchema;
   }
 
@@ -385,11 +392,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
     });
   }
 
-  /**
-   * @param options.additiveOnly Only add what is missing (SQL: new columns and indexes),
-   * never drop or alter existing columns. Used by startup, which runs on every start.
-   */
-  abstract syncSchema(name: string, options?: { additiveOnly?: boolean }): Promise<void>;
+  abstract syncSchema(name: string): Promise<void>;
 
   fixDatabaseSchemaOwnership(schema: ConduitSchema) {
     const dbSchemas = ['CustomEndpoints', '_PendingSchemas', 'MigratedSchemas', 'Views'];

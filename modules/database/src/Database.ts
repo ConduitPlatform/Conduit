@@ -17,7 +17,11 @@ import { SchemaAdmin } from './admin/schema.admin.js';
 import { CustomEndpointsAdmin } from './admin/customEndpoints/customEndpoints.admin.js';
 import { DatabaseRoutes } from './routes/index.js';
 import * as models from './models/index.js';
-import { DATABASE_SYSTEM_SCHEMAS } from './models/systemSchemas.js';
+import {
+  DATABASE_SYSTEM_SCHEMAS,
+  DATABASE_SYSTEM_SCHEMA_NAME_SET,
+} from './models/systemSchemas.js';
+import { shouldApplyIncomingSchema } from './utils/schemaPublishing.js';
 import {
   ColumnExistenceRequest,
   ColumnExistenceResponse,
@@ -125,7 +129,9 @@ function importErrorText(e: unknown): string {
 // idempotent. TTL is short so a crashed holder frees the lock well inside the wait budget.
 const STARTUP_LOCK = 'startup_sync';
 const STARTUP_LOCK_TTL_MS = 15_000;
-// Kept under the ~60s a container may take to become healthy before the kubelet restarts it.
+// Upper bound for waiting on the lock; once it is spent the steps run without it. With
+// the legacy probes on "" the pod is neither ready nor live until registration, which
+// happens after the steps, so this wait delays readiness.
 const STARTUP_LOCK_WAIT_MS = 45_000;
 const STARTUP_LOCK_ATTEMPT_TIMEOUT_MS = 10_000;
 const STARTUP_LOCK_RETRY_DELAY_MS = 1_000;
@@ -236,15 +242,14 @@ export default class DatabaseModule extends ManagedModule<Config> {
         },
         { name: 'run migrations', run: () => runMigrations(adapter) },
         {
+          // Registering syncs additively on SQL (`sync({ alter: { drop: false } })`), so a
+          // start never drops columns or views another instance may still use. Removing or
+          // retyping a system-schema field therefore has to be an explicit step in
+          // `runMigrations`; the startup sync will not do it.
           name: 'sync system schemas',
           run: async () => {
             for (const model of DATABASE_SYSTEM_SCHEMAS) {
               await adapter.registerSystemSchema(model);
-              if (adapter.getDatabaseType() !== 'MongoDB') {
-                // Additive only: a start must never drop columns (an older or newer
-                // instance may know columns this one does not) and never delete views.
-                await adapter.syncSchema(model.name, { additiveOnly: true });
-              }
             }
           },
         },
@@ -1407,6 +1412,10 @@ export default class DatabaseModule extends ManagedModule<Config> {
   private registerInstanceSyncEvents() {
     this.grpcSdk.bus?.subscribe('database:request:schemas', () => {
       this._activeAdapter.registeredSchemas.forEach(schema => {
+        // System schemas are registered by every replica itself, never shared.
+        if (!shouldApplyIncomingSchema(schema.name, DATABASE_SYSTEM_SCHEMA_NAME_SET)) {
+          return;
+        }
         this._activeAdapter.publishSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
       });
     });
@@ -1414,6 +1423,11 @@ export default class DatabaseModule extends ManagedModule<Config> {
       this.grpcSdk.bus?.subscribe('database:create:schema', async schemaStr => {
         try {
           const syncSchema: ConduitDatabaseSchema = JSON.parse(schemaStr); // @dirty-type-cast
+          if (
+            !shouldApplyIncomingSchema(syncSchema.name, DATABASE_SYSTEM_SCHEMA_NAME_SET)
+          ) {
+            return;
+          }
           delete (syncSchema as any).fieldHash;
           await this._activeAdapter.createSchemaFromAdapter(
             syncSchema,

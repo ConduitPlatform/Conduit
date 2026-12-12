@@ -126,6 +126,20 @@ describe('runStartupSteps', () => {
     expect(h.events.some(e => e.includes('without it'))).toBe(true);
   });
 
+  it.each([
+    ['an attempt', 2500],
+    ['the pause between attempts', 1050],
+  ])('does not overshoot the wait budget through %s', async (_what, budget) => {
+    const h = harness({ waitBudgetMs: budget });
+    let startedAt = -1;
+    h.options.steps[0].run = async () => {
+      startedAt = h.options.now();
+    };
+    h.options.runWithLock = () => new Promise<void>(() => {}); // never answers
+    await runStartupSteps(h.options);
+    expect(startedAt).toBe(budget);
+  });
+
   it('abandons an acquisition that hangs and never runs steps if it later wins', async () => {
     const h = harness({ waitBudgetMs: 1500 });
     const lateRuns: Array<() => Promise<void>> = [];
