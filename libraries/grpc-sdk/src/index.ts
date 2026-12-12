@@ -371,14 +371,14 @@ class ConduitGrpcSdk {
       });
       modules.forEach((m: ModuleListResponse_ModuleResponse) => {
         if (m.moduleName === this.name || !m.serving) return;
-        const alreadyActive = this._modules[m.moduleName]?.active;
+        const existing = this._modules[m.moduleName];
+        // a live client that targets a stale address (module re-registered elsewhere)
+        // is not "active" for our purposes: it has to be moved to the registered one
+        const alreadyActive =
+          existing?.active && existing.serviceUrl === this.resolveModuleUrl(m.url);
         if (alreadyActive && m.moduleName !== 'communications') return;
         if (!alreadyActive) {
-          if (this._availableModules[m.moduleName] && this._modules[m.moduleName]) {
-            this._modules[m.moduleName].openConnection();
-          } else {
-            this.createModuleClient(m.moduleName, m.url);
-          }
+          this.createModuleClient(m.moduleName, m.url);
           emitter.emit(`module-connection-update:${m.moduleName}`, true);
         }
         if (m.moduleName === 'communications') {
@@ -664,12 +664,10 @@ class ConduitGrpcSdk {
     moduleUrl = this.resolveModuleUrl(moduleUrl);
     const existing = this._modules[moduleName];
     if (existing) {
-      if (reopen && (existing.closed || existing.serviceUrl !== moduleUrl)) {
-        // the connection was closed (e.g. service monitor gave up reviving it) or the
-        // module re-registered at a new address; (re)connect to the registered one
+      // the connection was closed (e.g. service monitor gave up reviving it) or the
+      // module re-registered at a new address; (re)connect to the registered one
+      if (existing.reconnectIfStale(moduleUrl, reopen)) {
         ConduitGrpcSdk.Logger.info(`Reopening gRPC client for ${moduleName}`);
-        existing.closeConnection();
-        existing.openConnection(moduleUrl);
       }
       if (moduleName === 'communications') {
         this.createCommunicationsLegacyClients(moduleUrl);
@@ -741,12 +739,15 @@ class ConduitGrpcSdk {
     emitter: ReturnType<Config['getModuleWatcher']>,
     moduleUrl?: string,
   ) {
-    if (serving && moduleUrl) {
-      this.createCommunicationsLegacyClients(this.resolveModuleUrl(moduleUrl));
+    const url = serving && moduleUrl ? this.resolveModuleUrl(moduleUrl) : undefined;
+    if (url) {
+      this.createCommunicationsLegacyClients(url);
     }
     for (const legacyModule of COMMUNICATIONS_LEGACY_MODULES) {
       if (serving) {
-        this._modules[legacyModule]?.openConnection();
+        // follow an address change of the communications module, like its own client
+        if (url) this._modules[legacyModule]?.reconnectIfStale(url);
+        else this._modules[legacyModule]?.openConnection();
       } else {
         this._modules[legacyModule]?.closeConnection();
       }
