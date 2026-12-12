@@ -1,4 +1,5 @@
 import { isNaN } from 'lodash-es';
+import { isDeepStrictEqual } from 'node:util';
 import { status } from '@grpc/grpc-js';
 import {
   ConduitGrpcSdk,
@@ -87,7 +88,9 @@ import {
   storedAfterPatch,
   StoredMiddleware,
   StoredPatchIndex,
+  unregisteredStored,
 } from './middlewarePatch.js';
+import { createSingleFlight } from '../utils/singleFlight.js';
 
 // after routes arrive by bus: the sender's database write has landed by then
 const BUS_APPLY_DELAY_MS = 3000;
@@ -885,6 +888,19 @@ export default class AdminModule {
     // State first: when it fails nothing was patched in memory, so this core never
     // serves a middleware chain the caller was told failed
     await this.updateStateForMiddlewarePatch(middlewares, path, action);
+    if (!persist) {
+      // The chain was built before that await. A refresh may have changed the stored rows
+      // (and re-applied the route in memory) meanwhile: it is built again from what is
+      // held now, so that a middleware removed meanwhile is not put back.
+      middlewares = await this.settleStoredChain(
+        url,
+        routeIndex,
+        path,
+        action,
+        middlewares,
+        moduleUrl!,
+      );
+    }
     this.setGrpcRouteMiddleware(url, routeIndex, middlewares);
     this._router.patchRouteMiddlewares({
       path: path,
@@ -938,6 +954,43 @@ export default class AdminModule {
         `Could not announce the middleware patch of ${action} ${path}: ${(err as Error)?.message}`,
       );
     }
+  }
+
+  /**
+   * The chain of a re-applied route once its state write is done: built again from the
+   * chain and the stored rows held now, and written again while that differs from what
+   * was written. Nothing awaits between its return and the caller setting memory.
+   */
+  private async settleStoredChain(
+    url: string,
+    routeIndex: number,
+    path: string,
+    action: string,
+    written: string[],
+    moduleUrl: string,
+  ) {
+    const key = routeKey(action, path);
+    for (let pass = 0; pass < 3; pass++) {
+      const held = this.getGrpcRoute(url, routeIndex)!.options!.middlewares ?? [];
+      const latest = applyStoredChain(held, this._storedMiddleware?.get(key));
+      if (isDeepStrictEqual(latest, written)) return written;
+      try {
+        // as for the first chain: a middleware that is not registered fails the run
+        this._router.filterMiddlewaresPatch(held, latest, moduleUrl);
+        await this.updateStateForMiddlewarePatch(latest, path, action);
+        written = latest;
+      } catch (err) {
+        await this.updateStateForMiddlewarePatch(held, path, action).catch(() => {});
+        throw err;
+      }
+    }
+    // the rows kept changing under the state writes: the next run settles it
+    await this.updateStateForMiddlewarePatch(
+      this.getGrpcRoute(url, routeIndex)!.options!.middlewares ?? [],
+      path,
+      action,
+    ).catch(() => {});
+    throw new Error(`Stored middleware of ${action} ${path} changed while applying it`);
   }
 
   private async storeMiddlewarePatch(
@@ -1057,7 +1110,15 @@ export default class AdminModule {
    * removed since the previous copy, whether it was applied before or not. Nothing is
    * written or logged when nothing changed.
    */
-  private async refreshStoredMiddleware() {
+  private refreshStoredMiddleware() {
+    return this._refreshFlight();
+  }
+
+  // One read at a time, and a request made during one is answered by a read that starts
+  // after it: reads answering out of order would put an older copy over a newer one.
+  private readonly _refreshFlight = createSingleFlight(() => this.readStoredMiddleware());
+
+  private async readStoredMiddleware() {
     const epoch = this._patchEpoch;
     const rows = await AdminMiddleware.getInstance().findMany({});
     // a patch of this core was written meanwhile: these rows may predate it
@@ -1085,12 +1146,19 @@ export default class AdminModule {
     const path = key.slice(split + 1);
     try {
       const { url, routeIndex } = this.findGrpcRoute(path, action);
+      const isRegistered = (name: string) => this._router.hasMiddleware(name);
       const chain = reappliedChain(
         this.getGrpcRoute(url, routeIndex).options!.middlewares,
         previous,
         next,
-        name => this._router.hasMiddleware(name),
+        isRegistered,
       );
+      // Rows left out for a middleware that is not registered yet are for the apply run;
+      // the registration of that middleware schedules it again.
+      if (unregisteredStored(next, isRegistered).length > 0) {
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(k => k !== url);
+        if (this.databaseHandled) this.scheduleMiddlewareApply();
+      }
       if (!chain) return;
       // memory only: the sender wrote the shared state, and the database rows are the truth
       this.setGrpcRouteMiddleware(url, routeIndex, chain);

@@ -41,6 +41,9 @@ import { AuthorizationDefinitionSync } from '../utils/authorizationDefinitionSyn
 import { migratingComms } from '../permissions/index.js';
 import { errors } from '../errors.js';
 
+// a create or delete queued behind another for one schema name this long is worth a line
+const SCHEMA_LOCK_SLOW_WAIT_MS = 30000;
+
 export abstract class DatabaseAdapter<T extends Schema> {
   registeredSchemas: Map<string, ConduitDatabaseSchema>;
   models: { [name: string]: T } = {};
@@ -65,7 +68,11 @@ export abstract class DatabaseAdapter<T extends Schema> {
   // awaits, so two concurrent calls for one name would both compile it (mongoose throws
   // OverwriteModelError). Serialized per schema name; nothing locked may await another
   // locked call, for any name.
-  private readonly schemaLocks = new KeyedMutex();
+  private readonly schemaLocks = new KeyedMutex({
+    slowWaitMs: SCHEMA_LOCK_SLOW_WAIT_MS,
+    onSlowWait: name =>
+      ConduitGrpcSdk.Logger.warn(`still waiting for schema lock on ${name}`),
+  });
 
   protected constructor() {
     this.registeredSchemas = new Map();
@@ -137,6 +144,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
     instanceSync = false,
     publish = true,
   ): Promise<Schema> {
+    // not async (the lock is what is returned), so a missing schema must still reject
+    if (!schema) return Promise.reject(new TypeError('schema is required'));
     return this.schemaLocks.runExclusive(schema.name, () =>
       this.createSchemaLocked(schema, imported, gRPC, instanceSync, publish),
     );

@@ -662,22 +662,20 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
         throw new ModuleError(errors.SCHEMA_OPERATION_FAILED, e.message);
       });
     }
-    this.models['_DeclaredSchema']
-      .findOne(JSON.stringify({ name: schemaName }))
-      .then(async model => {
-        if (model) {
-          this.models['_DeclaredSchema']
-            .deleteOne(JSON.stringify({ name: schemaName }))
-            .catch((e: Error) => {
-              throw new ModuleError(errors.SCHEMA_OPERATION_FAILED, e.message);
-            });
-          if (!instanceSync) {
-            ConduitGrpcSdk.Metrics?.decrement('registered_schemas_total', 1, {
-              imported: String(!!model.modelOptions.conduit?.imported),
-            });
-          }
-        }
+    // awaited: it is part of the work the schema lock covers, and a failure reaches the caller
+    const declared = await this.models['_DeclaredSchema'].findOne(
+      JSON.stringify({ name: schemaName }),
+    );
+    if (declared) {
+      await this.models['_DeclaredSchema']
+        .deleteOne(JSON.stringify({ name: schemaName }))
+        .catch((e: Error) => {
+          throw new ModuleError(errors.SCHEMA_OPERATION_FAILED, e.message);
+        });
+      ConduitGrpcSdk.Metrics?.decrement('registered_schemas_total', 1, {
+        imported: String(!!declared.modelOptions.conduit?.imported),
       });
+    }
 
     delete this.models[schemaName];
     this.mongoose.connection.deleteModel(schemaName);

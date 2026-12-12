@@ -8,9 +8,15 @@ import {
   planRegistration,
   planTrustedRegistration,
   reappliedChain,
+  sameStoredRows,
+  type StoredMiddleware,
+  type StoredPatchIndex,
+  unregisteredStored,
   storedAfterPatch,
   withStoredPatch,
 } from '../src/admin/middlewarePatch.ts';
+
+import { createSingleFlight } from '../src/utils/singleFlight.ts';
 
 const route = (path: string, middlewares: string[] = [], extra = {}) => ({
   options: { path, action: 'GET', middlewares, ...extra },
@@ -258,8 +264,14 @@ describe('reappliedChain', () => {
       reappliedChain(['a'], undefined, m, () => false),
       null,
     );
-    assert.deepEqual(
+    // still stored, not registered: what is in the chain stays
+    assert.equal(
       reappliedChain(['m', 'a'], m, m, () => false),
+      null,
+    );
+    // the row is gone: cleaned off even though its middleware is not registered
+    assert.deepEqual(
+      reappliedChain(['m', 'a'], m, undefined, () => false),
       ['a'],
     );
   });
@@ -273,5 +285,99 @@ describe('parseMiddlewarePatchedEvent', () => {
     );
     assert.equal(parseMiddlewarePatchedEvent('{"path":"/x"}'), null);
     assert.equal(parseMiddlewarePatchedEvent('nope'), null);
+  });
+});
+
+describe('sameStoredRows and unregisteredStored', () => {
+  it('compares rows regardless of order', () => {
+    assert.equal(
+      sameStoredRows(
+        [row('/x', 'm', 0), row('/x', 'n', 1)],
+        [row('/x', 'n', 1), row('/x', 'm', 0)],
+      ),
+      true,
+    );
+    assert.equal(sameStoredRows([row('/x', 'm', 0)], [row('/x', 'm', 1)]), false);
+    assert.equal(sameStoredRows(undefined, []), true);
+  });
+
+  it('names the stored middlewares that are not registered', () => {
+    assert.deepEqual(
+      unregisteredStored([row('/x', 'm', 0), row('/x', 'q', 1)], name => name === 'm'),
+      ['q'],
+    );
+    assert.deepEqual(
+      unregisteredStored(undefined, () => false),
+      [],
+    );
+  });
+});
+
+describe('reappliedChain with a name that is also in the module chain', () => {
+  it('keeps an own middleware that the previous rows did not inject', () => {
+    // "q" is in the module's own chain and not registered here: the row was never applied
+    const stored = [row('/x', 'q', 0)];
+    assert.equal(
+      reappliedChain(['q', 'a'], stored, stored, name => name !== 'q'),
+      null,
+    );
+  });
+
+  it('still reverts a row that was injected', () => {
+    assert.deepEqual(
+      reappliedChain(['m', 'a'], [row('/x', 'm', 0)], [], name => name === 'm'),
+      ['a'],
+    );
+  });
+});
+
+describe('refreshing the copy through a single flight', () => {
+  // Model of a receiving replica: findMany answers are controlled by the test.
+  function replica(read: () => Promise<StoredMiddleware[]>, registered: Set<string>) {
+    let copy: StoredPatchIndex | null = null;
+    const chains: Record<string, string[]> = { 'GET /x': ['a'], 'GET /y': ['a'] };
+    const refresh = createSingleFlight(async () => {
+      const rows = await read();
+      const previous = copy;
+      const next = indexStoredMiddleware(rows);
+      copy = next;
+      for (const key of changedStoredKeys(previous, next)) {
+        const chain = reappliedChain(chains[key], previous?.get(key), next.get(key), n =>
+          registered.has(n),
+        );
+        if (chain) chains[key] = chain;
+      }
+    });
+    return { chains, refresh };
+  }
+
+  it('a read that answers late can not put an older copy over a newer one', async () => {
+    const afterX = [row('/x', 'm', 0)];
+    const afterY = [row('/x', 'm', 0), row('/y', 'm', 0)];
+    const answers: ((rows: StoredMiddleware[]) => void)[] = [];
+    let reads = 0;
+    const { chains, refresh } = replica(
+      () => {
+        reads++;
+        return new Promise(resolve => answers.push(resolve));
+      },
+      new Set(['a', 'm']),
+    );
+    const initial = refresh(); // first load: nothing is re-applied
+    await new Promise(resolve => setImmediate(resolve));
+    answers[0]([]);
+    await initial;
+    const first = refresh(); // event X
+    await new Promise(resolve => setImmediate(resolve));
+    const second = refresh(); // event Y while the first read is out
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reads, 2);
+    answers[1](afterX);
+    await first;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reads, 3);
+    answers[2](afterY);
+    await second;
+    assert.deepEqual(chains, { 'GET /x': ['m', 'a'], 'GET /y': ['m', 'a'] });
   });
 });

@@ -49,7 +49,11 @@ function fakeAdapter(withLock: boolean) {
     // the pre-fix behaviour
     adapter.schemaLocks = { runExclusive: (_k: string, task: () => unknown) => task() };
   }
-  return { adapter: adapter as DatabaseAdapter<never>, max: () => maxConcurrent };
+  return {
+    adapter: adapter as DatabaseAdapter<never>,
+    max: () => maxConcurrent,
+    compiled,
+  };
 }
 
 const schema = (name: string) => {
@@ -93,6 +97,46 @@ describe('createSchemaFromAdapter concurrency', () => {
     (adapter as any).checkModelOwnership = async () => false;
     await expect(adapter.createSchemaFromAdapter(bad, false, true)).rejects.toBeDefined();
     (adapter as any).checkModelOwnership = async () => true;
+    await expect(
+      adapter.createSchemaFromAdapter(schema('Client'), false, true),
+    ).resolves.toBeDefined();
+  });
+
+  it('rejects, rather than throws, when the schema is missing', async () => {
+    const { adapter } = fakeAdapter(true);
+    let returned: Promise<unknown> | undefined;
+    expect(() => {
+      returned = adapter.createSchemaFromAdapter(undefined as any);
+    }).not.toThrow();
+    await expect(returned).rejects.toBeDefined();
+  });
+
+  it('runs a delete of the same name after the create it raced, and not alongside', async () => {
+    const { adapter, compiled } = fakeAdapter(true);
+    const log: string[] = [];
+    // what an adapter's deleteSchema() does: its work runs inside the schema lock
+    const deleteSchema = (name: string) =>
+      (adapter as any).runSchemaExclusive(name, async () => {
+        log.push('delete start');
+        await delay();
+        delete (adapter as any).models[name];
+        compiled.delete(name); // mongoose.connection.deleteModel
+        (adapter as any).registeredSchemas.delete(name);
+        log.push('delete end');
+      });
+    const create = adapter
+      .createSchemaFromAdapter(schema('Client'), false, true)
+      .then(() => log.push('create done'));
+    const del = deleteSchema('Client');
+    const other = (adapter as any).runSchemaExclusive('Other', async () => {
+      log.push('other');
+    });
+    await Promise.all([create, del, other]);
+    expect(log.indexOf('create done')).toBeLessThan(log.indexOf('delete start'));
+    expect((adapter as any).models.Client).toBeUndefined();
+    // a different name is not held back by it
+    expect(log.indexOf('other')).toBeLessThan(log.indexOf('create done'));
+    // and a create after the delete compiles again
     await expect(
       adapter.createSchemaFromAdapter(schema('Client'), false, true),
     ).resolves.toBeDefined();

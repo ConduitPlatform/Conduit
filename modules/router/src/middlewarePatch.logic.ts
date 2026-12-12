@@ -196,6 +196,22 @@ function rowsSignature(rows: readonly StoredMiddleware[] | undefined) {
     .join('|');
 }
 
+/** Whether two copies of a route's stored rows hold the same middlewares and positions. */
+export function sameStoredRows(
+  a: readonly StoredMiddleware[] | undefined,
+  b: readonly StoredMiddleware[] | undefined,
+) {
+  return rowsSignature(a) === rowsSignature(b);
+}
+
+/** Names of stored middlewares that are not registered (yet): the ones a reapply leaves out. */
+export function unregisteredStored(
+  rows: readonly Pick<StoredMiddleware, 'middleware'>[] | undefined,
+  isRegistered: (name: string) => boolean,
+): string[] {
+  return (rows ?? []).map(row => row.middleware).filter(name => !isRegistered(name));
+}
+
 /**
  * Route keys whose stored rows differ between two copies: added, changed or removed.
  * Without a previous copy (first load) nothing is reported; the apply run covers that.
@@ -206,9 +222,7 @@ export function changedStoredKeys(
 ): string[] {
   if (!previous) return [];
   const keys = new Set([...previous.keys(), ...next.keys()]);
-  return [...keys].filter(
-    key => rowsSignature(previous.get(key)) !== rowsSignature(next.get(key)),
-  );
+  return [...keys].filter(key => !sameStoredRows(previous.get(key), next.get(key)));
 }
 
 /**
@@ -224,7 +238,21 @@ export function reappliedChain(
   next: readonly StoredMiddleware[] | undefined,
   isRegistered?: (name: string) => boolean,
 ): string[] | null {
-  const patched = new Set((previous ?? []).map(row => row.middleware));
+  // A row that is still stored but not registered here was left out, so a same-named
+  // middleware in the chain is not what that row put there (the module's own): it is
+  // kept. A row that is gone is subtracted whether registered or not, so that
+  // a middleware whose module went away is cleaned off the route.
+  const stillStored = new Set((next ?? []).map(row => row.middleware));
+  const patched = new Set(
+    (previous ?? [])
+      .filter(
+        row =>
+          !isRegistered ||
+          isRegistered(row.middleware) ||
+          !stillStored.has(row.middleware),
+      )
+      .map(row => row.middleware),
+  );
   const base = (current ?? []).filter(name => !patched.has(name));
   const usable = (next ?? []).filter(
     row => !isRegistered || isRegistered(row.middleware),

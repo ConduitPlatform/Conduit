@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { KeyedMutex } from '../keyedMutex.js';
 
 function deferred<T = void>() {
@@ -104,5 +104,83 @@ describe('KeyedMutex', () => {
     await first;
     expect(await second).toBe('second');
     expect(mutex.size).toBe(0);
+  });
+});
+
+describe('KeyedMutex slow wait hook', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+
+  it('reports a waiter queued past the limit once, and keeps the lock', async () => {
+    jest.useFakeTimers();
+    const slow: string[] = [];
+    const mutex = new KeyedMutex({
+      slowWaitMs: 30000,
+      onSlowWait: key => slow.push(key),
+    });
+    const gate = deferred();
+    const ran: string[] = [];
+    const first = mutex.runExclusive('A', async () => {
+      ran.push('first');
+      await gate.promise;
+    });
+    const second = mutex.runExclusive('A', async () => {
+      ran.push('second');
+    });
+    await flush();
+    jest.advanceTimersByTime(29999);
+    expect(slow).toEqual([]);
+    jest.advanceTimersByTime(1);
+    expect(slow).toEqual(['A']);
+    jest.advanceTimersByTime(120000);
+    expect(slow).toEqual(['A']);
+    // no timeout: the second one still has not run, and runs once the first is done
+    expect(ran).toEqual(['first']);
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(ran).toEqual(['first', 'second']);
+    expect(mutex.size).toBe(0);
+  });
+
+  it('does not report the holder, a waiter that got the lock in time, or other keys', async () => {
+    jest.useFakeTimers();
+    const slow: string[] = [];
+    const mutex = new KeyedMutex({
+      slowWaitMs: 30000,
+      onSlowWait: key => slow.push(key),
+    });
+    const gate = deferred();
+    const first = mutex.runExclusive('A', () => gate.promise);
+    const second = mutex.runExclusive('A', async () => undefined);
+    const other = mutex.runExclusive('B', () => gate.promise);
+    await flush();
+    jest.advanceTimersByTime(10000);
+    gate.resolve();
+    await Promise.all([first, second, other]);
+    jest.advanceTimersByTime(60000);
+    expect(slow).toEqual([]);
+  });
+
+  it('a throwing hook does not break the waiter', async () => {
+    jest.useFakeTimers();
+    const mutex = new KeyedMutex({
+      slowWaitMs: 1000,
+      onSlowWait: () => {
+        throw new Error('hook');
+      },
+    });
+    const gate = deferred();
+    const first = mutex.runExclusive('A', () => gate.promise);
+    const second = mutex.runExclusive('A', async () => 'ok');
+    await flush();
+    jest.advanceTimersByTime(5000);
+    gate.resolve();
+    await first;
+    await expect(second).resolves.toBe('ok');
   });
 });
