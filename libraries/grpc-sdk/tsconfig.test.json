@@ -22,6 +22,8 @@
     "src/utilities/singleFlight.test.ts",
     "src/utilities/peerAvailability.ts",
     "src/utilities/peerAvailability.test.ts",
+    "src/utilities/peerWait.ts",
+    "src/utilities/peerWait.test.ts",
     "src/utilities/RedisManager.ts",
     "src/utilities/RedisManager.test.ts",
     "src/utilities/EventBus.ts",

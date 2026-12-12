@@ -3,6 +3,7 @@ import {
   ConduitModel,
   ConduitModelField,
 } from '@conduitplatform/grpc-sdk';
+import { createRiseDetector, SchemaRefresher } from '../utils/schemaRefresh.js';
 
 type TransportUpdateHandler = (typeName: string, typeFields: ConduitModel) => void;
 
@@ -16,6 +17,19 @@ export class TypeRegistry {
     new Map();
   private readonly requestedTypes: Set<string> = new Set();
   private dbAvailable = false;
+  // The database no longer publishes its system schemas on the bus, so a database
+  // upgrade is only noticed by the database coming back up (see waitForDatabase)
+  private readonly refresher = new SchemaRefresher({
+    refresh: () => this.fetchSchemas(),
+    onError: (error, attempt, final) =>
+      ConduitGrpcSdk.Logger.error(
+        `TypeRegistry: refreshing schema types failed (attempt ${attempt}${
+          final ? ', giving up' : ''
+        }): ${(error as Error)?.message ?? error}`,
+      ),
+    debounceMs: 2000,
+    retryDelaysMs: [1000, 3000],
+  });
 
   private constructor(private readonly grpcSdk: ConduitGrpcSdk) {
     this.waitForDatabase().then();
@@ -49,7 +63,22 @@ export class TypeRegistry {
         .catch(error => {
           ConduitGrpcSdk.Logger.error(error);
         });
+      // a database restart (or upgrade) may have changed schemas without telling us
+      const rose = createRiseDetector();
+      this.grpcSdk.watchPeer(
+        'database',
+        serving => {
+          if (rose(serving)) this.refresher.trigger();
+        },
+        { edge: 'both', syncInitialState: false },
+      );
     });
+  }
+
+  private async fetchSchemas() {
+    const schemas = await this.grpcSdk.database!.getSchemas();
+    // a changed hash updates the type and notifies the transports; unchanged ones are skipped
+    schemas.forEach(schema => this.setType(schema.name, schema.fields, schema.fieldHash));
   }
 
   setType(schemaName: string, schemaFields: ConduitModel, fieldHash: string) {
@@ -93,8 +122,8 @@ export class TypeRegistry {
       const targetObject: ConduitModelField | null = Array.isArray(schemaFields[field])
         ? (schemaFields[field] as ConduitModelField[])[0]
         : typeof schemaFields[field] === 'object'
-        ? (schemaFields[field] as ConduitModelField)
-        : null;
+          ? (schemaFields[field] as ConduitModelField)
+          : null;
       if (!targetObject) return;
       if (targetObject.select !== false) {
         this.removeHiddenFields(targetObject as ConduitModel);

@@ -26,8 +26,14 @@ function create(self = 'me') {
     getModuleWatcher: () => emitter,
     moduleList: async () => listed,
   };
+  // peers in these tests have no server: their own health answer is injected
+  const peer = { result: 'serving' as string, asked: 0 };
+  (sdk as any).checkPeerDirectly = async () => {
+    peer.asked++;
+    return peer.result;
+  };
   sdks.push(sdk);
-  return { sdk, emitter, listed };
+  return { sdk, emitter, listed, peer };
 }
 
 afterEach(() => {
@@ -165,32 +171,64 @@ describe('module list handler', () => {
 });
 
 describe('peer waiting', () => {
-  it('onceModuleUp fires once, also when the module is already up', () => {
+  it('onceModuleUp fires once, also when the module is already up', async () => {
     const { sdk, emitter } = create();
     sdk.updateModuleHealth('chat', true);
     sdk.createModuleClient('chat', 'localhost:2');
     let calls = 0;
     sdk.onceModuleUp('chat', () => calls++);
     sdk.updateModuleHealth('chat', true);
+    await tick();
     assert.equal(calls, 1);
 
     sdk.updateModuleHealth('chat', false);
     let later = 0;
     sdk.onceModuleUp('chat', () => later++);
     sdk.updateModuleHealth('chat', false); // a down event does not use it up
+    await tick();
     assert.equal(later, 0);
     sdk.updateModuleHealth('chat', true);
     sdk.updateModuleHealth('chat', true);
+    await tick();
     assert.equal(later, 1);
     assert.equal(emitter.listenerCount('module-connection-update:chat'), 0);
   });
 
-  it('onceModuleUp can be cancelled', () => {
+  it('onceModuleUp can be cancelled', async () => {
     const { sdk, emitter } = create();
     const cancel = sdk.onceModuleUp('chat', () => assert.fail('cancelled'));
     cancel();
     sdk.updateModuleHealth('chat', true);
+    await tick();
     assert.equal(emitter.listenerCount('module-connection-update:chat'), 0);
+  });
+
+  it('awaitPeer waits for the peer itself, not only core flag', async () => {
+    const { sdk, emitter, peer } = create();
+    sdk.createModuleClient('chat', 'localhost:2');
+    sdk.updateModuleHealth('chat', true);
+    peer.result = 'unreachable'; // core still lists it, it is restarting
+    let done = false;
+    const wait = sdk.awaitPeer('chat').then(() => (done = true));
+    await tick(30);
+    assert.equal(done, false);
+    assert.ok(peer.asked >= 1);
+    peer.result = 'serving';
+    sdk.updateModuleHealth('chat', true); // a repeated report re-checks right away
+    await wait;
+    assert.equal(emitter.listenerCount('module-connection-update:chat'), 0);
+  });
+
+  it('awaitPeer with a timeout rejects while the peer does not answer, leaving nothing behind', async () => {
+    const { sdk, emitter, peer } = create();
+    sdk.createModuleClient('chat', 'localhost:2');
+    sdk.updateModuleHealth('chat', true);
+    peer.result = 'not-serving';
+    await assert.rejects(sdk.awaitPeer('chat', { timeoutMs: 30 }), /timed out/);
+    assert.equal(emitter.listenerCount('module-connection-update:chat'), 0);
+    const asked = peer.asked;
+    await tick(30);
+    assert.equal(peer.asked, asked); // the cancelled wait stopped asking
   });
 
   it('awaitPeer with a timeout leaves no listener behind', async () => {

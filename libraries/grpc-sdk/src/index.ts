@@ -47,6 +47,7 @@ import {
 } from './types/index.js';
 import { refreshGrpcToken, signGrpcToken } from './utilities/grpcToken.js';
 import { Backoff, LogThrottle } from './utilities/backoff.js';
+import { type PeerCheckResult, waitForServingPeer } from './utilities/peerWait.js';
 import { SingleFlight } from './utilities/singleFlight.js';
 import { isPeerAvailable, planModuleListUpdate } from './utilities/peerAvailability.js';
 import { ClusterOptions, RedisOptions } from 'ioredis';
@@ -60,6 +61,10 @@ import {
 
 type UrlRemap = { [url: string]: string };
 
+// waiting for a peer re-asks it at these intervals (reset when core reports a change)
+const PEER_RECHECK_INITIAL_MS = 500;
+const PEER_RECHECK_MAX_MS = 2000;
+const PEER_CHECK_TIMEOUT_MS = 2500;
 const COMMUNICATIONS_LEGACY_MODULES = ['email', 'sms', 'pushNotifications'] as const;
 
 class ConduitGrpcSdk {
@@ -526,7 +531,8 @@ class ConduitGrpcSdk {
 
   async awaitPeer(moduleName: string, options?: AwaitPeerOptions): Promise<void> {
     const onlyIfServing = options?.onlyIfServing ?? true;
-    if (this.peerReady(moduleName, onlyIfServing)) return;
+    // waiting for a serving peer always asks the peer itself, even when core's flag is up
+    if (!onlyIfServing && this.peerReady(moduleName, onlyIfServing)) return;
     if (options?.timeoutMs != null) {
       const timeoutMs = options.timeoutMs;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -918,18 +924,32 @@ class ConduitGrpcSdk {
     return !!client && !client.closed;
   }
 
-  /** Resolves once the peer is ready, or on the next matching event. */
+  /**
+   * Resolves once the peer is ready. For a serving peer that means core's flag AND the
+   * peer's own health check (see waitForServingPeer); otherwise the client exists.
+   */
   private listenForPeer(moduleName: string, onlyIfServing: boolean) {
+    const emitter = this.config.getModuleWatcher();
+    const event = `module-connection-update:${moduleName}`;
+    if (onlyIfServing) {
+      const backoff = new Backoff(PEER_RECHECK_INITIAL_MS, PEER_RECHECK_MAX_MS);
+      return waitForServingPeer({
+        flagUp: () => this.isAvailable(moduleName),
+        onFlagChange: listener => {
+          emitter.on(event, listener);
+          return () => emitter.removeListener(event, listener);
+        },
+        check: signal => this.checkPeerDirectly(moduleName, signal),
+        nextDelayMs: () => backoff.next(),
+        resetDelay: () => backoff.reset(),
+      });
+    }
     if (this.peerReady(moduleName, onlyIfServing)) {
       return { promise: Promise.resolve(true), cancel: () => {} };
     }
-    const emitter = this.config.getModuleWatcher();
-    const event = `module-connection-update:${moduleName}`;
-    const listener = (serving: boolean) => {
-      if (!onlyIfServing || serving) {
-        emitter.removeListener(event, listener);
-        resolve(true);
-      }
+    const listener = () => {
+      emitter.removeListener(event, listener);
+      resolve(true);
     };
     let resolve!: (value: boolean) => void;
     const promise = new Promise<boolean>(r => {
@@ -937,6 +957,33 @@ class ConduitGrpcSdk {
     });
     emitter.on(event, listener);
     return { promise, cancel: () => emitter.removeListener(event, listener) };
+  }
+
+  /**
+   * Asks the peer itself (health service ""), over the peer's own client. "" is the
+   * module's functional state, the same thing core polls: UNKNOWN until it has
+   * registered, NOT_SERVING while inactive. A peer that answers UNAVAILABLE is
+   * starting or restarting.
+   */
+  private async checkPeerDirectly(
+    moduleName: string,
+    signal: AbortSignal,
+  ): Promise<PeerCheckResult> {
+    const healthClient = this._modules[moduleName]?.healthClient;
+    if (!healthClient) return 'unreachable';
+    try {
+      const res = await healthClient.check(
+        { service: '' },
+        { signal: AbortSignal.any([signal, AbortSignal.timeout(PEER_CHECK_TIMEOUT_MS)]) },
+      );
+      return res.status === HealthCheckResponse_ServingStatus.SERVING
+        ? 'serving'
+        : 'not-serving';
+    } catch (err) {
+      return (err as { code?: number })?.code === status.UNIMPLEMENTED
+        ? 'unimplemented'
+        : 'unreachable';
+    }
   }
 
   async waitForExistence(moduleName: string, onlyIfServing: boolean = true) {
@@ -947,21 +994,9 @@ class ConduitGrpcSdk {
    * @returns a function that cancels the wait
    */
   onceModuleUp(moduleName: string, callback: () => void): () => void {
-    if (this.isAvailable(moduleName)) {
-      callback();
-      return () => {};
-    }
-    const emitter = this.config.getModuleWatcher();
-    const event = `module-connection-update:${moduleName}`;
-    const listener = (serving: boolean) => {
-      if (!serving) return;
-      emitter.removeListener(event, listener);
-      callback();
-    };
-    emitter.on(event, listener);
-    return () => {
-      emitter.removeListener(event, listener);
-    };
+    const wait = this.listenForPeer(moduleName, true);
+    wait.promise.then(() => callback()).catch(err => ConduitGrpcSdk.Logger.error(err));
+    return wait.cancel;
   }
 
   onceModuleDown(moduleName: string, callback: () => void) {
