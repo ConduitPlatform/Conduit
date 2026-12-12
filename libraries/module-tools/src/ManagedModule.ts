@@ -24,6 +24,10 @@ import {
   registrationRetryDelayMs,
 } from './utilities/registrationRetry.js';
 import { createReplayScheduler } from './utilities/replayScheduler.js';
+import {
+  createRouterStartedHandler,
+  ROUTER_STARTED_CHANNEL,
+} from './utilities/routerStarted.js';
 import { waitWithPeriodicWarning } from './utilities/periodicWarning.js';
 import { createShutdownController } from './utilities/shutdownSequence.js';
 import { parseNonNegativeIntEnv } from './utilities/envNumbers.js';
@@ -38,6 +42,9 @@ const PEER_WAIT_WARN_INTERVAL_MS = 30_000;
 // (the SDK also re-registers after every harmless stream recycle, about every 5 minutes).
 const REPLAY_QUIET_MS = 2_000;
 const REPLAY_MIN_INTERVAL_MS = 15_000;
+// the replicas of a module all notice the same core rollout: spread their announcements
+const REPLAY_JITTER_MS = 2_000;
+const ROUTER_STARTED_SUBSCRIBER = 'module-tools:router-started-replay';
 
 export abstract class ManagedModule<T> extends ConduitServiceModule {
   readonly config?: convict.Config<T>;
@@ -170,6 +177,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
         now: () => Date.now(),
         shouldStop: () => this.shuttingDown,
         quietMs: REPLAY_QUIET_MS,
+        jitterMs: () => Math.floor(Math.random() * REPLAY_JITTER_MS),
         minIntervalMs: REPLAY_MIN_INTERVAL_MS,
         retryDelayMs: registrationRetryDelayMs,
         onError: err =>
@@ -193,14 +201,14 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     // absent on older SDK versions
     const sdk = this.grpcSdk as {
       onReRegistered?: (
-        listener: (info: { quietRecycle: boolean }) => void,
+        listener: (info: { replayNeeded?: boolean }) => void,
       ) => () => void;
     };
     const disposers: (() => void)[] = [];
     const offReRegistered = sdk.onReRegistered?.(info => {
-      // core answered again within moments of a routine connection recycle: it did not
-      // restart, so it lost nothing
-      if (!info.quietRecycle) coreReplay.trigger();
+      // false: the core that answered is one this process already announced itself to.
+      // Absent on older SDK versions, which tell nothing: announce.
+      if (info.replayNeeded !== false) coreReplay.trigger();
     });
     if (offReRegistered) disposers.push(offReRegistered);
     if (this.name !== 'router') {
@@ -216,6 +224,23 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
           { edge: 'rising', syncInitialState: false },
         ),
       );
+    }
+    // The router also says so itself when it is ready for registrations; the rising edge
+    // above only sees it when the module's health check observed the router down in
+    // between, which a fast restart or a replica takeover does not show.
+    const bus = this.grpcSdk.bus;
+    if (bus && this.name !== 'router') {
+      bus.subscribe(
+        ROUTER_STARTED_CHANNEL,
+        createRouterStartedHandler({
+          isRouter: false,
+          isShuttingDown: () => this.shuttingDown,
+          hasClientRoutes: () => RoutingManager.hasRegistered('client'),
+          trigger: () => routerReplay.trigger(),
+        }),
+        ROUTER_STARTED_SUBSCRIBER,
+      );
+      disposers.push(() => this.grpcSdk.bus?.unsubscribe(ROUTER_STARTED_SUBSCRIBER));
     }
     this._disposeReRegistered = () => {
       for (const d of disposers) d();

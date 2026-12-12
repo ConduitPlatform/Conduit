@@ -13,6 +13,11 @@ export interface ReplaySchedulerDeps {
   quietMs: number;
   minIntervalMs: number;
   retryDelayMs: (failedAttempts: number) => number;
+  /**
+   * Extra delay (0..n ms) added to each pass's wait, so the replicas of a module that
+   * all noticed the same core rollout do not announce at the same instant.
+   */
+  jitterMs?: () => number;
   /** the first failure of a pass; later retries of it are silent */
   onError?: (err: unknown) => void;
   /** a pass succeeded after failing */
@@ -41,7 +46,8 @@ export function createReplayScheduler(deps: ReplaySchedulerDeps): ReplaySchedule
     try {
       while (pending && !stopped()) {
         await deps.sleep(
-          Math.max(deps.quietMs, lastStart + deps.minIntervalMs - deps.now()),
+          Math.max(deps.quietMs, lastStart + deps.minIntervalMs - deps.now()) +
+            (deps.jitterMs?.() ?? 0),
         );
         if (stopped()) return;
         pending = false;

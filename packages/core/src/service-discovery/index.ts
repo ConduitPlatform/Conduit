@@ -12,6 +12,7 @@ import { ServerWritableStream } from '@grpc/grpc-js';
 import { grpcCallbackError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { EventEmitter } from 'events';
+import { randomUUID } from 'node:crypto';
 import { ServiceRegistry } from './ServiceRegistry.js';
 import { ServiceMonitor } from './ServiceMonitor.js';
 import { isEmpty } from 'lodash-es';
@@ -25,6 +26,10 @@ import { subscribeBounded } from '../utils/boundedSubscribe.js';
 import { applySyncWrites, reconcileActions } from '../utils/stateReconcile.js';
 import { createOpenStreams } from '../utils/openStreams.js';
 import { readMonitorConfig } from '../utils/moduleHealthState.js';
+
+// Modules compare it across registrations to tell a restarted or replaced core (which may
+// have lost what they announced) from one they already know.
+const CORE_INSTANCE_ID = randomUUID();
 
 /*
  * - Multi-instance services are not handled individually (LoadBalancer)
@@ -411,7 +416,10 @@ export class ServiceDiscovery {
     this._serviceMonitor.reportModule('register', moduleName, moduleUrl, healthStatus);
   }
 
-  async registerModule(call: any, callback: GrpcResponse<{ result: boolean }>) {
+  async registerModule(
+    call: any,
+    callback: GrpcResponse<{ result: boolean; coreInstanceId: string }>,
+  ) {
     if (!callerOwnsModule(call, call.request.moduleName)) {
       callback(grpcCallbackError(errors.MODULE_NAME_MISMATCH));
       return;
@@ -432,7 +440,7 @@ export class ServiceDiscovery {
       call.request.url,
       call.request.healthStatus,
     );
-    callback(null, { result: true });
+    callback(null, { result: true, coreInstanceId: CORE_INSTANCE_ID });
   }
 
   moduleExists(

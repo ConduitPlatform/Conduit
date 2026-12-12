@@ -40,6 +40,33 @@ describe('createFirstSyncState', () => {
     state.completeFirstSync();
     assert.equal(state.repairAllowed(true), true);
   });
+
+  it('allows a memory-only repair once the wait for the first sync timed out', () => {
+    const state = createFirstSyncState();
+    assert.equal(state.repairAllowed(true, false), false);
+    assert.equal(state.repairAllowed(true, true), true);
+    assert.equal(state.firstSyncDone, false);
+  });
+
+  it('marks a config restored from memory before the sync provisional, not one from the database', () => {
+    const state = createFirstSyncState();
+    state.repairedWithoutSync('chat', 'memory');
+    state.repairedWithoutSync('sms', 'database');
+    assert.deepEqual([...state.snapshot()], ['chat']);
+    // the database wins it when the sync finally runs
+    assert.equal(
+      decideFirstSyncCopy({
+        dbVersion: 1,
+        redisConfig: { a: 1 },
+        redisVersion: 9,
+        provisional: state.snapshot().has('chat'),
+      }),
+      'database',
+    );
+    state.completeFirstSync();
+    state.repairedWithoutSync('storage', 'memory');
+    assert.deepEqual([...state.snapshot()], ['chat']);
+  });
 });
 
 describe('decideFirstSyncCopy', () => {

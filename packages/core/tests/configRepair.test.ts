@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   createLastKnownConfigs,
+  decideReconcileWrite,
+  readConfigWithVersion,
   parseVersionKey,
   pickRepairSource,
   planConfigRepair,
@@ -499,5 +501,91 @@ describe('RAISE_VERSION_SCRIPT', () => {
   it('is a single-key compare-and-set', () => {
     assert.match(RAISE_VERSION_SCRIPT, /KEYS\[1\]/);
     assert.match(RAISE_VERSION_SCRIPT, /ARGV\[1\]/);
+  });
+});
+
+describe('readConfigWithVersion', () => {
+  it('reads content and version with one MGET when there is a dedicated client', async () => {
+    const calls: string[][] = [];
+    const result = await readConfigWithVersion(
+      {
+        mget: async (...keys) => {
+          calls.push(keys);
+          return ['{"a":1}', '4'];
+        },
+        getKey: async () => assert.fail('no separate reads'),
+      },
+      'moduleConfigs.chat',
+      'moduleConfigs.chat:version',
+    );
+    assert.deepEqual(calls, [['moduleConfigs.chat', 'moduleConfigs.chat:version']]);
+    assert.deepEqual(result, { config: '{"a":1}', version: '4' });
+  });
+
+  it('reports missing keys as null, and falls back to two reads without a client', async () => {
+    assert.deepEqual(
+      await readConfigWithVersion(
+        { mget: async () => [null, null], getKey: async () => null },
+        'c',
+        'v',
+      ),
+      { config: null, version: null },
+    );
+    const store: Record<string, string> = { c: 'x', v: '2' };
+    assert.deepEqual(
+      await readConfigWithVersion({ getKey: async key => store[key] ?? null }, 'c', 'v'),
+      { config: 'x', version: '2' },
+    );
+  });
+});
+
+describe('decideReconcileWrite', () => {
+  it('writes normal changes whatever the document holds', () => {
+    assert.equal(
+      decideReconcileWrite({ provisional: false, version: 1, dbVersion: 5 }),
+      'write',
+    );
+  });
+  it('adopts a document that is as new or newer than a provisional write', () => {
+    assert.equal(
+      decideReconcileWrite({ provisional: true, version: 1, dbVersion: 5 }),
+      'adopt-database',
+    );
+    assert.equal(
+      decideReconcileWrite({ provisional: true, version: 5, dbVersion: 5 }),
+      'adopt-database',
+    );
+  });
+  it('writes a provisional config that is newer, or when there is no document', () => {
+    assert.equal(
+      decideReconcileWrite({ provisional: true, version: 6, dbVersion: 5 }),
+      'write',
+    );
+    assert.equal(
+      decideReconcileWrite({ provisional: true, version: 1, dbVersion: undefined }),
+      'write',
+    );
+  });
+});
+
+describe('runConfigRepair onRestored', () => {
+  it('reports the source of each restored config', async () => {
+    const restored: string[] = [];
+    const store: RepairStore = {
+      setConfigIfAbsent: async () => true,
+      raiseVersion: async () => {},
+    };
+    const lastKnown = createLastKnownConfigs();
+    lastKnown.remember('chat', cfg({ a: 1 }), 3);
+    await runConfigRepair({
+      names: ['chat'],
+      readRedis: async () => ({ config: null, version: null }),
+      lastKnown,
+      readMirror: async () => new Map(),
+      store,
+      onRestored: (name, source) => restored.push(`${name}:${source}`),
+      onRestoredDiffers: () => {},
+    });
+    assert.deepEqual(restored, ['chat:memory']);
   });
 });

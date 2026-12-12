@@ -417,8 +417,8 @@ class ConduitGrpcSdk {
    * `listener` runs each time core accepted a repeated registration of this module
    * (after the connection to core was re-established, or core answered NOT_FOUND to a
    * health probe), i.e. when core may have lost what the module announced at startup.
-   * `quietRecycle` marks the one that follows the periodic, expected recycle of the
-   * connection (about every 5 minutes): core did not restart, so replaying is optional.
+   * `replayNeeded` is false when the answering core is one this process has seen before
+   * (it keeps what it was told, or repairs it itself), so replaying is optional.
    * A throwing listener is logged.
    * @returns a function that removes the listener
    */

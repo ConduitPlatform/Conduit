@@ -37,9 +37,18 @@ export function createFirstSyncState() {
     /**
      * Repair needs the Redis content to be settled: until the first sync ran (when a
      * database is registered to run it) the sync itself fills Redis from the database.
+     * Once the wait for that sync has timed out (the database never became usable),
+     * repair is allowed from what this core knows; see `repairedWithoutSync`.
      */
-    repairAllowed(databaseRegistered: boolean) {
-      return done || !shouldWaitForDbSync({ databaseRegistered });
+    repairAllowed(databaseRegistered: boolean, syncDeadlinePassed = false) {
+      return done || syncDeadlinePassed || !shouldWaitForDbSync({ databaseRegistered });
+    },
+    /**
+     * A repair before the first sync restored the config from core's memory: like
+     * defaults, it must not win over the database copy when that sync finally runs.
+     */
+    repairedWithoutSync(name: string, source: 'database' | 'memory') {
+      if (source === 'memory' && !done) provisional.add(name);
     },
   };
 }

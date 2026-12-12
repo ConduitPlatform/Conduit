@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 export type PersistedAdminRoutes<T = unknown> = {
   routes: T[];
   url: string;
@@ -129,4 +131,83 @@ export function adminRoutesToAdd<T = unknown>(
       !memory.hasUrl(entry.url) &&
       !(entry.moduleName !== undefined && memory.hasModule(entry.moduleName)),
   );
+}
+
+/**
+ * Route lists compare equal when they serialize to the same data: one side may come
+ * from a gRPC message and the other from JSON (the bus, Redis), which differ in
+ * `undefined` members only.
+ */
+export function sameAdminRoutes(a: unknown, b: unknown): boolean {
+  try {
+    return isDeepStrictEqual(
+      JSON.parse(JSON.stringify(a ?? null)),
+      JSON.parse(JSON.stringify(b ?? null)),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `state.routes` already holds exactly these routes for the url. */
+export function isAdminRouteStored<T>(
+  state: unknown,
+  entry: PersistedAdminRoutes<T>,
+): boolean {
+  const stored = adminRoutesFromState<T>(state).find(value => value.url === entry.url);
+  return (
+    !!stored &&
+    (entry.moduleName === undefined || stored.moduleName === entry.moduleName) &&
+    sameAdminRoutes(stored.routes, entry.routes)
+  );
+}
+
+function hasStoredEntry(
+  stored: PersistedAdminRoutes[],
+  entry: { url: string; moduleName?: string },
+) {
+  return stored.some(
+    value =>
+      value.url === entry.url ||
+      (entry.moduleName !== undefined && value.moduleName === entry.moduleName),
+  );
+}
+
+/**
+ * Anti-entropy of `state.routes` (Redis lost it, or a write was lost in a failover): the
+ * routes this core holds in memory for modules that are still registered, and that the
+ * stored state has no entry for, neither by url nor by module. An entry that exists is
+ * never touched, even if it differs: it may have been written by a newer registration.
+ */
+export function adminRoutesToRepair<T>(
+  state: unknown,
+  memory: PersistedAdminRoutes<T>[],
+  moduleRegistered: (moduleName: string) => boolean,
+): PersistedAdminRoutes<T>[] {
+  const stored = adminRoutesFromState(state);
+  return memory.filter(
+    entry =>
+      entry.moduleName !== undefined &&
+      moduleRegistered(entry.moduleName) &&
+      !hasStoredEntry(stored, entry),
+  );
+}
+
+/**
+ * The write of the repair, run on the state read under the lock: repeats the check of
+ * `adminRoutesToRepair` against that fresh state, so an entry another core (or a module
+ * registering) wrote since the plan was made is kept.
+ */
+export function addMissingAdminRoutes<T>(
+  state: AdminRouteState | null | undefined,
+  entries: PersistedAdminRoutes<T>[],
+): { state: AdminRouteState; added: PersistedAdminRoutes<T>[] } {
+  let next: AdminRouteState = state && typeof state === 'object' ? state : {};
+  const added: PersistedAdminRoutes<T>[] = [];
+  for (const entry of entries) {
+    if (hasStoredEntry(adminRoutesFromState(next), entry)) continue;
+    next = upsertAdminRoute(next, entry);
+    added.push(entry);
+  }
+  return { state: next, added };
 }

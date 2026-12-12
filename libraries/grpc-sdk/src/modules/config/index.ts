@@ -13,6 +13,7 @@ import { status } from '@grpc/grpc-js';
 import { sleep } from '../../utilities/sleep.js';
 import { Backoff, LogThrottle } from '../../utilities/backoff.js';
 import { SingleFlight, StreamRestartPolicy } from '../../utilities/singleFlight.js';
+import { CoreInstanceTokens } from '../../utilities/coreInstanceTokens.js';
 
 const PERMANENT_REGISTRATION_CODES = new Set<number>([
   status.INVALID_ARGUMENT,
@@ -46,10 +47,12 @@ export const RE_REGISTERED_EVENT = 'module-re-registered';
 
 export type ReRegisteredInfo = {
   /**
-   * The registration follows the periodic, expected end of the module-list stream and
-   * core answered again within moments: it did not restart, so it lost nothing.
+   * The answering core is one this process has not registered with before (a restart,
+   * a rollout, another replica), or it sent no instance id (older cores): it may have
+   * lost what the module announced, so the announcements have to be repeated. False
+   * when it is a core already seen, which keeps what it was told.
    */
-  quietRecycle: boolean;
+  replayNeeded: boolean;
 };
 
 /** What `registerModule` sent, kept to repeat it when core lost it. */
@@ -63,6 +66,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
   private readonly streamFlight = new SingleFlight();
   private readonly streamRestart = new StreamRestartPolicy();
   private registration?: Registration;
+  private readonly coreInstances = new CoreInstanceTokens();
   // a newer re-registration (or a broken stream) supersedes the retries of an older one
   private reRegistrationEpoch = 0;
   private readonly reRegisterWarn = new LogThrottle(10_000);
@@ -179,6 +183,8 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
     };
     const self = this;
     return this.client!.registerModule(request).then(res => {
+      // the startup registration: the module announces everything itself right after
+      self.coreInstances.record(res.coreInstanceId);
       self.coreLive = true;
       return res.result;
     });
@@ -197,8 +203,8 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
     if (!registration || this.shuttingDown) return true;
     const epoch = ++this.reRegistrationEpoch;
     const result = await this.sendRegistration(registration);
-    if (result === true) {
-      this.emitReRegistered();
+    if (typeof result === 'object') {
+      this.emitReRegistered(result.replayNeeded);
       return true;
     }
     if (result === 'retry') this.retryRegistration(registration, epoch).catch(() => {});
@@ -209,9 +215,9 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
    * Core accepted a repeated registration, so it may have lost what the module announced
    * before (config schema, routes). Listeners replay it; see `ConduitGrpcSdk.onReRegistered`.
    */
-  private emitReRegistered() {
+  private emitReRegistered(replayNeeded: boolean) {
     try {
-      const info: ReRegisteredInfo = { quietRecycle: this.recycled };
+      const info: ReRegisteredInfo = { replayNeeded };
       this.emitter.emit(RE_REGISTERED_EVENT, info);
     } catch (err) {
       // a faulty listener must not break the registration path
@@ -222,7 +228,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
   /** @returns 'permanent' when core refused in a way that retrying cannot change */
   private async sendRegistration(
     registration: Registration,
-  ): Promise<true | 'retry' | 'permanent'> {
+  ): Promise<{ replayNeeded: boolean } | 'retry' | 'permanent'> {
     try {
       // the current health, not the one at first registration: core must not be
       // told a module that is serving now is still starting
@@ -233,13 +239,13 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
       if (healthStatus === HealthCheckStatus.SERVICE_UNKNOWN) {
         healthStatus = HealthCheckStatus.UNKNOWN;
       }
-      await this.client!.registerModule({
+      const res = await this.client!.registerModule({
         moduleName: registration.name,
         url: registration.url,
         healthStatus,
       });
       this.coreLive = true;
-      return true;
+      return { replayNeeded: this.coreInstances.replayNeeded(res?.coreInstanceId) };
     } catch (err) {
       if (isPermanentRegistrationError(err)) {
         getLogger().error(
@@ -262,7 +268,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
       await sleep(backoff.next());
       if (epoch !== this.reRegistrationEpoch || this.shuttingDown) return;
       const result = await this.sendRegistration(registration);
-      if (result === true) this.emitReRegistered();
+      if (typeof result === 'object') this.emitReRegistered(result.replayNeeded);
       if (result !== 'retry') return;
     }
   }

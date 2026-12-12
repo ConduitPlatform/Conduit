@@ -14,7 +14,9 @@ import {
 import { RetryStoppedError } from '../utils/retryUntilSuccess.js';
 import {
   createLastKnownConfigs,
+  decideReconcileWrite,
   parseVersionKey,
+  readConfigWithVersion,
   RAISE_VERSION_SCRIPT,
   runConfigRepair,
   type RepairStore,
@@ -46,6 +48,11 @@ export class ConfigStorage {
   private onProcessExit?: () => void;
   private resolveDbSync!: () => void;
   private dbSyncDeadline?: NodeJS.Timeout;
+  // the wait for the first sync timed out: the database did not become usable in time
+  private dbSyncDeadlinePassed = false;
+  // configs written while the first sync was done but the database could not tell their
+  // version (key lost, database unavailable): the database document wins in reconcile
+  private readonly unverifiedWrites = new Set<string>();
   // names seeded with module defaults before the first database sync (the database
   // copy wins over them, see markProvisional), and whether that sync really ran
   private readonly firstSyncState = createFirstSyncState();
@@ -59,6 +66,7 @@ export class ConfigStorage {
   private repairLoop?: ReturnType<typeof createRearmingLoop>;
   private repairClient?: {
     set(...args: any[]): Promise<unknown>;
+    mget(...keys: string[]): Promise<(string | null)[]>;
     eval(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
     on(event: string, listener: () => void): unknown;
     disconnect(): void;
@@ -137,7 +145,10 @@ export class ConfigStorage {
     // replaces a deadline that a waiting read started early (see waitForDbSync)
     clearTimeout(this.dbSyncDeadline);
     // unref: must not keep the process alive during shutdown.
-    this.dbSyncDeadline = setTimeout(() => this.resolveDbSync(), deadlineMs);
+    this.dbSyncDeadline = setTimeout(() => {
+      this.dbSyncDeadlinePassed = true;
+      this.resolveDbSync();
+    }, deadlineMs);
     this.dbSyncDeadline.unref();
   }
 
@@ -363,7 +374,14 @@ export class ConfigStorage {
         const moduleConfig = await models.Config.getInstance().findOne({
           name: moduleName,
         });
-        if (moduleConfig) {
+        const decision = decideReconcileWrite({
+          provisional: this.unverifiedWrites.has(moduleName),
+          version,
+          dbVersion: moduleConfig ? (moduleConfig.version ?? 0) : undefined,
+        });
+        if (decision === 'adopt-database' && moduleConfig) {
+          await this.adoptDatabaseConfig(moduleName, moduleConfig);
+        } else if (moduleConfig) {
           await models.Config.getInstance().findByIdAndUpdate(moduleConfig._id, {
             config: config,
             version,
@@ -375,6 +393,7 @@ export class ConfigStorage {
             version,
           });
         }
+        this.unverifiedWrites.delete(moduleName);
       });
     });
     Promise.all(promises)
@@ -388,6 +407,26 @@ export class ConfigStorage {
         ConduitGrpcSdk.Logger.error(e);
         this.changeState(false);
       });
+  }
+
+  /** The database document is newer than a config written without it: use it. */
+  private async adoptDatabaseConfig(
+    moduleName: string,
+    doc: { config?: unknown; version?: number },
+  ) {
+    const version = doc.version ?? 0;
+    await this.setConfigAtVersion(moduleName, JSON.stringify(doc.config), version, false);
+    ConduitGrpcSdk.Logger.warn(
+      `Config of ${moduleName} was written while the database was unavailable; the stored version ${version} is kept`,
+    );
+    if (moduleName === 'admin' || moduleName === 'core') {
+      this.onProvisionalReplaced?.(moduleName, doc.config);
+    } else {
+      this.grpcSdk.bus!.publish(
+        `${moduleName}:config:update`,
+        JSON.stringify(doc.config),
+      );
+    }
   }
 
   /**
@@ -448,6 +487,7 @@ export class ConfigStorage {
     if (
       !this.firstSyncState.repairAllowed(
         !!ServiceRegistry.getInstance().getModule('database'),
+        this.dbSyncDeadlinePassed,
       )
     ) {
       return;
@@ -471,9 +511,43 @@ export class ConfigStorage {
     }
   }
 
+  /**
+   * A module configures and its Redis key is gone: restore core's last known or the
+   * database copy first (announcing it like the repair does), so the module's live
+   * config only fills in what core knows nothing about. False when nothing was
+   * restored, or repair is not allowed yet (see runRepair).
+   */
+  async restoreMissingConfig(moduleName: string): Promise<boolean> {
+    if (
+      this.stopped ||
+      !this.firstSyncState.repairAllowed(
+        !!ServiceRegistry.getInstance().getModule('database'),
+        this.dbSyncDeadlinePassed,
+      )
+    ) {
+      return false;
+    }
+    try {
+      const repaired = await this.repairConfigs([moduleName]);
+      if (repaired.length > 0) {
+        ConduitGrpcSdk.Logger.warn(
+          `Config repair: restored missing Redis keys for ${repaired.join(', ')}`,
+        );
+      }
+      return repaired.length > 0;
+    } catch (e) {
+      ConduitGrpcSdk.Logger.warn(
+        `Config repair of ${moduleName} failed: ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
+      return false;
+    }
+  }
+
   /** Rewrites missing config keys of core, admin and the registered modules. */
-  async repairConfigs(): Promise<string[]> {
-    const names = [
+  async repairConfigs(only?: string[]): Promise<string[]> {
+    const names = only ?? [
       ...new Set([
         ...OWN_CONFIGS,
         ...ServiceRegistry.getInstance().getRegisteredModules(),
@@ -482,16 +556,22 @@ export class ConfigStorage {
     const state = this.grpcSdk.state!;
     return runConfigRepair({
       names,
-      readRedis: async name => {
-        const [config, version] = await Promise.all([
-          state.getKey(`moduleConfigs.${name}`),
-          state.getKey(this.versionKey(name)),
-        ]);
-        return { config, version };
-      },
+      readRedis: name =>
+        readConfigWithVersion(
+          {
+            mget: this.repairClient
+              ? (...keys) => this.repairClient!.mget(...keys)
+              : undefined,
+            getKey: key => state.getKey(key),
+          },
+          `moduleConfigs.${name}`,
+          this.versionKey(name),
+        ),
       lastKnown: this.lastKnown,
       readMirror: names => this.readMirror(names),
       store: this.repairStore(),
+      // before the first sync a copy from memory must not beat the database one
+      onRestored: (name, source) => this.firstSyncState.repairedWithoutSync(name, source),
       guard: (what, op) => withTimeout(what, op, REPAIR_TIMEOUT_MS),
       isStopped: () => this.stopped,
       // running modules (and the other cores' admin) hold what they had; the normal
@@ -628,6 +708,9 @@ export class ConfigStorage {
    */
   markProvisional(moduleName: string) {
     this.firstSyncState.markProvisional(moduleName);
+    // after the first sync the version of what is written next cannot be told from the
+    // database when it is unavailable: reconcile must not overwrite a newer document
+    if (this.firstSyncState.firstSyncDone) this.unverifiedWrites.add(moduleName);
   }
 
   async setConfigAtVersion(

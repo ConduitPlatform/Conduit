@@ -208,6 +208,8 @@ export type ConfigRepairDeps = {
   /** Bounds an operation that can hang during an outage (withTimeout). */
   guard?<T>(what: string, op: () => Promise<T>): Promise<T>;
   isStopped?(): boolean;
+  /** A config key was restored from `source`. */
+  onRestored?(name: string, source: 'database' | 'memory'): void;
   /** A config was restored and differs from what this core had: tell the modules. */
   onRestoredDiffers(name: string, config: string): void;
 };
@@ -245,6 +247,7 @@ export async function runConfigRepair(deps: ConfigRepairDeps): Promise<string[]>
     );
     if (!written) continue;
     repaired.push(`${action.name} (${action.source})`);
+    deps.onRestored?.(action.name, action.source);
     deps.lastKnown.remember(action.name, action.config, action.version ?? undefined);
     const had = before.get(action.name);
     if (action.writeConfig && (!had || !sameConfig(had.config, action.config))) {
@@ -252,4 +255,43 @@ export async function runConfigRepair(deps: ConfigRepairDeps): Promise<string[]>
     }
   }
   return repaired;
+}
+
+/**
+ * The config and its version key in one round trip (MGET), so the content is never
+ * paired with a version written by someone else in between. Without a dedicated client
+ * the two keys are read separately.
+ */
+export async function readConfigWithVersion(
+  deps: {
+    mget?: (...keys: string[]) => Promise<(string | null)[]>;
+    getKey(key: string): Promise<string | null>;
+  },
+  configKey: string,
+  versionKey: string,
+): Promise<{ config: string | null; version: string | null }> {
+  if (deps.mget) {
+    const [config, version] = await deps.mget(configKey, versionKey);
+    return { config: config ?? null, version: version ?? null };
+  }
+  const [config, version] = await Promise.all([
+    deps.getKey(configKey),
+    deps.getKey(versionKey),
+  ]);
+  return { config, version };
+}
+
+/**
+ * A reconcile writes core's copy over the database document. A copy that was written
+ * while the database could not be asked (the key was missing and defaults or a module's
+ * live config were stored at version 1) must not replace a document that is newer or as
+ * new: that one is adopted instead.
+ */
+export function decideReconcileWrite(input: {
+  provisional: boolean;
+  version: number;
+  dbVersion: number | undefined;
+}): 'write' | 'adopt-database' {
+  if (!input.provisional || input.dbVersion === undefined) return 'write';
+  return input.dbVersion >= input.version ? 'adopt-database' : 'write';
 }

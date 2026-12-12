@@ -23,6 +23,7 @@ function grpcError(code: number) {
 type Fake = {
   registrations: any[];
   registerFailures: number;
+  coreInstanceId: string;
   listFails: boolean;
   streams: number;
   /** what an opened stream does */
@@ -36,6 +37,7 @@ function createConfig(health: () => HealthCheckStatus = () => HealthCheckStatus.
   const fake: Fake = {
     registrations: [],
     registerFailures: 0,
+    coreInstanceId: 'core-1',
     listFails: false,
     streams: 0,
     stream: async function* () {},
@@ -49,7 +51,7 @@ function createConfig(health: () => HealthCheckStatus = () => HealthCheckStatus.
         fake.registerFailures--;
         throw grpcError(14);
       }
-      return { result: true };
+      return { result: true, coreInstanceId: fake.coreInstanceId };
     },
     moduleList: async () => {
       if (fake.listFails) throw grpcError(14);
@@ -139,19 +141,28 @@ describe('Config re-registered event', () => {
     config.closeConnection();
   });
 
-  it('says whether it follows a quiet stream recycle (core did not restart) or not', async () => {
-    const { config } = createConfig();
+  it('asks for a replay only for a core it has not registered with before', async () => {
+    const { config, fake } = createConfig();
     await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
     const seen: boolean[] = [];
     config
       .getModuleWatcher()
-      .on(RE_REGISTERED_EVENT, (info: { quietRecycle: boolean }) =>
-        seen.push(info.quietRecycle),
+      .on(RE_REGISTERED_EVENT, (info: { replayNeeded: boolean }) =>
+        seen.push(info.replayNeeded),
       );
-    await config.reRegister();
+    await config.reRegister(); // same core as at startup
+    // a stream recycle no longer matters, only who answers
     (config as any).recycled = true;
     await config.reRegister();
-    assert.deepEqual(seen, [false, true]);
+    fake.coreInstanceId = 'core-2'; // rollout
+    await config.reRegister();
+    await config.reRegister();
+    fake.coreInstanceId = 'core-1'; // the old pod answers again
+    await config.reRegister();
+    fake.coreInstanceId = ''; // an older core
+    await config.reRegister();
+    await config.reRegister();
+    assert.deepEqual(seen, [false, false, true, false, false, true, true]);
     config.closeConnection();
   });
 

@@ -131,3 +131,46 @@ describe('RouteLedger', () => {
     assert.deepEqual(ledger.owners(), []);
   });
 });
+
+describe('startRouteRegistration reminders', () => {
+  it('passes the error to the delay and reminds every interval while failing', async () => {
+    let clock = 0;
+    const reminders: string[] = [];
+    const delays: unknown[] = [];
+    let calls = 0;
+    const err = Object.assign(new Error('ROUTE_REGISTRATION_FAILED'), { code: 13 });
+    const outages: string[] = [];
+    const { done } = startRouteRegistration({
+      register: async () => {
+        if (++calls <= 12) throw err;
+      },
+      // each retry wait is a minute
+      sleep: async ms => {
+        clock += 60_000;
+        void ms;
+      },
+      shouldStop: () => false,
+      isPermanent: () => false,
+      retryDelayMs: (n, e) => {
+        delays.push(e);
+        return n;
+      },
+      onOutage: e => outages.push((e as Error).message),
+      onRecovered: n => reminders.push(`recovered:${n}`),
+      onRefused: () => assert.fail('not permanent'),
+      onStillFailing: (n, e) => reminders.push(`still:${n}:${(e as Error).message}`),
+      reminderEveryMs: 300_000,
+      now: () => clock,
+    });
+    assert.equal(await done, 'registered');
+    assert.equal(outages.length, 1);
+    assert.ok(delays.every(d => d === err));
+    // failures 6 and 11 are the first ones 5 minutes after the outage began and after
+    // the previous reminder
+    assert.deepEqual(reminders, [
+      'still:5:ROUTE_REGISTRATION_FAILED',
+      'still:10:ROUTE_REGISTRATION_FAILED',
+      'recovered:12',
+    ]);
+  });
+});

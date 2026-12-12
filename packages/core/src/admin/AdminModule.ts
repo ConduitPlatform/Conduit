@@ -69,6 +69,10 @@ import {
   adminRouteFromBusMessage,
   adminRoutesFromState,
   adminRoutesToAdd,
+  adminRoutesToRepair,
+  addMissingAdminRoutes,
+  isAdminRouteStored,
+  sameAdminRoutes,
   upsertAdminRoute,
 } from './adminRouteRecovery.js';
 
@@ -274,17 +278,18 @@ export default class AdminModule {
         }
         call.request.routerUrl = result;
       }
-      this.internalRegisterRoute(
+      const changed = this.internalRegisterRoute(
         call.request.routes,
         call.request.routerUrl!,
         moduleName as string,
       );
+      // always: Redis may have lost the entry that memory still has
       this.updateState(
         call.request.routes,
         call.request.routerUrl!,
         moduleName as string,
       );
-      if (this.databaseHandled) {
+      if (changed && this.databaseHandled) {
         this.scheduleMiddlewareApply();
       }
     } catch (err) {
@@ -350,7 +355,16 @@ export default class AdminModule {
     routes: RegisterAdminRouteRequest_PathDefinition[],
     url: string,
     moduleName?: string,
-  ) {
+  ): boolean {
+    // Modules announce their routes again whenever core may have lost them (a core
+    // rollout, for every replica): identical routes must not rebuild the router.
+    if (
+      this._grpcRoutes[url] !== undefined &&
+      (moduleName === undefined || this._moduleUrls.get(moduleName) === url) &&
+      sameAdminRoutes(this._grpcRoutes[url], routes)
+    ) {
+      return false;
+    }
     let processedRoutes: (ConduitRoute | ConduitMiddleware | ConduitSocket)[] = [];
 
     const regularRoutes: RegisterAdminRouteRequest_PathDefinition[] = [];
@@ -398,6 +412,7 @@ export default class AdminModule {
     // @ts-ignore
     this._grpcRoutes[url] = routes;
     this.cleanupRoutes();
+    return true;
   }
 
   async setConfig(moduleConfig: any) {
@@ -493,6 +508,7 @@ export default class AdminModule {
   }
 
   private lastStateRoutes?: string;
+  private routeRepairRunning = false;
 
   /**
    * Anti-entropy for admin routes: the `admin` bus message that carries a module's
@@ -523,6 +539,55 @@ export default class AdminModule {
     }
     // a failed entry is retried by the next sync
     if (applied) this.lastStateRoutes = serialized;
+  }
+
+  /**
+   * Anti-entropy of `state.routes`, the mirror of the config schema repair: Redis can
+   * lose the routes core holds in memory for modules that are still registered (and
+   * modules only announce them again after a rollout or restart). Writes back what is
+   * missing, under the state lock and re-checked inside it. Never replaces an entry.
+   */
+  repairRoutesInState(state: unknown) {
+    if (this.stopped || this.routeRepairRunning) return;
+    const urlToModule = new Map<string, string>();
+    for (const [moduleName, url] of this._moduleUrls) urlToModule.set(url, moduleName);
+    const memory = Object.entries(this._grpcRoutes).flatMap(([url, routes]) => {
+      const moduleName = urlToModule.get(url);
+      return moduleName ? [{ url, moduleName, routes }] : [];
+    });
+    const missing = adminRoutesToRepair(
+      state,
+      memory,
+      moduleName => this.configManager.getModuleUrlByName(moduleName) !== undefined,
+    );
+    if (missing.length === 0) return;
+    this.routeRepairRunning = true;
+    let added: { moduleName?: string }[] = [];
+    this.grpcSdk
+      .state!.modifyState(async (existingState: Indexable) => {
+        const result = addMissingAdminRoutes(existingState, missing);
+        added = result.added;
+        return result.state;
+      })
+      .then(() => {
+        if (added.length > 0) {
+          ConduitGrpcSdk.Logger.warn(
+            `Admin routes: restored missing state entries for ${added
+              .map(entry => entry.moduleName)
+              .join(', ')}`,
+          );
+        }
+      })
+      .catch(err => {
+        ConduitGrpcSdk.Logger.error(
+          `Admin routes: could not restore state entries: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      })
+      .finally(() => {
+        this.routeRepairRunning = false;
+      });
   }
 
   private async highAvailability() {
@@ -584,11 +649,15 @@ export default class AdminModule {
       return;
     }
     try {
-      this.internalRegisterRoute(
-        parsed.entry.routes,
-        parsed.entry.url,
-        parsed.entry.moduleName,
-      );
+      if (
+        !this.internalRegisterRoute(
+          parsed.entry.routes,
+          parsed.entry.url,
+          parsed.entry.moduleName,
+        )
+      ) {
+        return;
+      }
     } catch (err) {
       ConduitGrpcSdk.Logger.error(err as Error);
     }
@@ -600,12 +669,17 @@ export default class AdminModule {
     url: string,
     moduleName?: string,
   ) {
+    let unchanged = false;
     this.grpcSdk.state
       ?.modifyState(async (existingState: Indexable) => {
-        return upsertAdminRoute(existingState, { routes, url, moduleName });
+        // a replay of what is already stored: nothing to write or tell the other cores
+        unchanged = isAdminRouteStored(existingState, { routes, url, moduleName });
+        return unchanged
+          ? existingState
+          : upsertAdminRoute(existingState, { routes, url, moduleName });
       })
       .then(() => {
-        this.publishAdminRouteData(routes, url, moduleName);
+        if (!unchanged) this.publishAdminRouteData(routes, url, moduleName);
         ConduitGrpcSdk.Logger.log('Updated state');
       })
       .catch(() => {

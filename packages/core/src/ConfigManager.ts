@@ -19,7 +19,7 @@ import { ConfigStorage } from './storage/index.js';
 import parseConfigSchema from './utils/index.js';
 import { IModuleConfig } from './interfaces/IModuleConfig.js';
 import convict from 'convict';
-import { merge } from 'lodash-es';
+import { mergeWithStoredConfig } from './utils/configMerge.js';
 import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
 import { settleThenThrow } from './utils/settleThenThrow.js';
@@ -80,7 +80,10 @@ export default class ConfigManager {
   setAdminModule(adminModule: any) {
     this.adminModule = adminModule;
     // other cores learn module admin routes from the bus; repair a lost message
-    this.serviceDiscovery.onStateSynced(state => adminModule.syncRoutesFromState(state));
+    this.serviceDiscovery.onStateSynced(state => {
+      adminModule.syncRoutesFromState(state);
+      adminModule.repairRoutesInState(state);
+    });
   }
 
   private repairStateSchemas(state: Indexable) {
@@ -330,6 +333,14 @@ export default class ConfigManager {
       } else {
         let existingConfig = await this.get(moduleName);
         existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
+        if (
+          !existingConfig &&
+          (await this._configStorage.restoreMissingConfig(moduleName))
+        ) {
+          // Redis lost the key: core's last known or the database copy is back (and
+          // announced) and wins over what the module runs with
+          existingConfig = await this.get(moduleName);
+        }
         if (!existingConfig) {
           // the database may just not be registered yet: its copy must win later
           this._configStorage.markProvisional(moduleName);
@@ -362,9 +373,13 @@ export default class ConfigManager {
 
   async addFieldsToModule(moduleName: string, moduleConfig: any) {
     const existingConfig = await this._configStorage.getConfig(moduleName);
-    const mergedConfig = merge(moduleConfig, existingConfig);
-    await this._configStorage.setConfig(moduleName, JSON.stringify(mergedConfig));
-    return mergedConfig;
+    const { merged, changed } = mergeWithStoredConfig(moduleConfig, existingConfig);
+    // modules replay `configure` after every core rollout: an unchanged config is not
+    // a new version (no write, no database mirror, no announcement)
+    if (changed) {
+      await this._configStorage.setConfig(moduleName, JSON.stringify(merged));
+    }
+    return merged;
   }
 
   async isModuleUp(moduleName: string) {

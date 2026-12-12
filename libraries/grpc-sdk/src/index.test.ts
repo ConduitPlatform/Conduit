@@ -364,10 +364,10 @@ describe('onReRegistered', () => {
     const infos: boolean[] = [];
     const off = sdk.onReRegistered(info => {
       calls++;
-      infos.push(info.quietRecycle);
+      infos.push(info.replayNeeded);
     });
-    emitter.emit('module-re-registered', { quietRecycle: false });
-    emitter.emit('module-re-registered', { quietRecycle: true });
+    emitter.emit('module-re-registered', { replayNeeded: false });
+    emitter.emit('module-re-registered', { replayNeeded: true });
     assert.equal(calls, 2);
     assert.deepEqual(infos, [false, true]);
     off();

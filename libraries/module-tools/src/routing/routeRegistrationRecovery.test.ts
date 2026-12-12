@@ -104,6 +104,47 @@ describe('route registration while the receiver is down', () => {
     assert.equal(calls.length, 2); // the old loop did not register again
   });
 
+  it('a retry of an older manager never puts its routes over a newer manager that registered', async () => {
+    // modules build a new manager on every config update; the receiver keeps what it got last
+    let stored: string[] = [];
+    let down = true;
+    const build = (names: string[]) => {
+      const router: any = Object.create(Admin.prototype);
+      router.register = async (paths: any[]) => {
+        if (down) throw unavailable();
+        stored = paths.map(p => p.options.path);
+        return {};
+      };
+      const m = new RoutingManager(router, {} as any);
+      for (const n of names) {
+        m.route(
+          { path: `/${n}`, action: ConduitRouteActions.GET, name: n } as any,
+          { name: 'R', fields: 'String' } as any,
+          async () => 'ok',
+        );
+      }
+      return m;
+    };
+    const older = build(['a', 'teams']);
+    assert.equal(await older.registerRoutes(), false);
+    await tick(700); // its first retry (500ms) failed, the next one is due at 1.5s
+    down = false;
+    const newer = build(['a']); // config update: teams switched off
+    assert.equal(await newer.registerRoutes(), true);
+    assert.deepEqual(stored, ['/a']);
+    await tick(1000); // the older manager's retry is due now
+    assert.deepEqual(stored, ['/a']);
+  });
+
+  it('a manager with other routes keeps retrying when another one registered', async () => {
+    const files = manager('admin', 'GetFiles', 1);
+    const other = manager('admin', 'GetOther', 0);
+    assert.equal(await files.m.registerRoutes(), false);
+    assert.equal(await other.m.registerRoutes(), true);
+    await tick(700);
+    assert.equal(files.calls.length, 2);
+  });
+
   it('replays what each live manager registered last, once, and skips stale managers', async () => {
     const stale = manager('admin', 'GetFiles', 0);
     const rebuilt = manager('admin', 'GetFiles', 0); // a config update built a new manager

@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   isPermanentRegistrationError,
   registerWithRetry,
+  registrationRetryDelayForError,
   registrationRetryDelayMs,
 } from './registrationRetry.ts';
 
@@ -100,5 +101,32 @@ describe('helpers', () => {
   it('caps the delay', () => {
     assert.equal(registrationRetryDelayMs(0), 500);
     assert.equal(registrationRetryDelayMs(1000), 10000);
+  });
+});
+
+describe('registrationRetryDelayForError', () => {
+  const internal = Object.assign(new Error('ADMIN_ROUTE_REGISTRATION_FAILED'), {
+    code: 13,
+  });
+  const unavailable = Object.assign(new Error('down'), { code: 14 });
+
+  it('keeps the short cap for an unreachable receiver', () => {
+    for (let attempt = 0; attempt < 12; attempt++) {
+      assert.equal(
+        registrationRetryDelayForError(attempt, unavailable),
+        registrationRetryDelayMs(attempt),
+      );
+    }
+    assert.equal(registrationRetryDelayForError(9, undefined), 10_000);
+  });
+
+  it('backs off further, to 60s, for a receiver that keeps answering INTERNAL', () => {
+    const delays = Array.from({ length: 10 }, (_, i) =>
+      registrationRetryDelayForError(i, internal),
+    );
+    assert.deepEqual(
+      delays,
+      [500, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000],
+    );
   });
 });

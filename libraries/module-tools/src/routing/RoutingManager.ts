@@ -27,7 +27,7 @@ import { RoutingController } from './RoutingController.js';
 import { RouteLedger, startRouteRegistration } from '../utilities/routeRegistration.js';
 import {
   isPermanentRegistrationError,
-  registrationRetryDelayMs,
+  registrationRetryDelayForError,
 } from '../utilities/registrationRetry.js';
 
 type RouteKind = 'admin' | 'client';
@@ -271,10 +271,22 @@ export class RoutingManager {
         new Promise<void>(resolve => {
           setTimeout(resolve, ms).unref();
         }),
+      // A routing manager is built again on every config update, so the newer
+      // registration of the same routes may belong to another instance: once the
+      // ledger holds that one instead of this one, this one's retries are stale and
+      // would put the old route set back over the new one.
       shouldStop: () =>
-        RoutingManager.shuttingDown || generation !== this._registrationGeneration,
+        RoutingManager.shuttingDown ||
+        generation !== this._registrationGeneration ||
+        !RoutingManager.ledger.includes(this),
       isPermanent: isPermanentRegistrationError,
-      retryDelayMs: registrationRetryDelayMs,
+      retryDelayMs: registrationRetryDelayForError,
+      onStillFailing: (failures, err) =>
+        ConduitGrpcSdk.Logger.warn(
+          `Still failing to register ${this.kind} routes with ${target} after ${failures} attempts, last error: ${
+            (err as Error)?.message ?? err
+          }`,
+        ),
       onOutage: err =>
         ConduitGrpcSdk.Logger.warn(
           `Failed to register ${this.kind} routes with ${target}: ${

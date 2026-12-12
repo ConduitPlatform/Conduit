@@ -18,3 +18,4 @@ export * from './periodicWarning.js';
 export * from './shutdownSequence.js';
 export * from './routeRegistration.js';
 export * from './replayScheduler.js';
+export * from './routerStarted.js';

@@ -14,11 +14,18 @@ export interface RouteRegistrationDeps {
   shouldStop: () => boolean;
   /** retrying cannot fix it (bad token, invalid request) */
   isPermanent: (err: unknown) => boolean;
-  retryDelayMs: (failedAttempts: number) => number;
+  retryDelayMs: (failedAttempts: number, err: unknown) => number;
   /** the first failure of an outage; later failures are silent */
   onOutage: (err: unknown) => void;
   /** success after at least one failure */
   onRecovered: (failedAttempts: number) => void;
+  /**
+   * A long outage is not silent forever: every `reminderEveryMs` of failing (default 5
+   * minutes) this reports how often it failed and the last error.
+   */
+  onStillFailing?: (failedAttempts: number, lastErr: unknown) => void;
+  reminderEveryMs?: number;
+  now?: () => number;
   onRefused: (err: unknown) => void;
 }
 
@@ -37,6 +44,9 @@ export function startRouteRegistration(deps: RouteRegistrationDeps): {
   });
   const done = (async (): Promise<RouteRegistrationOutcome> => {
     let failures = 0;
+    let lastReminder = 0;
+    const now = deps.now ?? Date.now;
+    const reminderEveryMs = deps.reminderEveryMs ?? 300_000;
     try {
       for (;;) {
         if (deps.shouldStop()) return 'stopped';
@@ -51,9 +61,15 @@ export function startRouteRegistration(deps: RouteRegistrationDeps): {
             deps.onRefused(err);
             return 'refused';
           }
-          if (failures === 0) deps.onOutage(err);
+          if (failures === 0) {
+            deps.onOutage(err);
+            lastReminder = now();
+          } else if (deps.onStillFailing && now() - lastReminder >= reminderEveryMs) {
+            lastReminder = now();
+            deps.onStillFailing(failures, err);
+          }
           failures++;
-          await deps.sleep(deps.retryDelayMs(failures - 1));
+          await deps.sleep(deps.retryDelayMs(failures - 1, err));
         }
       }
     } finally {
@@ -78,6 +94,11 @@ export class RouteLedger<T> {
       e => e.owner !== owner && !(e.kind === kind && names.some(n => e.names.has(n))),
     );
     this.entries.push({ owner, kind, names: new Set(names) });
+  }
+
+  /** Whether `owner` is still the latest registration for the routes it announced. */
+  includes(owner: T): boolean {
+    return this.entries.some(e => e.owner === owner);
   }
 
   /** In the order they were last registered. */

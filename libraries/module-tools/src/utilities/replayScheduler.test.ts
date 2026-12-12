@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createReplayScheduler } from './replayScheduler.ts';
 
-function harness(overrides: { failures?: number } = {}) {
+function harness(overrides: { failures?: number; jitter?: () => number } = {}) {
   let clock = 0;
   const sleeps: number[] = [];
   const starts: number[] = [];
@@ -26,6 +26,7 @@ function harness(overrides: { failures?: number } = {}) {
     quietMs: 1000,
     minIntervalMs: 5000,
     retryDelayMs: n => 100 * 2 ** n,
+    jitterMs: overrides.jitter,
     onError: err => log.push(`error:${(err as Error).message}`),
     onRecovered: n => log.push(`recovered:${n}`),
   });
@@ -136,5 +137,26 @@ describe('createReplayScheduler', () => {
     scheduler.trigger();
     await scheduler.idle();
     assert.equal(runs, 3);
+  });
+});
+
+describe('createReplayScheduler jitter', () => {
+  it('adds the jitter to the wait before each pass', async () => {
+    const h = harness({ jitter: () => 700 });
+    h.scheduler.trigger();
+    await h.scheduler.idle();
+    assert.deepEqual(h.sleeps, [1700]);
+    assert.deepEqual(h.starts, [1700]);
+  });
+
+  it('draws a new value for every pass', async () => {
+    const draws = [100, 1900];
+    const h = harness({ jitter: () => draws.shift() ?? 0 });
+    h.scheduler.trigger();
+    await h.scheduler.idle();
+    h.scheduler.trigger();
+    await h.scheduler.idle();
+    assert.equal(h.sleeps[0], 1100);
+    assert.ok(h.sleeps[1] >= 1900);
   });
 });
