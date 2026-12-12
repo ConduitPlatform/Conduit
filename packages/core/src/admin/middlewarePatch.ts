@@ -77,6 +77,13 @@ export function storedAfterPatch(
   return [...kept, ...added];
 }
 
+export interface PatchFilter {
+  /** Whether a middleware of that name is registered right now. */
+  isRegistered?: (name: string) => boolean;
+  /** A stored middleware was left out because it is not registered. */
+  onSkipped?: (name: string) => void;
+}
+
 /**
  * Route definitions with the stored patches applied. Routes without a patch are
  * returned as they are; a patched one is a copy (the input is never mutated).
@@ -84,11 +91,23 @@ export function storedAfterPatch(
 export function withStoredPatch<T extends RouteLike>(
   routes: readonly T[],
   index: StoredPatchIndex,
+  filter?: PatchFilter,
 ): T[] {
   return routes.map(route => {
     const options = route.options;
     if (!options?.path || !options.action) return route;
-    const stored = index.get(routeKey(options.action, options.path));
+    let stored = index.get(routeKey(options.action, options.path));
+    // A middleware nobody provides (its module is not registered) would make the route
+    // answer 500 until it is: it is left to the apply run, which retries on NOT_FOUND.
+    // Left out here the same way on every replay, so that the comparison stays stable.
+    if (stored && filter?.isRegistered) {
+      const usable = stored.filter(row => {
+        if (filter.isRegistered!(row.middleware)) return true;
+        filter.onSkipped?.(row.middleware);
+        return false;
+      });
+      stored = usable;
+    }
     if (!stored || stored.length === 0) return route;
     const middlewares = applyStoredChain(options.middlewares, stored);
     if (isDeepStrictEqual(middlewares, options.middlewares ?? [])) return route;
@@ -131,15 +150,24 @@ export function planRegistration<T extends RouteLike>(
   held: readonly T[] | undefined,
   incoming: readonly T[],
   index: StoredPatchIndex | null,
+  filter?: PatchFilter,
 ): RegistrationPlan<T> {
   if (!index) {
     return { routes: [...incoming], changed: true, needsApply: true };
   }
-  const routes = withStoredPatch(incoming, index);
+  let skipped = false;
+  const routes = withStoredPatch(incoming, index, {
+    isRegistered: filter?.isRegistered,
+    onSkipped: name => {
+      skipped = true;
+      filter?.onSkipped?.(name);
+    },
+  });
   return {
     routes,
     changed: held === undefined || !sameRoutes(held, routes),
-    needsApply: false,
+    // a left-out middleware is for the apply run to add once it is registered
+    needsApply: skipped,
   };
 }
 

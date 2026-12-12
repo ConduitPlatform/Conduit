@@ -172,3 +172,43 @@ describe('storedAfterPatch removal and reorder', () => {
     assert.deepEqual(applyStoredChain(['a'], result), ['n', 'a', 'm']);
   });
 });
+
+describe('unregistered stored middleware', () => {
+  const index = indexStoredMiddleware([row('/x', 'm', 1), row('/x', 'gone', 0)]);
+  const filter = (skipped: string[] = []) => ({
+    isRegistered: (name: string) => name !== 'gone',
+    onSkipped: (name: string) => skipped.push(name),
+  });
+
+  it('leaves out a middleware that is not registered, keeps the others', () => {
+    const skipped: string[] = [];
+    const plan = planRegistration(
+      undefined,
+      [route('/x', ['a'])],
+      index,
+      filter(skipped),
+    );
+    assert.deepEqual(plan.routes[0].options.middlewares, ['a', 'm']);
+    assert.deepEqual(skipped, ['gone']);
+    assert.equal(plan.needsApply, true);
+  });
+
+  it('a replay stays a no-op while the middleware is missing', () => {
+    const held = planRegistration(
+      undefined,
+      [route('/x', ['a'])],
+      index,
+      filter(),
+    ).routes;
+    const again = planRegistration(held, [route('/x', ['a'])], index, filter());
+    assert.equal(again.changed, false);
+  });
+
+  it('is taken once it is registered', () => {
+    const plan = planRegistration(undefined, [route('/x', ['a'])], index, {
+      isRegistered: () => true,
+    });
+    assert.deepEqual(plan.routes[0].options.middlewares, ['gone', 'm', 'a']);
+    assert.equal(plan.needsApply, false);
+  });
+});

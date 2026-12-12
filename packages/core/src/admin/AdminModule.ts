@@ -379,7 +379,10 @@ export default class AdminModule {
     const held = sameModule ? this._grpcRoutes[url] : undefined;
     const plan = trusted
       ? planTrustedRegistration(held, routes)
-      : planRegistration(held, routes, this._storedMiddleware);
+      : planRegistration(held, routes, this._storedMiddleware, {
+          isRegistered: name => this._router.hasMiddleware(name),
+          onSkipped: name => this.warnSkippedMiddleware(name),
+        });
     if (!plan.changed) return plan;
     routes = plan.routes;
     if (plan.needsApply) {
@@ -543,6 +546,7 @@ export default class AdminModule {
     const serialized = JSON.stringify(stored);
     if (serialized === this.lastStateRoutes) return;
     let applied = true;
+    let needsApply = false;
     for (const entry of adminRoutesToAdd<RegisterAdminRouteRequest_PathDefinition>(
       state,
       {
@@ -552,6 +556,10 @@ export default class AdminModule {
     )) {
       try {
         this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName, true);
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+          key => key !== entry.url,
+        );
+        needsApply = true;
       } catch (err) {
         applied = false;
         ConduitGrpcSdk.Logger.error(err as Error);
@@ -559,6 +567,10 @@ export default class AdminModule {
     }
     // a failed entry is retried by the next sync
     if (applied) this.lastStateRoutes = serialized;
+    // taken as stored: the stored rows are read again and applied to them
+    if (needsApply && this.databaseHandled) {
+      this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
+    }
   }
 
   /**
@@ -648,9 +660,15 @@ export default class AdminModule {
     for (const entry of entries) {
       try {
         this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName, true);
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+          key => key !== entry.url,
+        );
       } catch (err) {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
+    }
+    if (entries.length > 0 && this.databaseHandled) {
+      this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
     }
     ConduitGrpcSdk.Logger.log('Recovered routes');
   }
@@ -731,7 +749,8 @@ export default class AdminModule {
     // Only handle admin-specific database operations
     this.scheduleMiddlewareApply();
     this.databaseHandled = true;
-    // before any route is rebuilt, so that patched routes are never served unpatched
+    // Recovery and bus routes are taken as stored; the copy is for the registrations of
+    // modules that arrive from now on, which are patched from it before they are served.
     await this.refreshStoredMiddleware().catch(err =>
       ConduitGrpcSdk.Logger.warn(
         `Could not load stored middleware before recovery: ${(err as Error)?.message}`,
@@ -843,16 +862,19 @@ export default class AdminModule {
       middlewares,
       moduleUrl!,
     )!;
+    const previous = [...(route.options!.middlewares ?? [])];
+    // State first: when it fails nothing was patched in memory, so this core never
+    // serves a middleware chain the caller was told failed
+    await this.updateStateForMiddlewarePatch(middlewares, path, action);
     this.setGrpcRouteMiddleware(url, routeIndex, middlewares);
     this._router.patchRouteMiddlewares({
       path: path,
       action: action as ConduitRouteActions,
       middlewares: middlewares,
     });
-    await this.updateStateForMiddlewarePatch(middlewares, path, action);
     if (!persist) return;
-    // The copy follows memory before the database write, so that a registration
-    // arriving meanwhile is not patched with the old rows; restored when the write fails.
+    // The copy follows memory (no await in between), so that a registration arriving
+    // meanwhile is not patched with the old rows; everything is undone when the write fails.
     const key = routeKey(action, path);
     const copyBefore = this._storedMiddleware?.get(key);
     this._storedMiddleware?.set(
@@ -871,6 +893,13 @@ export default class AdminModule {
     } catch (e) {
       if (copyBefore) this._storedMiddleware?.set(key, copyBefore);
       else this._storedMiddleware?.delete(key);
+      this.setGrpcRouteMiddleware(url, routeIndex, previous);
+      this._router.patchRouteMiddlewares({
+        path: path,
+        action: action as ConduitRouteActions,
+        middlewares: previous,
+      });
+      await this.updateStateForMiddlewarePatch(previous, path, action).catch(() => {});
       throw e;
     }
   }
@@ -962,6 +991,26 @@ export default class AdminModule {
       );
     }, delayMs);
     this._refreshTimeout.unref();
+  }
+
+  private readonly _skippedMiddlewareWarned = new Set<string>();
+
+  private warnSkippedMiddleware(name: string) {
+    if (this._skippedMiddlewareWarned.has(name)) return;
+    this._skippedMiddlewareWarned.add(name);
+    ConduitGrpcSdk.Logger.warn(
+      `Stored middleware "${name}" is not registered: left out of re-registered admin routes until it is`,
+    );
+  }
+
+  /** Keeps the copy close to the database; called with the periodic state sync. */
+  refreshStoredMiddlewareCopy() {
+    if (this.stopped || !this.databaseHandled) return;
+    this.refreshStoredMiddleware().catch(err =>
+      ConduitGrpcSdk.Logger.warn(
+        `Refreshing stored middleware failed: ${(err as Error)?.message}`,
+      ),
+    );
   }
 
   private async refreshStoredMiddleware() {

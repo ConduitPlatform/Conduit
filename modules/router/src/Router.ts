@@ -7,7 +7,6 @@ import {
   GrpcRequest,
   HealthCheckStatus,
   Indexable,
-  UntypedArray,
 } from '@conduitplatform/grpc-sdk';
 import path from 'path';
 import {
@@ -55,6 +54,8 @@ import { randomUUID } from 'node:crypto';
 import {
   addMissingRoutes,
   parseRouterState,
+  stateEntriesMissingFromMemory,
+  upsertRouteEntry,
   urlsMissingFromState,
 } from './routeStateSync.logic.js';
 import {
@@ -64,6 +65,7 @@ import {
   planTrustedRegistration,
   RegistrationPlan,
   routeKey,
+  sameRoutes,
   storedAfterPatch,
   StoredPatchIndex,
 } from './middlewarePatch.logic.js';
@@ -332,11 +334,28 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
    * rising edge would not register them again.
    */
   private async syncRoutesToState() {
-    const held = this._grpcRoutes;
-    if (Object.keys(held).length === 0) return;
     const raw = await this.grpcSdk.state!.getState();
     const stateRaw = parseRouterState(raw);
     const registered = await this.registeredModuleUrls();
+    // state -> memory: a bus message of another replica's registration may have been lost
+    for (const entry of stateEntriesMissingFromMemory(
+      stateRaw,
+      this._grpcRoutes,
+      registered,
+    )) {
+      try {
+        this.internalRegisterRoute(entry.routes as RouteT[], entry.url, undefined, true);
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+          key => key !== entry.url,
+        );
+        this.scheduleMiddlewareApply(false, BUS_APPLY_DELAY_MS);
+        ConduitGrpcSdk.Logger.warn(`Took routes of ${entry.url} from the shared state`);
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
+      }
+    }
+    const held = this._grpcRoutes;
+    if (Object.keys(held).length === 0) return;
     if (urlsMissingFromState(held, stateRaw, registered).length === 0) return;
     let added: string[] = [];
     await this.grpcSdk.state!.modifyState(async (existing: Indexable) => {
@@ -356,7 +375,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   async highAvailability() {
     if (this._haInitialized) return;
     this._haInitialized = true;
-    // before any route is rebuilt, so that patched routes are never served unpatched
+    // Recovery and bus routes are taken as stored; the copy is for the registrations of
+    // modules that arrive from now on, which are patched from it before they are served.
     await this.refreshStoredMiddleware().catch(err =>
       ConduitGrpcSdk.Logger.warn(
         `Could not load stored middleware before recovery: ${(err as Error)?.message}`,
@@ -391,25 +411,18 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   updateState(routes: RegisterConduitRouteRequest_PathDefinition[], url: string) {
+    let changed = true;
     this.grpcSdk
       .state!.modifyState(async (existingState: Indexable) => {
-        const state = existingState ?? {};
-        if (!state.routes) state.routes = [];
-        const routesArr = state.routes as UntypedArray;
-        const index = routesArr.findIndex((val: { url?: string }) => val.url === url);
-        if (index !== -1) {
-          routesArr[index] = { routes, url };
-        } else {
-          routesArr.push({
-            routes,
-            url,
-          });
-        }
-        return state;
+        const result = upsertRouteEntry(existingState, url, routes, sameRoutes);
+        changed = result.changed;
+        return result.state;
       })
       .then(() => {
-        this.publishRouteData(routes, url);
-        ConduitGrpcSdk.Logger.log('Updated routes state');
+        if (changed) {
+          this.publishRouteData(routes, url);
+          ConduitGrpcSdk.Logger.log('Updated routes state');
+        }
       })
       .catch(e => {
         console.error(e);
@@ -463,13 +476,14 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         call.request.routerUrl,
         moduleName as string,
       );
-      // a replay of what is already served (modules replay on every router start) is
-      // neither rebuilt nor written nor published
+      // A replay of what is already served is not rebuilt, but the state is still
+      // compared: it is written (and published) only when it differs, which repairs a
+      // replica that missed the announcement and a state entry that was lost.
+      this.updateState(
+        plan.routes as unknown as RegisterConduitRouteRequest_PathDefinition[],
+        call.request.routerUrl,
+      );
       if (plan.changed) {
-        this.updateState(
-          plan.routes as unknown as RegisterConduitRouteRequest_PathDefinition[],
-          call.request.routerUrl,
-        );
         this.scheduleMiddlewareApply(false, plan.needsApply ? 0 : undefined);
       }
     } catch (err) {
@@ -491,7 +505,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   ): RegistrationPlan<RouteT> {
     const plan = trusted
       ? planTrustedRegistration(this._grpcRoutes[url], incoming)
-      : planRegistration(this._grpcRoutes[url], incoming, this._storedMiddleware);
+      : planRegistration(this._grpcRoutes[url], incoming, this._storedMiddleware, {
+          isRegistered: name => this._internalRouter.hasMiddleware(name),
+          onSkipped: name => this.warnSkippedMiddleware(name),
+        });
     if (!plan.changed) return plan;
     const routes = plan.routes;
     // the patches could not be applied to these definitions: the next run must retry the url
@@ -828,6 +845,16 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       delayMs ?? (retry ? MIDDLEWARE_APPLY_RETRY_MS : 3000),
     );
     this._refreshTimeout.unref();
+  }
+
+  private readonly _skippedMiddlewareWarned = new Set<string>();
+
+  private warnSkippedMiddleware(name: string) {
+    if (this._skippedMiddlewareWarned.has(name)) return;
+    this._skippedMiddlewareWarned.add(name);
+    ConduitGrpcSdk.Logger.warn(
+      `Stored middleware "${name}" is not registered: left out of re-registered routes until it is`,
+    );
   }
 
   private async refreshStoredMiddleware() {

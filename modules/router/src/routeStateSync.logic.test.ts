@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   addMissingRoutes,
   parseRouterState,
+  stateEntriesMissingFromMemory,
+  upsertRouteEntry,
   urlsMissingFromState,
 } from './routeStateSync.logic.js';
 
@@ -72,5 +74,73 @@ describe('addMissingRoutes', () => {
   it('creates the routes array when the state has none', () => {
     const out = addMissingRoutes({}, { 'c:1': [r('c')] }, registered);
     assert.deepEqual(out.state.routes, [{ url: 'c:1', routes: [r('c')] }]);
+  });
+});
+
+const eq = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+describe('upsertRouteEntry', () => {
+  it('adds a missing entry and reports a change', () => {
+    const result = upsertRouteEntry({ routes: [] }, 'a:1', [r('a')], eq);
+    assert.equal(result.changed, true);
+    assert.deepEqual(result.state.routes, [{ routes: [r('a')], url: 'a:1' }]);
+    assert.equal(upsertRouteEntry(null, 'a:1', [r('a')], eq).changed, true);
+  });
+
+  it('leaves an identical entry alone, so a replay writes and publishes nothing', () => {
+    const state = { routes: [{ url: 'a:1', routes: [r('a')] }] };
+    const result = upsertRouteEntry(state, 'a:1', [r('a')], eq);
+    assert.equal(result.changed, false);
+    assert.equal(result.state, state);
+  });
+
+  it('replaces a differing entry in place and keeps the others', () => {
+    const state = {
+      routes: [
+        { url: 'a:1', routes: [r('old')] },
+        { url: 'b:1', routes: [r('b')] },
+      ],
+    };
+    const result = upsertRouteEntry(state, 'a:1', [r('a')], eq);
+    assert.equal(result.changed, true);
+    assert.deepEqual(result.state.routes, [
+      { routes: [r('a')], url: 'a:1' },
+      { url: 'b:1', routes: [r('b')] },
+    ]);
+  });
+});
+
+describe('stateEntriesMissingFromMemory', () => {
+  const state = {
+    routes: [
+      { url: 'a:1', routes: [r('a')] },
+      { url: 'b:1', routes: [r('b')] },
+      { url: 'c:1', routes: [r('c')] },
+      { url: 'a:1', routes: [] },
+    ],
+  };
+
+  it('reports registered urls the state has and memory lacks', () => {
+    const missing = stateEntriesMissingFromMemory(state, { 'a:1': [r('a')] }, registered);
+    assert.deepEqual(
+      missing.map(e => e.url),
+      ['b:1', 'c:1'],
+    );
+  });
+
+  it('skips modules no longer registered, empty entries and absent state', () => {
+    assert.deepEqual(
+      stateEntriesMissingFromMemory(state, {}, new Set(['b:1'])).map(e => e.url),
+      ['b:1'],
+    );
+    assert.deepEqual(stateEntriesMissingFromMemory(null, {}, registered), []);
+    assert.deepEqual(
+      stateEntriesMissingFromMemory(
+        { routes: [{ url: 'a:1', routes: [] }] },
+        {},
+        registered,
+      ),
+      [],
+    );
   });
 });

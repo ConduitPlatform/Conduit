@@ -88,6 +88,7 @@ export default class ConfigManager {
     this.serviceDiscovery.onStateSynced(state => {
       adminModule.syncRoutesFromState(state);
       adminModule.repairRoutesInState(state);
+      adminModule.refreshStoredMiddlewareCopy();
     });
   }
 

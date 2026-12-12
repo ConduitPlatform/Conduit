@@ -270,6 +270,13 @@ export abstract class ConduitRouter {
     this.cleanupRoutes(routes);
   }
 
+  /** Whether a middleware registered through gRPC by that name is currently known. */
+  hasMiddleware(name: string): boolean {
+    return (
+      !!this._middlewares && Object.prototype.hasOwnProperty.call(this._middlewares, name)
+    );
+  }
+
   filterMiddlewaresPatch(
     routeMiddlewares: string[],
     patchMiddlewares: string[],

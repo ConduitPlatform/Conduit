@@ -53,3 +53,45 @@ export function addMissingRoutes(
   }
   return { state: { ...state, routes }, added };
 }
+
+/**
+ * Writes the url's routes into the state unless the entry already holds exactly these.
+ * Meant for the state modifier: `changed` tells whether anything has to be written and
+ * published, so a replay of what is stored stays silent.
+ */
+export function upsertRouteEntry(
+  state: RouterState | null | undefined,
+  url: string,
+  routes: unknown[],
+  same: (a: unknown, b: unknown) => boolean,
+): { state: RouterState; changed: boolean } {
+  const base: RouterState = state && typeof state === 'object' ? state : {};
+  const entries = Array.isArray(base.routes) ? [...base.routes] : [];
+  const index = entries.findIndex(entry => entry.url === url);
+  if (index !== -1 && same(entries[index].routes, routes)) {
+    return { state: base, changed: false };
+  }
+  if (index !== -1) entries[index] = { routes, url };
+  else entries.push({ routes, url });
+  return { state: { ...base, routes: entries }, changed: true };
+}
+
+/**
+ * Urls the state has routes for that this replica does not hold, for modules that are
+ * still registered. A peer may have missed the bus message that announced them.
+ */
+export function stateEntriesMissingFromMemory(
+  state: RouterState | null | undefined,
+  held: Readonly<Record<string, readonly unknown[]>>,
+  registeredUrls: ReadonlySet<string>,
+): StateRouteEntry[] {
+  return (state?.routes ?? []).filter(
+    entry =>
+      !!entry &&
+      typeof entry.url === 'string' &&
+      Array.isArray(entry.routes) &&
+      entry.routes.length > 0 &&
+      registeredUrls.has(entry.url) &&
+      held[entry.url] === undefined,
+  );
+}
