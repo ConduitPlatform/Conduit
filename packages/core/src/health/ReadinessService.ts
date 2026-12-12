@@ -47,6 +47,14 @@ export class ReadinessService {
 
     checks.push(this.checkCoreInitialized());
     checks.push(this.checkCoreGrpc());
+    if (this.coreHealth.isShuttingDown?.()) {
+      checks.push({
+        name: 'core.shutdown',
+        status: 'fail',
+        message: 'Core is shutting down',
+        latencyMs: 0,
+      });
+    }
 
     if (this.config.checkRedis) {
       checks.push(

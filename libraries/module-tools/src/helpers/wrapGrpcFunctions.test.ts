@@ -136,3 +136,54 @@ describe('wrapGrpcFunctions module-name handling', () => {
     }
   });
 });
+
+describe('wrapGrpcFunctions call gate', () => {
+  function gated(reason: () => string | undefined) {
+    let calls = 0;
+    const wrapped = wrapGrpcFunctions(
+      {
+        unary: (_call: unknown, callback: (e: unknown, r?: unknown) => void) => {
+          calls++;
+          callback(null, {});
+        },
+        stream: () => {
+          calls++;
+        },
+      },
+      () => {},
+      true,
+      reason,
+    );
+    return { wrapped, calls: () => calls };
+  }
+
+  it('answers unary calls with UNAVAILABLE and skips the handler while gated', () => {
+    const { wrapped, calls } = gated(() => 'starting');
+    let error: any;
+    wrapped.unary({ metadata: new Metadata() }, (e: unknown) => (error = e));
+    assert.equal(error.code, status.UNAVAILABLE);
+    assert.match(error.message, /starting/);
+    assert.equal(calls(), 0);
+  });
+
+  it('answers streaming calls (no callback) with UNAVAILABLE on the stream', () => {
+    const { wrapped, calls } = gated(() => 'shutting down');
+    const emitted: any[] = [];
+    wrapped.stream({
+      metadata: new Metadata(),
+      emit: (_event: string, err: unknown) => emitted.push(err),
+    });
+    assert.equal(emitted[0].code, status.UNAVAILABLE);
+    assert.equal(calls(), 0);
+  });
+
+  it('lets calls through once the gate opens', () => {
+    let reason: string | undefined = 'starting';
+    const { wrapped, calls } = gated(() => reason);
+    reason = undefined;
+    let error: unknown = 'unset';
+    wrapped.unary({ metadata: new Metadata() }, (e: unknown) => (error = e));
+    assert.equal(error, null);
+    assert.equal(calls(), 1);
+  });
+});

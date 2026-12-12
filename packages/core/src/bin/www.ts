@@ -4,6 +4,7 @@ import { Core } from '../Core.js';
 import { isNaN } from 'lodash-es';
 import { assertGrpcKeyConfigured } from '@conduitplatform/module-tools';
 import { assertMasterKeyConfigured } from '../admin/utils/masterKey.js';
+import { installShutdownHandlers } from '../shutdown.js';
 
 bootstrap();
 
@@ -11,7 +12,8 @@ function bootstrap() {
   assertMasterKeyConfigured();
   assertGrpcKeyConfigured();
   const grpcPort = getGrpcPort();
-  Core.getInstance(grpcPort);
+  const core = Core.getInstance(grpcPort);
+  installShutdownHandlers(core.grpcServer);
 }
 
 function getGrpcPort() {

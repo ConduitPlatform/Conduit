@@ -29,6 +29,7 @@ import {
 } from '../models/index.js';
 
 import escapeStringRegexp from 'escape-string-regexp';
+import { socketPushFailed } from '../utils/socketPushFailed.js';
 
 export class AdminHandlers {
   private readonly routingManager: RoutingManager;
@@ -141,17 +142,21 @@ export class AdminHandlers {
         .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
       return createdRoom;
     });
-    this.grpcSdk.router?.socketPush({
-      event: 'join-room',
-      receivers: participants,
-      rooms: [chatRoom._id],
-    });
-    this.grpcSdk.router?.socketPush({
-      event: 'room-joined',
-      receivers: participants,
-      rooms: [],
-      data: JSON.stringify({ room: chatRoom._id, roomName: chatRoom.name }),
-    });
+    this.grpcSdk.router
+      ?.socketPush({
+        event: 'join-room',
+        receivers: participants,
+        rooms: [chatRoom._id],
+      })
+      ?.catch(socketPushFailed);
+    this.grpcSdk.router
+      ?.socketPush({
+        event: 'room-joined',
+        receivers: participants,
+        rooms: [],
+        data: JSON.stringify({ room: chatRoom._id, roomName: chatRoom.name }),
+      })
+      ?.catch(socketPushFailed);
     this.grpcSdk.bus?.publish(
       'chat:create:ChatRoom',
       JSON.stringify({
@@ -242,11 +247,13 @@ export class AdminHandlers {
       await this.invalidateMembershipCache(roomId);
       this.grpcSdk.bus?.publish('chat:deleteRoom:ChatRoom', JSON.stringify({ roomId }));
       for (const userId of participantIds) {
-        this.grpcSdk.router?.socketPush({
-          event: 'leave-room',
-          receivers: [userId],
-          rooms: [roomId],
-        });
+        this.grpcSdk.router
+          ?.socketPush({
+            event: 'leave-room',
+            receivers: [userId],
+            rooms: [roomId],
+          })
+          ?.catch(socketPushFailed);
         this.grpcSdk.bus?.publish(
           'chat:leaveRoom:ChatRoom',
           JSON.stringify({ roomId, user: userId }),
@@ -305,17 +312,21 @@ export class AdminHandlers {
     });
 
     await this.invalidateMembershipCache(room._id);
-    this.grpcSdk.router?.socketPush({
-      event: 'join-room',
-      receivers: usersToAdd,
-      rooms: [room._id],
-    });
-    this.grpcSdk.router?.socketPush({
-      event: 'room-joined',
-      receivers: usersToAdd,
-      rooms: [],
-      data: JSON.stringify({ room: room._id, roomName: room.name }),
-    });
+    this.grpcSdk.router
+      ?.socketPush({
+        event: 'join-room',
+        receivers: usersToAdd,
+        rooms: [room._id],
+      })
+      ?.catch(socketPushFailed);
+    this.grpcSdk.router
+      ?.socketPush({
+        event: 'room-joined',
+        receivers: usersToAdd,
+        rooms: [],
+        data: JSON.stringify({ room: room._id, roomName: room.name }),
+      })
+      ?.catch(socketPushFailed);
     this.grpcSdk.bus?.publish(
       'chat:addParticipant:ChatRoom',
       JSON.stringify(updatedRoom ?? room),
@@ -405,11 +416,13 @@ export class AdminHandlers {
 
     await this.invalidateMembershipCache(room._id);
     for (const userId of removedUsers) {
-      this.grpcSdk.router?.socketPush({
-        event: 'leave-room',
-        receivers: [userId],
-        rooms: [roomId],
-      });
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'leave-room',
+          receivers: [userId],
+          rooms: [roomId],
+        })
+        ?.catch(socketPushFailed);
       this.grpcSdk.bus?.publish(
         'chat:leaveRoom:ChatRoom',
         JSON.stringify({ roomId, user: userId }),

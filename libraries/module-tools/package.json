@@ -24,7 +24,7 @@
   "scripts": {
     "prepublish": "npm run build",
     "build": "rimraf dist && tsup",
-    "test": "node --experimental-strip-types --test src/utilities/reconcileModuleConfig.test.ts src/logging/fileTransports.test.ts src/utilities/accessTokenVerifier.logic.test.ts src/routing/hydrateUser.test.ts src/utilities/accessTokenVerifier.test.ts src/routing/hydrateWrapper.test.ts src/routing/errorWrapper.test.ts src/utilities/busMessage.test.ts src/utilities/grpcKey.test.ts src/helpers/wrapGrpcFunctions.test.ts src/utilities/peerTransitions.test.ts src/utilities/redactSensitiveConfig.test.ts"
+    "test": "node --experimental-strip-types --test src/utilities/reconcileModuleConfig.test.ts src/logging/fileTransports.test.ts src/utilities/accessTokenVerifier.logic.test.ts src/routing/hydrateUser.test.ts src/utilities/accessTokenVerifier.test.ts src/routing/hydrateWrapper.test.ts src/routing/errorWrapper.test.ts src/utilities/busMessage.test.ts src/utilities/grpcKey.test.ts src/helpers/wrapGrpcFunctions.test.ts src/utilities/peerTransitions.test.ts src/utilities/redactSensitiveConfig.test.ts src/utilities/moduleHealth.test.ts src/utilities/envNumbers.test.ts src/utilities/registrationRetry.test.ts src/utilities/periodicWarning.test.ts src/utilities/shutdownSequence.test.ts src/utilities/routeRegistration.test.ts src/utilities/replayScheduler.test.ts src/routing/routeRegistrationRecovery.test.ts src/utilities/routerStarted.test.ts"
   },
   "license": "MIT",
   "dependencies": {

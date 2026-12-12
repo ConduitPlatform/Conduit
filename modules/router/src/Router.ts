@@ -7,9 +7,9 @@ import {
   GrpcRequest,
   HealthCheckStatus,
   Indexable,
-  UntypedArray,
 } from '@conduitplatform/grpc-sdk';
 import path from 'path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   ConduitMiddleware,
   ConduitRequest,
@@ -51,12 +51,47 @@ import {
   throttledLogger,
 } from './security/jwtAuthMiddleware.logic.js';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import {
+  addMissingRoutes,
+  parseRouterState,
+  stateEntriesMissingFromMemory,
+  upsertRouteEntry,
+  urlsMissingFromState,
+} from './routeStateSync.logic.js';
+import {
+  applyStoredChain,
+  changedStoredKeys,
+  indexStoredMiddleware,
+  parseMiddlewarePatchedEvent,
+  reappliedChain,
+  planRegistration,
+  planTrustedRegistration,
+  RegistrationPlan,
+  routeKey,
+  sameRoutes,
+  storedAfterPatch,
+  StoredMiddleware,
+  StoredPatchIndex,
+  unregisteredStored,
+} from './middlewarePatch.logic.js';
+import { createSingleFlight } from './singleFlight.js';
 import { socketSettingsFromConfig } from './config/socketSettings.js';
 import {
   createEventRelayPusher,
   createEventsSocket,
   EventRelayManager,
 } from './event-relays/index.js';
+
+// Within the shutdown hook budget (at least a third of SHUTDOWN_TIMEOUT_MS, 5s by default).
+const HTTP_CLOSE_TIMEOUT_MS = 4000;
+
+const DEFAULT_STATE_SYNC_INTERVAL_MS = 30000;
+const MIDDLEWARE_APPLY_RETRY_MS = 15000;
+const MIDDLEWARE_APPLY_MAX_RETRIES = 20;
+// after routes arrive by bus: the sender's database write has landed by then
+const BUS_APPLY_DELAY_MS = 3000;
+export const MIDDLEWARE_PATCHED_EVENT = 'router:middleware-patched';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,7 +125,14 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private _sdkRoutes: { path: string; action: string }[] = [];
   private database: DatabaseProvider;
   private hasAppliedMiddleware: string[] = [];
+  // In-memory copy of the AppMiddleware rows, so that (re)registered routes get their
+  // stored patches before they are served. Null until the first successful read.
+  private _storedMiddleware: StoredPatchIndex | null = null;
   private _refreshTimeout: NodeJS.Timeout | null = null;
+  private _middlewareRetries = 0;
+  private _stateSyncTimer: NodeJS.Timeout | null = null;
+  private _stateSyncStopped = false;
+  private _startAnnounced = false;
   private _haInitialized = false;
   private eventRelayManager: EventRelayManager;
   private eventsSocket?: ConduitSocket;
@@ -224,47 +266,188 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
     await this.highAvailability();
     this.updateHealth(HealthCheckStatus.SERVING);
+    if (!this._startAnnounced) {
+      this._startAnnounced = true;
+      // recovery is done and registrations are accepted: modules replay their routes
+      this.announceStarted();
+    }
+  }
+
+  /**
+   * Modules cannot see a restart of the router when a new replica is ready before the
+   * old one stops. A fresh id per publish lets listeners tell announcements apart.
+   */
+  private announceStarted() {
+    try {
+      const result: unknown = this.grpcSdk.bus?.publish('router:started', randomUUID());
+      Promise.resolve(result).catch(err =>
+        ConduitGrpcSdk.Logger.warn(`Failed to announce router start: ${err}`),
+      );
+    } catch (err) {
+      ConduitGrpcSdk.Logger.warn(`Failed to announce router start: ${err}`);
+    }
+  }
+
+  private stateSyncIntervalMs() {
+    const value = parseInt(process.env.ROUTER_STATE_SYNC_INTERVAL_MS ?? '', 10);
+    return Number.isFinite(value) && value > 0 ? value : DEFAULT_STATE_SYNC_INTERVAL_MS;
+  }
+
+  private scheduleStateSync() {
+    if (this._stateSyncStopped) return;
+    // re-armed after each run so that runs never overlap
+    this._stateSyncTimer = setTimeout(() => {
+      // another replica may have patched routes since: keep the copy close to the database
+      this.refreshStoredMiddleware()
+        .catch(err =>
+          ConduitGrpcSdk.Logger.warn(
+            `Refreshing stored middleware failed: ${(err as Error)?.message}`,
+          ),
+        )
+        .then(() => this.syncRoutesToState())
+        .catch(err =>
+          ConduitGrpcSdk.Logger.warn(`Routes state anti-entropy failed: ${err}`),
+        )
+        .finally(() => this.scheduleStateSync());
+    }, this.stateSyncIntervalMs());
+    this._stateSyncTimer.unref();
+  }
+
+  private stopStateSync() {
+    this._stateSyncStopped = true;
+    if (this._stateSyncTimer) clearTimeout(this._stateSyncTimer);
+    this._stateSyncTimer = null;
+    if (this._refreshTimeout) clearTimeout(this._refreshTimeout);
+    this._refreshTimeout = null;
+  }
+
+  private async registeredModuleUrls() {
+    const urls = new Set<string>();
+    for (const m of await this.grpcSdk.config.moduleList()) {
+      if (m?.url) urls.add(m.url);
+    }
+    // core registers its routes here too, but is not part of the module list
+    try {
+      const core = await this.grpcSdk.config.getModuleUrlByName('core');
+      if (core?.url) urls.add(core.url);
+    } catch {
+      // only core's own routes are skipped this round
+    }
+    return urls;
+  }
+
+  /**
+   * Recovery only ever reads the state. When Redis lost it (or an entry), a router that
+   * starts later would come up without those routes, and modules that never saw a
+   * rising edge would not register them again.
+   */
+  private async syncRoutesToState() {
+    const raw = await this.grpcSdk.state!.getState();
+    const stateRaw = parseRouterState(raw);
+    const registered = await this.registeredModuleUrls();
+    // state -> memory: a bus message of another replica's registration may have been lost
+    for (const entry of stateEntriesMissingFromMemory(
+      stateRaw,
+      this._grpcRoutes,
+      registered,
+    )) {
+      try {
+        this.internalRegisterRoute(entry.routes as RouteT[], entry.url, undefined, true);
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+          key => key !== entry.url,
+        );
+        this.scheduleMiddlewareApply(false, BUS_APPLY_DELAY_MS);
+        ConduitGrpcSdk.Logger.warn(`Took routes of ${entry.url} from the shared state`);
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
+      }
+    }
+    const held = this._grpcRoutes;
+    if (Object.keys(held).length === 0) return;
+    if (urlsMissingFromState(held, stateRaw, registered).length === 0) return;
+    let added: string[] = [];
+    await this.grpcSdk.state!.modifyState(async (existing: Indexable) => {
+      // re-checked under the lock: an entry written meanwhile is never replaced
+      const result = addMissingRoutes(existing ?? {}, this._grpcRoutes, registered);
+      added = result.added;
+      return result.state;
+    });
+    if (added.length === 0) return;
+    ConduitGrpcSdk.Logger.warn(
+      `Wrote ${added.length} route entries missing from the shared state back: ${added.join(', ')}`,
+    );
+    // an empty state means Redis lost its data: other routers' routes are gone as well
+    if (!stateRaw) this.announceStarted();
   }
 
   async highAvailability() {
     if (this._haInitialized) return;
     this._haInitialized = true;
+    // Recovery and bus routes are taken as stored; the copy is for the registrations of
+    // modules that arrive from now on, which are patched from it before they are served.
+    await this.refreshStoredMiddleware().catch(err =>
+      ConduitGrpcSdk.Logger.warn(
+        `Could not load stored middleware before recovery: ${(err as Error)?.message}`,
+      ),
+    );
     await this.recoverFromState();
     this.grpcSdk.bus!.subscribe(
       'router',
       (message: string) => {
         const messageParsed = JSON.parse(message);
         try {
-          this.internalRegisterRoute(messageParsed.routes, messageParsed.url);
+          // as sent; the follow-up run reads the stored rows again (the sender's write
+          // has landed by then) and patches what an older sender did not
+          this.internalRegisterRoute(
+            messageParsed.routes,
+            messageParsed.url,
+            undefined,
+            true,
+          );
+          this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+            key => key !== messageParsed.url,
+          );
+          this.scheduleMiddlewareApply(false, BUS_APPLY_DELAY_MS);
         } catch (err) {
           ConduitGrpcSdk.Logger.error(err as Error);
         }
       },
       'router-ha',
     );
+    // Only names the route: every replica reads the rows itself, the database stays the
+    // source of truth. A lost message is repaired by the periodic refresh.
+    this.grpcSdk.bus!.subscribe(
+      MIDDLEWARE_PATCHED_EVENT,
+      (message: string) => {
+        if (!parseMiddlewarePatchedEvent(message)) {
+          ConduitGrpcSdk.Logger.error('Dropping malformed middleware-patched message');
+          return;
+        }
+        this.refreshStoredMiddleware().catch(err =>
+          ConduitGrpcSdk.Logger.warn(
+            `Refreshing stored middleware failed: ${(err as Error)?.message}`,
+          ),
+        );
+      },
+      'router-middleware-patched',
+    );
     this.scheduleMiddlewareApply();
+    this.scheduleStateSync();
   }
 
   updateState(routes: RegisterConduitRouteRequest_PathDefinition[], url: string) {
+    let changed = true;
     this.grpcSdk
       .state!.modifyState(async (existingState: Indexable) => {
-        const state = existingState ?? {};
-        if (!state.routes) state.routes = [];
-        const routesArr = state.routes as UntypedArray;
-        const index = routesArr.findIndex((val: { url?: string }) => val.url === url);
-        if (index !== -1) {
-          routesArr[index] = { routes, url };
-        } else {
-          routesArr.push({
-            routes,
-            url,
-          });
-        }
-        return state;
+        const result = upsertRouteEntry(existingState, url, routes, sameRoutes);
+        changed = result.changed;
+        return result.state;
       })
       .then(() => {
-        this.publishRouteData(routes, url);
-        ConduitGrpcSdk.Logger.log('Updated routes state');
+        if (changed) {
+          this.publishRouteData(routes, url);
+          ConduitGrpcSdk.Logger.log('Updated routes state');
+        }
       })
       .catch(e => {
         console.error(e);
@@ -313,14 +496,21 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         call.request.routerUrl = result.url;
       }
 
-      this.internalRegisterRoute(
+      const plan = this.internalRegisterRoute(
         call.request.routes as RouteT[],
         call.request.routerUrl,
         moduleName as string,
       );
-
-      this.updateState(call.request.routes, call.request.routerUrl);
-      this.scheduleMiddlewareApply();
+      // A replay of what is already served is not rebuilt, but the state is still
+      // compared: it is written (and published) only when it differs, which repairs a
+      // replica that missed the announcement and a state entry that was lost.
+      this.updateState(
+        plan.routes as unknown as RegisterConduitRouteRequest_PathDefinition[],
+        call.request.routerUrl,
+      );
+      if (plan.changed) {
+        this.scheduleMiddlewareApply(false, plan.needsApply ? 0 : undefined);
+      }
     } catch (err) {
       ConduitGrpcSdk.Logger.error(err as Error);
       return callback(grpcCallbackError(err, errors.ROUTE_REGISTRATION_FAILED));
@@ -331,7 +521,25 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     callback(null, {});
   }
 
-  internalRegisterRoute(routes: RouteT[], url: string, moduleName?: string) {
+  internalRegisterRoute(
+    incoming: RouteT[],
+    url: string,
+    moduleName?: string,
+    // bus and state: taken as sent, see planTrustedRegistration
+    trusted = false,
+  ): RegistrationPlan<RouteT> {
+    const plan = trusted
+      ? planTrustedRegistration(this._grpcRoutes[url], incoming)
+      : planRegistration(this._grpcRoutes[url], incoming, this._storedMiddleware, {
+          isRegistered: name => this._internalRouter.hasMiddleware(name),
+          onSkipped: name => this.warnSkippedMiddleware(name),
+        });
+    if (!plan.changed) return plan;
+    const routes = plan.routes;
+    // the patches could not be applied to these definitions: the next run must retry the url
+    if (plan.needsApply) {
+      this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
+    }
     const regularRoutes: RouteT[] = [];
     for (const route of routes) {
       regularRoutes.push(route as RouteT);
@@ -351,6 +559,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
     this._internalRouter.registerRoutes(processedRoutes, url);
     this.cleanupRoutes();
+    return plan;
   }
 
   async socketPush(
@@ -408,11 +617,39 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
   }
 
+  /**
+   * Runs after module-tools stopped the gRPC server. Stops accepting HTTP and socket
+   * connections first, lets in-flight HTTP requests finish (bounded), then tears down
+   * what they may still use: the event relays and the bus.
+   */
   async shutdown(): Promise<void> {
+    // Socket.IO disconnects its clients and closes its own listener.
+    this.stopStateSync();
+    this._internalRouter.stopSockets();
+    await this.closeHttpServer();
     if (this.eventRelayManager) {
       await this.eventRelayManager.stop();
     }
     this.grpcSdk.bus?.quit();
+  }
+
+  private closeHttpServer(): Promise<void> {
+    const server = this._internalRouter.server;
+    return new Promise<void>(resolve => {
+      // never leave the rest of the shutdown waiting for a stuck connection
+      const timer = setTimeout(() => {
+        server.closeAllConnections();
+        resolve();
+      }, HTTP_CLOSE_TIMEOUT_MS);
+      timer.unref();
+      // also calls back (with ERR_SERVER_NOT_RUNNING) when it never listened
+      server.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+      // keep-alive connections without a request would hold close() until they time out
+      server.closeIdleConnections();
+    });
   }
 
   getRegisteredRoutes() {
@@ -477,7 +714,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       if (state.routes) {
         state.routes.forEach((r: any) => {
           try {
-            this.internalRegisterRoute(r.routes, r.url);
+            this.internalRegisterRoute(r.routes, r.url, undefined, true);
           } catch (err) {
             ConduitGrpcSdk.Logger.error(err as Error);
           }
@@ -511,6 +748,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     action: string,
     middlewares: string[],
     moduleUrl?: string,
+    // false: re-applying what is already stored, which must not be stored again
+    persist = true,
   ) {
     let injected: string[] = [];
     let removed: string[] = [];
@@ -526,13 +765,124 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       middlewares,
       moduleUrl!,
     )!;
+    const previous = [...(route.options!.middlewares ?? [])];
+    // State first: when it fails nothing was patched in memory, so this replica never
+    // serves a middleware chain the caller was told failed
+    await this.updateStateForMiddlewarePatch(middlewares, path, action);
+    if (!persist) {
+      // The chain was built before that await. A refresh may have changed the stored rows
+      // (and re-applied the route in memory) meanwhile: it is built again from what is
+      // held now, so that a middleware removed meanwhile is not put back.
+      middlewares = await this.settleStoredChain(
+        url,
+        routeIndex,
+        path,
+        action,
+        middlewares,
+        moduleUrl!,
+      );
+    }
     this.setGrpcRouteMiddleware(url, routeIndex, middlewares);
     this._internalRouter.patchRouteMiddlewares({
       path: path,
       action: action as ConduitRouteActions,
       middlewares: middlewares,
     });
-    await this.updateStateForMiddlewarePatch(middlewares, path, action);
+    if (!persist) return;
+    // The copy follows memory before the database write, so that a registration
+    // arriving meanwhile is not patched with the old rows; restored when the write fails.
+    const key = routeKey(action, path);
+    const copyBefore = this._storedMiddleware?.get(key);
+    this._storedMiddleware?.set(
+      key,
+      storedAfterPatch(copyBefore, path, action, middlewares, injected, removed),
+    );
+    // a refresh that read the rows before this write must not undo the copy and the chain
+    this._patchesInFlight++;
+    this._patchEpoch++;
+    try {
+      await this.storeMiddlewarePatch(
+        path,
+        action,
+        middlewares,
+        injected,
+        removed,
+        moduleUrl!,
+      );
+    } catch (e) {
+      if (copyBefore) this._storedMiddleware?.set(key, copyBefore);
+      else this._storedMiddleware?.delete(key);
+      // the stored patch is what survives a restart: keep memory and state aligned with it
+      this.setGrpcRouteMiddleware(url, routeIndex, previous);
+      this._internalRouter.patchRouteMiddlewares({
+        path: path,
+        action: action as ConduitRouteActions,
+        middlewares: previous,
+      });
+      await this.updateStateForMiddlewarePatch(previous, path, action).catch(() => {});
+      throw e;
+    } finally {
+      this._patchesInFlight--;
+      this._patchEpoch++;
+    }
+    // after the commit, so that a replica that reads the rows on this message sees them
+    try {
+      this.grpcSdk.bus!.publish(
+        MIDDLEWARE_PATCHED_EVENT,
+        JSON.stringify({ path, action }),
+      );
+    } catch (err) {
+      ConduitGrpcSdk.Logger.warn(
+        `Could not announce the middleware patch of ${action} ${path}: ${(err as Error)?.message}`,
+      );
+    }
+  }
+
+  /**
+   * The chain of a re-applied route once its state write is done: built again from the
+   * chain and the stored rows held now, and written again while that differs from what
+   * was written. Nothing awaits between its return and the caller setting memory.
+   */
+  private async settleStoredChain(
+    url: string,
+    routeIndex: number,
+    path: string,
+    action: string,
+    written: string[],
+    moduleUrl: string,
+  ) {
+    const key = routeKey(action, path);
+    for (let pass = 0; pass < 3; pass++) {
+      const held = this.getGrpcRoute(url, routeIndex).options!.middlewares ?? [];
+      const latest = applyStoredChain(held, this._storedMiddleware?.get(key));
+      if (isDeepStrictEqual(latest, written)) return written;
+      try {
+        // as for the first chain: a middleware that is not registered fails the run
+        this._internalRouter.filterMiddlewaresPatch(held, latest, moduleUrl);
+        await this.updateStateForMiddlewarePatch(latest, path, action);
+        written = latest;
+      } catch (err) {
+        await this.updateStateForMiddlewarePatch(held, path, action).catch(() => {});
+        throw err;
+      }
+    }
+    // the rows kept changing under the state writes: the retry of the run settles it
+    await this.updateStateForMiddlewarePatch(
+      this.getGrpcRoute(url, routeIndex).options!.middlewares ?? [],
+      path,
+      action,
+    ).catch(() => {});
+    throw new Error(`Stored middleware of ${action} ${path} changed while applying it`);
+  }
+
+  private async storeMiddlewarePatch(
+    path: string,
+    action: string,
+    middlewares: string[],
+    injected: string[],
+    removed: string[],
+    moduleUrl: string,
+  ) {
     await this.grpcSdk.database!.withOptionalTransaction(async db => {
       const storedMiddlewares = await AppMiddleware.getInstance().findMany(
         { path, action },
@@ -567,19 +917,112 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     });
   }
 
-  scheduleMiddlewareApply() {
+  scheduleMiddlewareApply(retry = false, delayMs?: number) {
+    if (this._stateSyncStopped) return;
+    if (!retry) this._middlewareRetries = 0;
     if (this._refreshTimeout) {
       clearTimeout(this._refreshTimeout);
       this._refreshTimeout = null;
     }
-    this._refreshTimeout = setTimeout(() => {
-      try {
-        this.applyStoredMiddleware();
-      } catch (err) {
-        ConduitGrpcSdk.Logger.error(err as Error);
+    this._refreshTimeout = setTimeout(
+      () => {
+        this._refreshTimeout = null;
+        if (this._stateSyncStopped) return;
+        // async: a try/catch around the call would not see its rejection (database or
+        // core unreachable), and an unhandled one ends the process
+        this.applyStoredMiddleware().catch(err =>
+          ConduitGrpcSdk.Logger.error(err as Error),
+        );
+      },
+      delayMs ?? (retry ? MIDDLEWARE_APPLY_RETRY_MS : 3000),
+    );
+    this._refreshTimeout.unref();
+  }
+
+  private readonly _skippedMiddlewareWarned = new Set<string>();
+
+  private warnSkippedMiddleware(name: string) {
+    if (this._skippedMiddlewareWarned.has(name)) return;
+    this._skippedMiddlewareWarned.add(name);
+    ConduitGrpcSdk.Logger.warn(
+      `Stored middleware "${name}" is not registered: left out of re-registered routes until it is`,
+    );
+  }
+
+  private _patchesInFlight = 0;
+  private _patchEpoch = 0;
+
+  /**
+   * Reads the rows and re-applies every route whose stored chain was added, changed or
+   * removed since the previous copy, whether it was applied before or not. Nothing is
+   * written or logged when nothing changed.
+   */
+  private refreshStoredMiddleware() {
+    return this._refreshFlight();
+  }
+
+  // One read at a time, and a request made during one is answered by a read that starts
+  // after it: reads answering out of order would put an older copy over a newer one.
+  private readonly _refreshFlight = createSingleFlight(() => this.readStoredMiddleware());
+
+  private async readStoredMiddleware() {
+    const epoch = this._patchEpoch;
+    const rows = await AppMiddleware.getInstance().findMany({});
+    // a patch of this replica was written meanwhile: these rows may predate it
+    if (
+      this._storedMiddleware &&
+      (this._patchesInFlight > 0 || epoch !== this._patchEpoch)
+    ) {
+      return;
+    }
+    const previous = this._storedMiddleware;
+    const next = indexStoredMiddleware(rows);
+    this._storedMiddleware = next;
+    for (const key of changedStoredKeys(previous, next)) {
+      this.reapplyStoredRoute(key, previous?.get(key), next.get(key));
+    }
+  }
+
+  private reapplyStoredRoute(
+    key: string,
+    previous: StoredMiddleware[] | undefined,
+    next: StoredMiddleware[] | undefined,
+  ) {
+    const split = key.indexOf(' ');
+    const action = key.slice(0, split);
+    const path = key.slice(split + 1);
+    try {
+      const { url, routeIndex } = this.findGrpcRoute(path, action);
+      const isRegistered = (name: string) => this._internalRouter.hasMiddleware(name);
+      const chain = reappliedChain(
+        this.getGrpcRoute(url, routeIndex).options!.middlewares,
+        previous,
+        next,
+        isRegistered,
+      );
+      // Rows left out for a middleware that is not registered yet are for the apply run,
+      // which retries until it is.
+      if (unregisteredStored(next, isRegistered).length > 0) {
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(k => k !== url);
+        this.scheduleMiddlewareApply();
       }
-      this._refreshTimeout = null;
-    }, 3000);
+      if (!chain) return;
+      // memory only: the sender wrote the shared state, and the database rows are the truth
+      this.setGrpcRouteMiddleware(url, routeIndex, chain);
+      this._internalRouter.patchRouteMiddlewares({
+        path,
+        action: action as ConduitRouteActions,
+        middlewares: chain,
+      });
+      ConduitGrpcSdk.Logger.log(`Stored middleware of ${action} ${path} re-applied`);
+    } catch (err) {
+      // not registered here (yet): its registration reads the copy
+      if ((err as ModuleError)?.conduitCode === errors.GRPC_ROUTE_NOT_FOUND.conduitCode)
+        return;
+      ConduitGrpcSdk.Logger.warn(
+        `Re-applying stored middleware to ${action} ${path} failed: ${(err as Error)?.message}`,
+      );
+    }
   }
 
   private async applyStoredMiddleware() {
@@ -592,34 +1035,68 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       ConduitGrpcSdk.Logger.error(
         'Database is not active, cannot apply stored middleware',
       );
+      this.retryMiddlewareApply();
       return;
     }
+    try {
+      await this.refreshStoredMiddleware();
+    } catch (err) {
+      ConduitGrpcSdk.Logger.warn(
+        `Reading stored middleware failed: ${(err as Error)?.message}`,
+      );
+      this.retryMiddlewareApply();
+      return;
+    }
+    let failed = false;
     for (const key of Object.keys(this._grpcRoutes)) {
+      if (this._stateSyncStopped) return;
       if (this.hasAppliedMiddleware.includes(key)) {
         continue;
       }
-      for (const r of this._grpcRoutes[key]) {
+      let keyApplied = true;
+      for (const r of this._grpcRoutes[key] ?? []) {
         const { path, action, middlewares } = r.options!;
-        const storedMiddleware = await AppMiddleware.getInstance().findMany({
-          path,
-          action,
-        });
-        if (storedMiddleware.length === 0) {
+        const stored = this._storedMiddleware?.get(routeKey(action, path));
+        if (!stored || stored.length === 0) {
           continue;
         }
-        for (const m of storedMiddleware) {
-          if (m.position !== middlewares.indexOf(m.middleware)) {
-            middlewares.splice(m.position, 0, m.middleware);
+        // a copy: the chain in use is only replaced once the patch went through
+        const chain = applyStoredChain(middlewares, stored);
+        if (chain.length === (middlewares ?? []).length) {
+          continue;
+        }
+        try {
+          await this._patchRouteMiddlewares(path, action, chain, undefined, false);
+        } catch (err) {
+          keyApplied = false;
+          // the retries repeat the same failure (a middleware that never registers):
+          // said on the first attempt of a run and when it gives up
+          if (this._middlewareRetries === 0) {
+            ConduitGrpcSdk.Logger.warn(
+              `Applying stored middleware to ${action} ${path} failed: ${(err as Error)?.message}`,
+            );
           }
         }
-        await this._patchRouteMiddlewares(
-          r.options!.path,
-          r.options!.action as ConduitRouteActions,
-          middlewares,
-        ).catch(() => {});
+      }
+      // a failed patch leaves the url unmarked so that the next run retries it
+      if (keyApplied) {
         this.hasAppliedMiddleware.push(key);
+      } else {
+        failed = true;
       }
     }
+    if (failed) this.retryMiddlewareApply();
+  }
+
+  private retryMiddlewareApply() {
+    if (this._middlewareRetries >= MIDDLEWARE_APPLY_MAX_RETRIES) {
+      ConduitGrpcSdk.Logger.warn(
+        'Stored middleware could not be applied to every route, giving up until the next registration',
+      );
+      return;
+    }
+    this._middlewareRetries++;
+    this.scheduleMiddlewareApply(true);
   }
 
   private async updateStateForMiddlewarePatch(
@@ -627,7 +1104,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     path: string,
     action: string,
   ) {
-    this.grpcSdk
+    // returned, so that the ModuleError below reaches the caller instead of being an
+    // unhandled rejection of a detached chain
+    return this.grpcSdk
       .state!.modifyState(async (existingState: Indexable) => {
         const state = existingState ?? {};
         if (!state.routes) state.routes = [];

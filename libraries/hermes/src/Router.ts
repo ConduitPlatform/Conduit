@@ -93,7 +93,14 @@ export abstract class ConduitRouter {
 
   // age is in seconds
   protected storeInCache(hashKey: string, data: Indexable, age: number) {
-    this.grpcSdk.state!.setKey('hash-' + hashKey, JSON.stringify(data), age * 1000);
+    // best effort: a cache that cannot be written must not become an unhandled rejection
+    this.grpcSdk
+      .state!.setKey('hash-' + hashKey, JSON.stringify(data), age * 1000)
+      .catch((err: Error) =>
+        ConduitGrpcSdk.Logger.warn(
+          `Could not store response cache entry: ${err.message}`,
+        ),
+      );
   }
 
   registerMiddleware(middleware: ConduitMiddleware, moduleUrl: string) {
@@ -261,6 +268,13 @@ export abstract class ConduitRouter {
       routes.push({ action: conduitRoute.input.action, path: conduitRoute.input.path });
     }
     this.cleanupRoutes(routes);
+  }
+
+  /** Whether a middleware registered through gRPC by that name is currently known. */
+  hasMiddleware(name: string): boolean {
+    return (
+      !!this._middlewares && Object.prototype.hasOwnProperty.call(this._middlewares, name)
+    );
   }
 
   filterMiddlewaresPatch(

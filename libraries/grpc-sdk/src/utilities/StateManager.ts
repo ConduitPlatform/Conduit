@@ -75,8 +75,31 @@ export class StateManager {
     });
 
     process.on('exit', () => {
-      this.redisClient.quit();
+      if (!this.closed) this.redisClient.quit();
     });
+  }
+
+  private closed = false;
+
+  /**
+   * Closes the Redis connection (also the one Redlock uses), for a graceful shutdown.
+   * A quit never settles while Redis is down, so it is bounded; the connection is
+   * dropped either way. Nothing may use the state afterwards.
+   */
+  async quit(timeoutMs = 1000): Promise<void> {
+    this.closed = true;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([this.redisClient.quit(), timeout]);
+    } catch {
+      // disconnected below
+    } finally {
+      clearTimeout(timer);
+      this.redisClient.disconnect();
+    }
   }
 
   async acquireLock(resource: string, ttl: number = 5000): Promise<Lock> {

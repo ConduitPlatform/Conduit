@@ -9,11 +9,79 @@ import {
 import { Indexable } from '../../interfaces/index.js';
 import { getLogger } from '../../utilities/GrpcSdkContext.js';
 import { ClusterOptions, RedisOptions } from 'ioredis';
+import { status } from '@grpc/grpc-js';
+import { sleep } from '../../utilities/sleep.js';
+import { Backoff, LogThrottle } from '../../utilities/backoff.js';
+import { SingleFlight, StreamRestartPolicy } from '../../utilities/singleFlight.js';
+import { CoreInstanceTokens } from '../../utilities/coreInstanceTokens.js';
+
+const PERMANENT_REGISTRATION_CODES = new Set<number>([
+  status.INVALID_ARGUMENT,
+  status.PERMISSION_DENIED,
+  status.UNAUTHENTICATED,
+]);
+
+/** Retrying cannot fix these: bad GRPC_KEY, missing credentials, invalid request. */
+export function isPermanentRegistrationError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'number' && PERMANENT_REGISTRATION_CODES.has(code);
+}
+
+// what the client's retry middleware retries: a failure with another code is not transient
+const TRANSIENT_CODES = new Set<number>([
+  status.CANCELLED,
+  status.ABORTED,
+  status.UNAVAILABLE,
+]);
+
+/**
+ * Second argument of `core-status-update`. With `quiet`, the stream ended in an
+ * expected way (a recycle by the server, or a failure that is already being reported):
+ * the reconnect should not log, unless it does not succeed promptly, in which case it
+ * calls `onSlow` to log what was held back.
+ */
+export type CoreStatusDetail = { quiet: boolean; onSlow: () => void };
+
+/** Emitted on the module watcher each time core accepted a repeated registration. */
+// An older core (it sends no instance id) cannot tell a recycled connection from a
+// restart. A re-registration this soon after an expected stream recycle is taken as the
+// former: a restarting core needs longer, and recovers what it knew from Redis.
+const QUIET_RECYCLE_WINDOW_MS = 10_000;
+
+export const RE_REGISTERED_EVENT = 'module-re-registered';
+
+export type ReRegisteredInfo = {
+  /**
+   * The answering core is one this process has not registered with before (a restart,
+   * a rollout, another replica), or it sent no instance id (older cores): it may have
+   * lost what the module announced, so the announcements have to be repeated. False
+   * when it is a core already seen, which keeps what it was told.
+   */
+  replayNeeded: boolean;
+};
+
+/** What `registerModule` sent, kept to repeat it when core lost it. */
+type Registration = { name: string; url: string; healthStatus: number };
 
 export class Config extends ConduitModule<typeof ConfigDefinition> {
   private readonly emitter = new EventEmitter();
   private coreLive = false;
   private readonly _serviceHealthStatusGetter?: () => HealthCheckStatus;
+  // at most one module-list stream, whoever asks for it (reconnect path, health probe)
+  private readonly streamFlight = new SingleFlight();
+  private readonly streamRestart = new StreamRestartPolicy();
+  private registration?: Registration;
+  private readonly coreInstances = new CoreInstanceTokens();
+  // a newer re-registration (or a broken stream) supersedes the retries of an older one
+  private reRegistrationEpoch = 0;
+  private readonly reRegisterWarn = new LogThrottle(10_000);
+  private readonly listFailureWarn = new LogThrottle(60_000);
+  private shuttingDown = false;
+  // the last stream ended in an expected recycle and has not been replaced yet
+  private recycled = false;
+  // when the last stream ended in an expected recycle (see QUIET_RECYCLE_WINDOW_MS)
+  private lastQuietRecycleAt = Number.NEGATIVE_INFINITY;
+  private newRegistrationBackoff = () => new Backoff(250, 5000);
 
   constructor(
     moduleName: string,
@@ -115,14 +183,119 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
       url: url.toString(),
       healthStatus: healthStatus as number,
     };
+    this.registration = {
+      name: request.moduleName,
+      url: request.url,
+      healthStatus: request.healthStatus,
+    };
     const self = this;
     return this.client!.registerModule(request).then(res => {
+      // the startup registration: the module announces everything itself right after
+      self.coreInstances.record(res.coreInstanceId);
       self.coreLive = true;
       return res.result;
     });
   }
 
+  /**
+   * Repeats the registration, if the module made one, because core may have lost it
+   * (restart, Redis data loss). Registration is idempotent on core's side. Failures
+   * are retried with backoff in the background until one succeeds, a newer call
+   * supersedes this one or the stream to core breaks (which comes back here).
+   * Never rejects.
+   * @returns whether the first attempt succeeded (true when there was nothing to send)
+   */
+  async reRegister(): Promise<boolean> {
+    const registration = this.registration;
+    if (!registration || this.shuttingDown) return true;
+    const epoch = ++this.reRegistrationEpoch;
+    const result = await this.sendRegistration(registration);
+    if (typeof result === 'object') {
+      this.emitReRegistered(result.replayNeeded);
+      return true;
+    }
+    if (result === 'retry') this.retryRegistration(registration, epoch).catch(() => {});
+    return false;
+  }
+
+  /**
+   * Core accepted a repeated registration, so it may have lost what the module announced
+   * before (config schema, routes). Listeners replay it; see `ConduitGrpcSdk.onReRegistered`.
+   */
+  private emitReRegistered(replayNeeded: boolean) {
+    try {
+      const info: ReRegisteredInfo = { replayNeeded };
+      this.emitter.emit(RE_REGISTERED_EVENT, info);
+    } catch (err) {
+      // a faulty listener must not break the registration path
+      getLogger().error(err as Error);
+    }
+  }
+
+  /** @returns 'permanent' when core refused in a way that retrying cannot change */
+  private async sendRegistration(
+    registration: Registration,
+  ): Promise<{ replayNeeded: boolean } | 'retry' | 'permanent'> {
+    try {
+      // the current health, not the one at first registration: core must not be
+      // told a module that is serving now is still starting
+      let healthStatus = this._serviceHealthStatusGetter
+        ? (this._serviceHealthStatusGetter() as number)
+        : registration.healthStatus;
+      // SERVICE_UNKNOWN is not a valid registration status
+      if (healthStatus === HealthCheckStatus.SERVICE_UNKNOWN) {
+        healthStatus = HealthCheckStatus.UNKNOWN;
+      }
+      const res = await this.client!.registerModule({
+        moduleName: registration.name,
+        url: registration.url,
+        healthStatus,
+      });
+      this.coreLive = true;
+      const quietRecycle = Date.now() - this.lastQuietRecycleAt < QUIET_RECYCLE_WINDOW_MS;
+      return {
+        replayNeeded: this.coreInstances.replayNeeded(res?.coreInstanceId, quietRecycle),
+      };
+    } catch (err) {
+      if (isPermanentRegistrationError(err)) {
+        getLogger().error(
+          `Re-registration with core was refused, not retrying: ${(err as Error)?.message}`,
+        );
+        return 'permanent';
+      }
+      if (this.reRegisterWarn.shouldLog()) {
+        getLogger().warn(
+          `Re-registration with core failed, retrying: ${(err as Error)?.message}`,
+        );
+      }
+      return 'retry';
+    }
+  }
+
+  private async retryRegistration(registration: Registration, epoch: number) {
+    const backoff = this.newRegistrationBackoff();
+    while (epoch === this.reRegistrationEpoch && !this.shuttingDown) {
+      await sleep(backoff.next());
+      if (epoch !== this.reRegistrationEpoch || this.shuttingDown) return;
+      const result = await this.sendRegistration(registration);
+      if (typeof result === 'object') this.emitReRegistered(result.replayNeeded);
+      if (result !== 'retry') return;
+    }
+  }
+
+  /**
+   * The module is going away: from now on it neither re-registers, probes core nor
+   * restarts the module-list stream. Idempotent.
+   */
+  beginShutdown() {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+    // pending registration retries stop at their next check
+    this.reRegistrationEpoch++;
+  }
+
   moduleHealthProbe(name: string, url: string) {
+    if (this.shuttingDown) return;
     const request: ModuleHealthRequest = {
       moduleName: name.toString(),
       url,
@@ -133,17 +306,26 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
     const self = this;
     this.client!.moduleHealthProbe(request)
       .then(res => {
+        if (self.shuttingDown) return;
         if (!res && self.coreLive) {
           getLogger().warn('Core unhealthy');
           self.coreLive = false;
         } else if (res && !self.coreLive) {
-          getLogger().log('Core is live');
+          // after an expected stream recycle this is just the reconnect finishing
+          if (self.recycled) getLogger().info('Core is live');
+          else getLogger().log('Core is live');
           self.coreLive = true;
-          self.watchModules();
+          // the connection came back: core may have lost us, and the stream may be gone
+          self.reRegister().then(() => self.watchModules());
         }
       })
-      .catch(() => {
-        if (self.coreLive) {
+      .catch(err => {
+        if (self.shuttingDown) return;
+        if ((err as { code?: number })?.code === status.NOT_FOUND) {
+          // core answered, but does not know this module
+          self.coreLive = true;
+          self.reRegister();
+        } else if (self.coreLive) {
           getLogger().warn('Core unhealthy');
           self.coreLive = false;
         }
@@ -154,20 +336,78 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
     return this.emitter;
   }
 
-  async watchModules() {
-    if (!this.coreLive) {
-      this.coreLive = true;
-    }
-    this.emitter.emit('serving-modules-update', await this.moduleList().catch());
+  /**
+   * Keeps one module-list stream open. When it ends, by error or normally (servers
+   * close connections periodically), `core-status-update` is emitted after a backoff
+   * and the owner reconnects to core and calls this again. A call while a stream is
+   * running or being restarted does nothing. Never rejects.
+   */
+  async watchModules(): Promise<void> {
+    if (this.shuttingDown || !this.streamFlight.acquire()) return;
+    this.recycled = false;
+    const openedAt = Date.now();
+    let failure: Error | undefined;
     try {
+      this.coreLive = true;
+      this.emitModules(await this.moduleList());
       const call = this.client!.watchModules({});
       for await (const data of call) {
-        this.emitter.emit('serving-modules-update', data.modules);
+        this.emitModules(data.modules);
       }
     } catch (error) {
-      this.coreLive = false;
+      failure = error as Error;
+    }
+    this.coreLive = false;
+    // retries of an older registration belong to the connection that just ended
+    this.reRegistrationEpoch++;
+    if (this.shuttingDown) {
+      this.streamFlight.release();
+      return;
+    }
+    const lived = Date.now() - openedAt;
+    const reason = failure ? failure.message : 'ended by the server';
+    const code = (failure as { code?: unknown } | undefined)?.code;
+    const logFailure = () => {
+      if (failure) getLogger().warn(`Module stream to core failed: ${failure.message}`);
       getLogger().warn('Core unhealthy');
-      this.emitter.emit('core-status-update', HealthCheckStatus.UNKNOWN);
+    };
+    let detail: CoreStatusDetail;
+    if (this.streamRestart.isStable(lived)) {
+      // servers close connections periodically (max connection age): expected
+      getLogger().info(`Stream to core recycled, reconnecting (${reason})`);
+      this.recycled = true;
+      this.lastQuietRecycleAt = Date.now();
+      detail = {
+        quiet: true,
+        onSlow: () => {
+          this.recycled = false;
+          logFailure();
+        },
+      };
+    } else if (
+      typeof code === 'number' &&
+      !TRANSIENT_CODES.has(code) &&
+      !this.listFailureWarn.shouldLog()
+    ) {
+      // the same permanent failure on every attempt: reported once a minute
+      detail = { quiet: true, onSlow: () => {} };
+    } else {
+      logFailure();
+      detail = { quiet: false, onSlow: () => {} };
+    }
+    // still holding the flight: nobody else may open a stream while we wait
+    await sleep(this.streamRestart.delayAfterEnd(lived));
+    this.streamFlight.release();
+    if (this.shuttingDown) return;
+    this.emitter.emit('core-status-update', HealthCheckStatus.UNKNOWN, detail);
+  }
+
+  // a faulty listener must not take the stream down
+  private emitModules(modules: unknown) {
+    try {
+      this.emitter.emit('serving-modules-update', modules);
+    } catch (err) {
+      getLogger().error(err as Error);
     }
   }
 }

@@ -9,6 +9,7 @@ import {
   VectorSimilarity,
   defaultVectorIndexMethod,
   isGrpcStatusError,
+  isLockContention,
   parseErrorPayload,
 } from '@conduitplatform/grpc-sdk';
 import { AdminHandlers } from './admin/index.js';
@@ -16,7 +17,11 @@ import { SchemaAdmin } from './admin/schema.admin.js';
 import { CustomEndpointsAdmin } from './admin/customEndpoints/customEndpoints.admin.js';
 import { DatabaseRoutes } from './routes/index.js';
 import * as models from './models/index.js';
-import { DATABASE_SYSTEM_SCHEMAS } from './models/systemSchemas.js';
+import {
+  DATABASE_SYSTEM_SCHEMAS,
+  DATABASE_SYSTEM_SCHEMA_NAME_SET,
+} from './models/systemSchemas.js';
+import { shouldApplyIncomingSchema } from './utils/schemaPublishing.js';
 import {
   ColumnExistenceRequest,
   ColumnExistenceResponse,
@@ -101,6 +106,7 @@ import { fileURLToPath } from 'node:url';
 import { RealtimeService } from './realtime/index.js';
 import { errors } from './errors.js';
 import { toDatabaseError } from './utils/databaseErrors.js';
+import { runStartupSteps } from './utils/startupSteps.js';
 import {
   DatabaseTransaction,
   transactionOf,
@@ -115,6 +121,20 @@ function importErrorText(e: unknown): string {
   const { message, conduitCode } = parseErrorPayload(e);
   return conduitCode ? `${conduitCode}: ${message}` : message;
 }
+
+// Serialises migrations, system schema sync and index creation across instances.
+// Not the leader-style locks (change stream, views): this one is only held while starting.
+// The lease is auto-extended while the steps run; if Redis fails over and the lease is
+// lost, two instances may overlap, which is acceptable only because every step is
+// idempotent. TTL is short so a crashed holder frees the lock well inside the wait budget.
+const STARTUP_LOCK = 'startup_sync';
+const STARTUP_LOCK_TTL_MS = 15_000;
+// Upper bound for waiting on the lock; once it is spent the steps run without it. With
+// the legacy probes on "" the pod is neither ready nor live until registration, which
+// happens after the steps, so this wait delays readiness.
+const STARTUP_LOCK_WAIT_MS = 45_000;
+const STARTUP_LOCK_ATTEMPT_TIMEOUT_MS = 10_000;
+const STARTUP_LOCK_RETRY_DELAY_MS = 1_000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -164,7 +184,6 @@ export default class DatabaseModule extends ManagedModule<Config> {
   private readonly _activeAdapter: DatabaseAdapter<MongooseSchema | SequelizeSchema>;
   private schemaController?: SchemaController;
   private customEndpointController?: CustomEndpointController;
-  private _authorizationDefinitionsRegistered = false;
   private _databaseRouterWatchDispose: (() => void) | null = null;
   private realtimeService?: RealtimeService;
 
@@ -188,30 +207,88 @@ export default class DatabaseModule extends ManagedModule<Config> {
   }
 
   async onServerStart() {
-    const isReplica = this.grpcSdk.isAvailable('database');
-    await this._activeAdapter.registerSystemSchema(models.DeclaredSchema, isReplica);
-    await this._activeAdapter.registerSystemSchema(models.MigratedSchemas, isReplica);
-    for (const model of DATABASE_SYSTEM_SCHEMAS) {
-      if (
-        model.name === models.DeclaredSchema.name ||
-        model.name === models.MigratedSchemas.name
-      ) {
-        continue;
-      }
-      await this._activeAdapter.registerSystemSchema(model, isReplica);
-    }
-    await this._activeAdapter.retrieveForeignSchemas();
-    await this._activeAdapter.recoverSchemasFromDatabase();
-    await this._activeAdapter.recoverViewsFromDatabase();
-    if (!isReplica) {
-      await runMigrations(this._activeAdapter);
-    }
-    for (const model of DATABASE_SYSTEM_SCHEMAS) {
-      await this._activeAdapter.registerSystemSchema(model, isReplica);
-      if (this._activeAdapter.getDatabaseType() !== 'MongoDB' && !isReplica) {
-        await this._activeAdapter.syncSchema(model.name);
-      }
-    }
+    // Whether a `database` client or peer exists says nothing about whether this
+    // database is up to date (the SDK creates a client for every registered module,
+    // this one included, and during a rolling update the old pod is still serving),
+    // so these steps run on every start, serialised by a lock instead.
+    const adapter = this._activeAdapter;
+    const state = this.grpcSdk.state;
+    await runStartupSteps({
+      steps: [
+        {
+          name: 'register system schemas',
+          run: async () => {
+            await adapter.registerSystemSchema(models.DeclaredSchema);
+            await adapter.registerSystemSchema(models.MigratedSchemas);
+            for (const model of DATABASE_SYSTEM_SCHEMAS) {
+              if (
+                model.name === models.DeclaredSchema.name ||
+                model.name === models.MigratedSchemas.name
+              ) {
+                continue;
+              }
+              await adapter.registerSystemSchema(model);
+            }
+          },
+        },
+        {
+          name: 'recover schemas and views',
+          run: async () => {
+            await adapter.retrieveForeignSchemas();
+            await adapter.recoverSchemasFromDatabase();
+            await adapter.recoverViewsFromDatabase();
+          },
+        },
+        { name: 'run migrations', run: () => runMigrations(adapter) },
+        {
+          // Registering syncs additively on SQL (`sync({ alter: { drop: false } })`), so a
+          // start never drops columns or views another instance may still use. Removing or
+          // retyping a system-schema field therefore has to be an explicit step in
+          // `runMigrations`; the startup sync will not do it.
+          name: 'sync system schemas',
+          run: async () => {
+            for (const model of DATABASE_SYSTEM_SCHEMAS) {
+              await adapter.registerSystemSchema(model);
+            }
+          },
+        },
+        {
+          // Older versions added another UNIQUE constraint per unique column on every
+          // start. Dropping constraints is opt-in; without it, only report.
+          name: 'dedupe unique constraints',
+          run: async () => {
+            // Housekeeping only: whatever goes wrong here must not stop the module.
+            try {
+              const apply = process.env.DB_DEDUPE_UNIQUE_CONSTRAINTS === 'true';
+              const { redundant } = await adapter.dedupeUniqueConstraints(apply);
+              if (!apply && redundant.length > 0) {
+                ConduitGrpcSdk.Logger.warn(
+                  `Found ${redundant.length} redundant duplicate unique constraint(s)/index(es) ` +
+                    'left by earlier versions. Set DB_DEDUPE_UNIQUE_CONSTRAINTS=true to drop them on the next start.',
+                );
+              }
+            } catch (e) {
+              ConduitGrpcSdk.Logger.warn(
+                `Could not check for duplicate unique constraints: ${(e as Error).message}`,
+              );
+            }
+          },
+        },
+      ],
+      runWithLock: state
+        ? fn => state.usingLock(STARTUP_LOCK, STARTUP_LOCK_TTL_MS, fn)
+        : undefined,
+      isContention: isLockContention,
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+      now: () => Date.now(),
+      logger: ConduitGrpcSdk.Logger,
+      waitBudgetMs: STARTUP_LOCK_WAIT_MS,
+      attemptTimeoutMs: STARTUP_LOCK_ATTEMPT_TIMEOUT_MS,
+      retryDelayMs: STARTUP_LOCK_RETRY_DELAY_MS,
+    });
     this.updateHealth(HealthCheckStatus.SERVING);
   }
 
@@ -261,6 +338,10 @@ export default class DatabaseModule extends ManagedModule<Config> {
 
   async onRegister() {
     this.registerInstanceSyncEvents();
+    // Startup steps are done and calls are accepted: let type registries (router,
+    // core admin) re-read schemas. A rolling update never shows this module as down,
+    // so they cannot rely on seeing it come back up.
+    this.grpcSdk.bus?.publish('database:schemas:ready', '');
     const coreHealth = (await this.grpcSdk.core.check()) as unknown as HealthCheckStatus;
     this.onCoreHealthChange(coreHealth);
     this.grpcSdk.core.watch('');
@@ -271,12 +352,12 @@ export default class DatabaseModule extends ManagedModule<Config> {
     if (
       moduleName !== 'authorization' ||
       !serving ||
-      this._authorizationDefinitionsRegistered
+      this._activeAdapter.authorizationDefinitionsRegistered
     ) {
       return;
     }
-    this._authorizationDefinitionsRegistered = true;
-    void this._activeAdapter.registerAuthorizationDefinitions();
+    // marked registered only on success; failures retry with backoff (never rejects)
+    void this._activeAdapter.requestAuthorizationDefinitions();
   }
 
   async initializeMetrics() {
@@ -1246,7 +1327,8 @@ export default class DatabaseModule extends ManagedModule<Config> {
     try {
       if (this._activeAdapter.getDatabaseType() !== 'MongoDB') {
         const schemaName = call.request.schemaName;
-        await this._activeAdapter.syncSchema(schemaName).catch(async () => {
+        // Module-owned schemas, migrated by every start of every replica: additive only.
+        await this._activeAdapter.migrateSchema(schemaName).catch(async () => {
           const views: IView[] = await this._activeAdapter
             .getSchemaModel('Views')
             .model.findMany({});
@@ -1255,7 +1337,7 @@ export default class DatabaseModule extends ManagedModule<Config> {
               await this._activeAdapter.deleteView(view.name);
             }
           }
-          await this._activeAdapter.syncSchema(schemaName);
+          await this._activeAdapter.migrateSchema(schemaName);
         });
       }
       callback(null, {});
@@ -1356,6 +1438,10 @@ export default class DatabaseModule extends ManagedModule<Config> {
   private registerInstanceSyncEvents() {
     this.grpcSdk.bus?.subscribe('database:request:schemas', () => {
       this._activeAdapter.registeredSchemas.forEach(schema => {
+        // System schemas are registered by every replica itself, never shared.
+        if (!shouldApplyIncomingSchema(schema.name, DATABASE_SYSTEM_SCHEMA_NAME_SET)) {
+          return;
+        }
         this._activeAdapter.publishSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
       });
     });
@@ -1363,6 +1449,11 @@ export default class DatabaseModule extends ManagedModule<Config> {
       this.grpcSdk.bus?.subscribe('database:create:schema', async schemaStr => {
         try {
           const syncSchema: ConduitDatabaseSchema = JSON.parse(schemaStr); // @dirty-type-cast
+          if (
+            !shouldApplyIncomingSchema(syncSchema.name, DATABASE_SYSTEM_SCHEMA_NAME_SET)
+          ) {
+            return;
+          }
           delete (syncSchema as any).fieldHash;
           await this._activeAdapter.createSchemaFromAdapter(
             syncSchema,

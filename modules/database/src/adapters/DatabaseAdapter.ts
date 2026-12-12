@@ -35,8 +35,14 @@ import type {
 import { isEqual, isNil } from 'lodash-es';
 import ObjectHash from 'object-hash';
 import { DATABASE_SYSTEM_SCHEMA_NAME_SET } from '../models/systemSchemas.js';
+import { shouldPublishSchema } from '../utils/schemaPublishing.js';
+import { KeyedMutex } from '../utils/keyedMutex.js';
+import { AuthorizationDefinitionSync } from '../utils/authorizationDefinitionSync.js';
 import { migratingComms } from '../permissions/index.js';
 import { errors } from '../errors.js';
+
+// a create or delete queued behind another for one schema name this long is worth a line
+const SCHEMA_LOCK_SLOW_WAIT_MS = 30000;
 
 export abstract class DatabaseAdapter<T extends Schema> {
   registeredSchemas: Map<string, ConduitDatabaseSchema>;
@@ -45,6 +51,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
   foreignSchemaCollections: Set<string> = new Set([]); // not in DeclaredSchemas
   protected readonly maxConnTimeoutMs: number;
   protected grpcSdk: ConduitGrpcSdk;
+  private authorizationSync?: AuthorizationDefinitionSync;
   protected queryDefaults: {
     readPreference: string;
     writeConcern: string;
@@ -57,6 +64,15 @@ export abstract class DatabaseAdapter<T extends Schema> {
   private legacyDeployment = false; // unprefixed declared schema collection
   private readonly _systemSchemas: Set<string> = new Set();
   private viewAccessTimestamps: Map<string, number> = new Map();
+  // A model is compiled at one point and only recorded in registeredSchemas after several
+  // awaits, so two concurrent calls for one name would both compile it (mongoose throws
+  // OverwriteModelError). Serialized per schema name; nothing locked may await another
+  // locked call, for any name.
+  private readonly schemaLocks = new KeyedMutex({
+    slowWaitMs: SCHEMA_LOCK_SLOW_WAIT_MS,
+    onSlowWait: name =>
+      ConduitGrpcSdk.Logger.warn(`still waiting for schema lock on ${name}`),
+  });
 
   protected constructor() {
     this.registeredSchemas = new Map();
@@ -90,9 +106,11 @@ export abstract class DatabaseAdapter<T extends Schema> {
     this.legacyDeployment = await this.hasLegacyCollections();
   }
 
-  async registerSystemSchema(schema: ConduitSchema, isReplica: boolean) {
+  async registerSystemSchema(schema: ConduitSchema, isReplica = false) {
+    // Never published: every instance registers its own system schemas on start, and
+    // a peer of another version must not rebuild its models from this instance's definition.
     // @dirty-type-cast
-    await this.createSchemaFromAdapter(schema, false, false, isReplica);
+    await this.createSchemaFromAdapter(schema, false, false, isReplica, false);
     this._systemSchemas.add(schema.name);
   }
 
@@ -117,12 +135,39 @@ export abstract class DatabaseAdapter<T extends Schema> {
    * @param {boolean} imported Whether schema is an introspected schema
    * @param {boolean} gRPC Merge existing extensions before stitching schema from gRPC
    * @param {boolean} instanceSync Do not republish schema changes for multi-instance sync calls
+   * @param {boolean} publish Set to false to save and sync the schema without notifying peers
    */
-  async createSchemaFromAdapter(
+  createSchemaFromAdapter(
     schema: ConduitSchema,
     imported = false,
     gRPC = false,
     instanceSync = false,
+    publish = true,
+  ): Promise<Schema> {
+    // not async (the lock is what is returned), so a missing schema must still reject
+    if (!schema) return Promise.reject(new TypeError('schema is required'));
+    return this.schemaLocks.runExclusive(schema.name, () =>
+      this.createSchemaLocked(schema, imported, gRPC, instanceSync, publish),
+    );
+  }
+
+  /**
+   * Serialized with createSchemaFromAdapter() per schema name.
+   * Subclasses implement deleteSchema() and must wrap it in this.
+   */
+  protected runSchemaExclusive<T>(
+    schemaName: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    return this.schemaLocks.runExclusive(schemaName, task);
+  }
+
+  private async createSchemaLocked(
+    schema: ConduitSchema,
+    imported: boolean,
+    gRPC: boolean,
+    instanceSync: boolean,
+    publish: boolean,
   ): Promise<Schema> {
     this.models = this.models || {};
     this.assignFields(schema);
@@ -142,7 +187,9 @@ export abstract class DatabaseAdapter<T extends Schema> {
         imported: imported ? 'true' : 'false',
       });
     }
-    if (!instanceSync) this.publishSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
+    if (shouldPublishSchema({ instanceSync, publish })) {
+      this.publishSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
+    }
     return createdSchema;
   }
 
@@ -385,7 +432,19 @@ export abstract class DatabaseAdapter<T extends Schema> {
     });
   }
 
+  /** Destructive: may drop/re-type columns. Only for schemas a user edited through the admin API. */
   abstract syncSchema(name: string): Promise<void>;
+
+  /** Non-destructive sync of a module-owned schema (see SequelizeAdapter.migrateSchema). */
+  abstract migrateSchema(name: string): Promise<void>;
+
+  /** SQL only. Lists (and with `apply` drops) redundant unique constraints. */
+  async dedupeUniqueConstraints(
+    apply: boolean,
+  ): Promise<{ redundant: string[]; dropped: string[]; failed: string[] }> {
+    void apply;
+    return { redundant: [], dropped: [], failed: [] };
+  }
 
   fixDatabaseSchemaOwnership(schema: ConduitSchema) {
     const dbSchemas = ['CustomEndpoints', '_PendingSchemas', 'MigratedSchemas', 'Views'];
@@ -447,6 +506,36 @@ export abstract class DatabaseAdapter<T extends Schema> {
     });
   }
 
+  async defineAuthorizationResource(name: string): Promise<void> {
+    await this.grpcSdk.authorization!.defineResource({
+      name,
+      relations: [
+        { name: 'owner', resourceType: ['User', '*'] },
+        { name: 'reader', resourceType: ['User', '*'] },
+        { name: 'editor', resourceType: ['User', '*'] },
+      ],
+      permissions: [
+        {
+          name: 'read',
+          roles: [
+            'reader',
+            'reader->read',
+            'editor',
+            'editor->read',
+            'owner',
+            'owner->read',
+          ],
+        },
+        { name: 'edit', roles: ['editor', 'editor->edit', 'owner', 'owner->edit'] },
+        {
+          name: 'delete',
+          roles: ['editor', 'editor->delete', 'owner', 'owner->delete'],
+        },
+      ],
+    });
+  }
+
+  /** Rejects when any definition failed (after trying all), so the caller can retry. */
   async registerAuthorizationDefinitions() {
     const models = await this.models!['_DeclaredSchema'].findMany(
       {
@@ -454,34 +543,49 @@ export abstract class DatabaseAdapter<T extends Schema> {
       },
       { readPreference: 'primary' },
     );
+    let firstError: unknown;
+    let failed = 0;
     for (const model of models) {
-      this.grpcSdk.authorization?.defineResource({
-        name: model.name,
-        relations: [
-          { name: 'owner', resourceType: ['User', '*'] },
-          { name: 'reader', resourceType: ['User', '*'] },
-          { name: 'editor', resourceType: ['User', '*'] },
-        ],
-        permissions: [
-          {
-            name: 'read',
-            roles: [
-              'reader',
-              'reader->read',
-              'editor',
-              'editor->read',
-              'owner',
-              'owner->read',
-            ],
-          },
-          { name: 'edit', roles: ['editor', 'editor->edit', 'owner', 'owner->edit'] },
-          {
-            name: 'delete',
-            roles: ['editor', 'editor->delete', 'owner', 'owner->delete'],
-          },
-        ],
-      });
+      try {
+        await this.defineAuthorizationResource(model.name);
+      } catch (err) {
+        failed++;
+        firstError ??= err;
+      }
     }
+    if (failed > 0) {
+      throw new Error(
+        `${failed}/${models.length} definitions failed: ${
+          firstError instanceof Error ? firstError.message : String(firstError)
+        }`,
+      );
+    }
+  }
+
+  /**
+   * Runs registerAuthorizationDefinitions until it succeeds (while authorization is
+   * available). Never rejects.
+   */
+  requestAuthorizationDefinitions(): Promise<void> {
+    this.authorizationSync ??= new AuthorizationDefinitionSync({
+      register: () => this.registerAuthorizationDefinitions(),
+      isAvailable: () => this.grpcSdk.isAvailable('authorization'),
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+      log: message => ConduitGrpcSdk.Logger.warn(message),
+    });
+    return this.authorizationSync.request();
+  }
+
+  /** A definition is missing: the next authorization up-edge registers them again. */
+  invalidateAuthorizationDefinitions() {
+    this.authorizationSync?.invalidate();
+  }
+
+  get authorizationDefinitionsRegistered() {
+    return this.authorizationSync?.isRegistered ?? false;
   }
 
   async recoverSchemasFromDatabase() {

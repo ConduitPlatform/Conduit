@@ -1,4 +1,5 @@
 import { isNaN } from 'lodash-es';
+import { isDeepStrictEqual } from 'node:util';
 import { status } from '@grpc/grpc-js';
 import {
   ConduitGrpcSdk,
@@ -58,15 +59,42 @@ import { errors } from '../errors.js';
 import { fileURLToPath } from 'node:url';
 import { loadReadinessConfig } from '../health/config.js';
 import { getReadinessMiddleware } from '../health/readinessMiddleware.js';
+import { guardMiddleware } from '../utils/guardMiddleware.js';
+import { createFailureLogThrottle } from '../utils/failureLogThrottle.js';
 import { ReadinessService } from '../health/ReadinessService.js';
 import type { CoreHealthProvider } from '../health/types.js';
 import { stripUndeclaredConfigParams } from '../utils/stripUndeclaredConfigParams.js';
 import { adminSocketNamespace } from './realtime/namespace.js';
+import { closeHttpServer } from '../utils/coreShutdown.js';
 import {
   adminRouteFromBusMessage,
   adminRoutesFromState,
+  adminRoutesToAdd,
+  adminRoutesToRepair,
+  addMissingAdminRoutes,
+  isAdminRouteStored,
   upsertAdminRoute,
 } from './adminRouteRecovery.js';
+import {
+  applyStoredChain,
+  changedStoredKeys,
+  indexStoredMiddleware,
+  parseMiddlewarePatchedEvent,
+  planRegistration,
+  planTrustedRegistration,
+  reappliedChain,
+  RegistrationPlan,
+  routeKey,
+  storedAfterPatch,
+  StoredMiddleware,
+  StoredPatchIndex,
+  unregisteredStored,
+} from './middlewarePatch.js';
+import { createSingleFlight } from '../utils/singleFlight.js';
+
+// after routes arrive by bus: the sender's database write has landed by then
+const BUS_APPLY_DELAY_MS = 3000;
+export const MIDDLEWARE_PATCHED_EVENT = 'admin:middleware-patched';
 
 export default class AdminModule {
   grpcSdk: ConduitGrpcSdk;
@@ -80,8 +108,18 @@ export default class AdminModule {
   private readonly _moduleUrls = new Map<string, string>();
   private databaseHandled = false;
   private hasAppliedMiddleware: string[] = [];
+  // In-memory copy of the AdminMiddleware rows, so that (re)registered routes get their
+  // stored patches before they are served. Null until the first successful read.
+  private _storedMiddleware: StoredPatchIndex | null = null;
   private _refreshTimeout: NodeJS.Timeout | null = null;
+  private stopped = false;
   readonly configManager: any;
+  // an unexpected error in a request middleware is logged, at most once a minute per kind
+  private readonly guardDeps = {
+    throttle: createFailureLogThrottle(60_000),
+    now: Date.now,
+    log: (message: string) => ConduitGrpcSdk.Logger.error(message),
+  };
 
   constructor(
     grpcSdk: ConduitGrpcSdk,
@@ -142,7 +180,7 @@ export default class AdminModule {
       AdminConfigRawSchema,
     );
     const adminConfig = stripUndeclaredConfigParams(AdminConfigRawSchema, loadedConfig);
-    await this.configManager.set('admin', adminConfig);
+    await this.configManager.set('admin', adminConfig, true);
     ConfigController.getInstance().config = adminConfig;
     const __filename = fileURLToPath(import.meta.url);
     const __dirname = path.dirname(__filename);
@@ -170,21 +208,38 @@ export default class AdminModule {
     });
     ConfigController.getInstance().config = await this.configManager.get('admin');
     this.onConfig();
-    this._router.registerMiddleware((req: Request, res: Response, next: NextFunction) => {
-      const config = ConfigController.getInstance().config;
-      if (config.cors.enabled === false) return next();
-      cors({
-        origin: config.cors.origin.includes(',')
-          ? config.cors.origin.split(',')
-          : config.cors.origin,
-        credentials: config.cors.credentials,
-        methods: config.cors.methods,
-        allowedHeaders: config.cors.allowedHeaders,
-        exposedHeaders: config.cors.exposedHeaders,
-        maxAge: config.cors.maxAge,
-      })(req, res, next);
-    }, true);
+    this._router.registerMiddleware(
+      guardMiddleware(
+        'cors',
+        (req: Request, res: Response, next: NextFunction) => {
+          const config = ConfigController.getInstance().config;
+          if (config.cors.enabled === false) return next();
+          cors({
+            origin: config.cors.origin.includes(',')
+              ? config.cors.origin.split(',')
+              : config.cors.origin,
+            credentials: config.cors.credentials,
+            methods: config.cors.methods,
+            allowedHeaders: config.cors.allowedHeaders,
+            exposedHeaders: config.cors.exposedHeaders,
+            maxAge: config.cors.maxAge,
+          })(req, res, next);
+        },
+        this.guardDeps,
+      ),
+      true,
+    );
     // Register Middleware
+    // The probes answer before the middlewares that read config and check credentials:
+    // /live must not depend on Redis, and /ready reports its own status.
+    this._router.registerMiddleware(
+      guardMiddleware(
+        'readiness',
+        getReadinessMiddleware(() => this._readinessService),
+        this.guardDeps,
+      ),
+      false,
+    );
     this._router.registerMiddleware(
       (req: ConduitRequest, res: Response, next: NextFunction) => {
         req['conduit'] = {};
@@ -193,17 +248,21 @@ export default class AdminModule {
       true,
     );
     this._router.registerMiddleware(
-      middleware.getAdminMiddleware(this.configManager),
+      guardMiddleware(
+        'admin',
+        middleware.getAdminMiddleware(this.configManager),
+        this.guardDeps,
+      ),
       true,
     );
 
     this._router.registerMiddleware(
-      middleware.getAuthMiddleware(this.grpcSdk, this.configManager),
+      guardMiddleware(
+        'auth',
+        middleware.getAuthMiddleware(this.grpcSdk, this.configManager),
+        this.guardDeps,
+      ),
       true,
-    );
-    this._router.registerMiddleware(
-      getReadinessMiddleware(() => this._readinessService),
-      false,
     );
     this._router.registerMiddleware(helmet(), false);
     this._router.registerMiddleware((req: Request, res: Response, next: NextFunction) => {
@@ -221,6 +280,8 @@ export default class AdminModule {
 
   /** Used to update the configuration on the same Core instance (Redis broadcast limitation). */
   handleConfigUpdate(config: convict.Config<any>) {
+    // a late bus message after shutdown began must not re-bind the sockets/MCP ports
+    if (this.stopped) return;
     ConfigController.getInstance().config = config;
     this.onConfig();
   }
@@ -240,18 +301,16 @@ export default class AdminModule {
         }
         call.request.routerUrl = result;
       }
-      this.internalRegisterRoute(
+      const plan = this.internalRegisterRoute(
         call.request.routes,
         call.request.routerUrl!,
         moduleName as string,
       );
-      this.updateState(
-        call.request.routes,
-        call.request.routerUrl!,
-        moduleName as string,
-      );
-      if (this.databaseHandled) {
-        this.scheduleMiddlewareApply();
+      // always: Redis may have lost the entry that memory still has. The routes with
+      // their stored patches, so that a replay never writes the unpatched ones.
+      this.updateState(plan.routes, call.request.routerUrl!, moduleName as string);
+      if (plan.changed && this.databaseHandled) {
+        this.scheduleMiddlewareApply(plan.needsApply ? 0 : undefined);
       }
     } catch (err) {
       ConduitGrpcSdk.Logger.error(err as Error);
@@ -282,7 +341,17 @@ export default class AdminModule {
   }
 
   registerRoute(route: ConduitRoute): void {
-    this._sdkRoutes.push(route);
+    // a repeated registration (a module configuring again) replaces the route
+    const duplicate = this._sdkRoutes.findIndex(
+      known =>
+        known.input.action === route.input.action &&
+        known.input.path === route.input.path,
+    );
+    if (duplicate === -1) {
+      this._sdkRoutes.push(route);
+    } else {
+      this._sdkRoutes[duplicate] = route;
+    }
     this._router.registerConduitRoute(route);
     this.cleanupRoutes();
   }
@@ -306,7 +375,27 @@ export default class AdminModule {
     routes: RegisterAdminRouteRequest_PathDefinition[],
     url: string,
     moduleName?: string,
-  ) {
+    // bus and state: taken as sent, see planTrustedRegistration
+    trusted = false,
+  ): RegistrationPlan<RegisterAdminRouteRequest_PathDefinition> {
+    // Modules announce their routes again whenever core may have lost them (a core
+    // rollout, for every replica): identical routes must not rebuild the router. The
+    // comparison is made after the stored middleware patches were applied to the
+    // incoming definitions, so a replay over a patched route is identical too.
+    const sameModule =
+      moduleName === undefined || this._moduleUrls.get(moduleName) === url;
+    const held = sameModule ? this._grpcRoutes[url] : undefined;
+    const plan = trusted
+      ? planTrustedRegistration(held, routes)
+      : planRegistration(held, routes, this._storedMiddleware, {
+          isRegistered: name => this._router.hasMiddleware(name),
+          onSkipped: name => this.warnSkippedMiddleware(name),
+        });
+    if (!plan.changed) return plan;
+    routes = plan.routes;
+    if (plan.needsApply) {
+      this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
+    }
     let processedRoutes: (ConduitRoute | ConduitMiddleware | ConduitSocket)[] = [];
 
     const regularRoutes: RegisterAdminRouteRequest_PathDefinition[] = [];
@@ -354,6 +443,7 @@ export default class AdminModule {
     // @ts-ignore
     this._grpcRoutes[url] = routes;
     this.cleanupRoutes();
+    return plan;
   }
 
   async setConfig(moduleConfig: any) {
@@ -381,6 +471,7 @@ export default class AdminModule {
   }
 
   protected onConfig() {
+    if (this.stopped) return;
     let restEnabled = ConfigController.getInstance().config.transports.rest;
     const graphqlEnabled = ConfigController.getInstance().config.transports.graphql;
     if (!restEnabled && !graphqlEnabled) {
@@ -447,10 +538,116 @@ export default class AdminModule {
     });
   }
 
+  private lastStateRoutes?: string;
+  private routeRepairRunning = false;
+
+  /**
+   * Anti-entropy for admin routes: the `admin` bus message that carries a module's
+   * routes to the other cores can be lost. Adds the routes stored in Redis for modules
+   * and urls this core has none of, when the stored routes changed since the last
+   * fully applied sync. It only adds: it never replaces, moves or removes anything
+   * (see adminRoutesToAdd).
+   */
+  syncRoutesFromState(state: unknown) {
+    const stored = (state as { routes?: unknown } | undefined)?.routes;
+    if (!Array.isArray(stored) || stored.length === 0) return;
+    const serialized = JSON.stringify(stored);
+    if (serialized === this.lastStateRoutes) return;
+    let applied = true;
+    let needsApply = false;
+    for (const entry of adminRoutesToAdd<RegisterAdminRouteRequest_PathDefinition>(
+      state,
+      {
+        hasUrl: url => this._grpcRoutes[url] !== undefined,
+        hasModule: moduleName => this._moduleUrls.has(moduleName),
+      },
+    )) {
+      try {
+        this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName, true);
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+          key => key !== entry.url,
+        );
+        needsApply = true;
+      } catch (err) {
+        applied = false;
+        ConduitGrpcSdk.Logger.error(err as Error);
+      }
+    }
+    // a failed entry is retried by the next sync
+    if (applied) this.lastStateRoutes = serialized;
+    // taken as stored: the stored rows are read again and applied to them
+    if (needsApply && this.databaseHandled) {
+      this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
+    }
+  }
+
+  /**
+   * Anti-entropy of `state.routes`, the mirror of the config schema repair: Redis can
+   * lose the routes core holds in memory for modules that are still registered (and
+   * modules only announce them again after a rollout or restart). Writes back what is
+   * missing, under the state lock and re-checked inside it. Never replaces an entry.
+   */
+  repairRoutesInState(state: unknown) {
+    if (this.stopped || this.routeRepairRunning) return;
+    const urlToModule = new Map<string, string>();
+    for (const [moduleName, url] of this._moduleUrls) urlToModule.set(url, moduleName);
+    const memory = Object.entries(this._grpcRoutes).flatMap(([url, routes]) => {
+      const moduleName = urlToModule.get(url);
+      return moduleName ? [{ url, moduleName, routes }] : [];
+    });
+    const missing = adminRoutesToRepair(
+      state,
+      memory,
+      moduleName => this.configManager.getModuleUrlByName(moduleName) !== undefined,
+    );
+    if (missing.length === 0) return;
+    this.routeRepairRunning = true;
+    let added: { moduleName?: string }[] = [];
+    this.grpcSdk
+      .state!.modifyState(async (existingState: Indexable) => {
+        const result = addMissingAdminRoutes(existingState, missing);
+        added = result.added;
+        return result.state;
+      })
+      .then(() => {
+        if (added.length > 0) {
+          ConduitGrpcSdk.Logger.warn(
+            `Admin routes: restored missing state entries for ${added
+              .map(entry => entry.moduleName)
+              .join(', ')}`,
+          );
+        }
+      })
+      .catch(err => {
+        ConduitGrpcSdk.Logger.error(
+          `Admin routes: could not restore state entries: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      })
+      .finally(() => {
+        this.routeRepairRunning = false;
+      });
+  }
+
   private async highAvailability() {
     // Subscribe first so a registration published during recovery is not lost.
     this.grpcSdk.bus!.subscribe('admin', (message: string) => {
       this.applyAdminBusMessage(message);
+    });
+    // Only names the route: every core reads the rows itself, the database stays the
+    // source of truth. A lost message is repaired by the periodic refresh.
+    this.grpcSdk.bus!.subscribe(MIDDLEWARE_PATCHED_EVENT, (message: string) => {
+      if (!parseMiddlewarePatchedEvent(message)) {
+        ConduitGrpcSdk.Logger.error('Dropping malformed middleware-patched message');
+        return;
+      }
+      if (this.stopped || !this.databaseHandled) return;
+      this.refreshStoredMiddleware().catch(err =>
+        ConduitGrpcSdk.Logger.warn(
+          `Refreshing stored middleware failed: ${(err as Error)?.message}`,
+        ),
+      );
     });
     try {
       await this.recoverRoutesFromState();
@@ -484,10 +681,16 @@ export default class AdminModule {
     const entries = adminRoutesFromState<RegisterAdminRouteRequest_PathDefinition>(state);
     for (const entry of entries) {
       try {
-        this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName);
+        this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName, true);
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+          key => key !== entry.url,
+        );
       } catch (err) {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
+    }
+    if (entries.length > 0 && this.databaseHandled) {
+      this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
     }
     ConduitGrpcSdk.Logger.log('Recovered routes');
   }
@@ -506,11 +709,19 @@ export default class AdminModule {
       return;
     }
     try {
-      this.internalRegisterRoute(
+      // as sent; the follow-up run reads the stored rows again (the sender's write has
+      // landed by then) and patches what an older sender did not
+      const plan = this.internalRegisterRoute(
         parsed.entry.routes,
         parsed.entry.url,
         parsed.entry.moduleName,
+        true,
       );
+      this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
+        key => key !== parsed.entry!.url,
+      );
+      if (this.databaseHandled) this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
+      if (!plan.changed) return;
     } catch (err) {
       ConduitGrpcSdk.Logger.error(err as Error);
     }
@@ -522,12 +733,17 @@ export default class AdminModule {
     url: string,
     moduleName?: string,
   ) {
+    let unchanged = false;
     this.grpcSdk.state
       ?.modifyState(async (existingState: Indexable) => {
-        return upsertAdminRoute(existingState, { routes, url, moduleName });
+        // a replay of what is already stored: nothing to write or tell the other cores
+        unchanged = isAdminRouteStored(existingState, { routes, url, moduleName });
+        return unchanged
+          ? existingState
+          : upsertAdminRoute(existingState, { routes, url, moduleName });
       })
       .then(() => {
-        this.publishAdminRouteData(routes, url, moduleName);
+        if (!unchanged) this.publishAdminRouteData(routes, url, moduleName);
         ConduitGrpcSdk.Logger.log('Updated state');
       })
       .catch(() => {
@@ -555,6 +771,13 @@ export default class AdminModule {
     // Only handle admin-specific database operations
     this.scheduleMiddlewareApply();
     this.databaseHandled = true;
+    // Recovery and bus routes are taken as stored; the copy is for the registrations of
+    // modules that arrive from now on, which are patched from it before they are served.
+    await this.refreshStoredMiddleware().catch(err =>
+      ConduitGrpcSdk.Logger.warn(
+        `Could not load stored middleware before recovery: ${(err as Error)?.message}`,
+      ),
+    );
     this.bootstrapAdmin().catch(e => ConduitGrpcSdk.Logger.error(e));
     this.registerAdminRoutes();
     this.highAvailability().catch(() => {
@@ -644,6 +867,8 @@ export default class AdminModule {
     action: string,
     middlewares: string[],
     moduleUrl?: string,
+    // false: re-applying what is already stored, which must not be stored again
+    persist = true,
   ) {
     let injected: string[] = [];
     let removed: string[] = [];
@@ -659,13 +884,123 @@ export default class AdminModule {
       middlewares,
       moduleUrl!,
     )!;
+    const previous = [...(route.options!.middlewares ?? [])];
+    // State first: when it fails nothing was patched in memory, so this core never
+    // serves a middleware chain the caller was told failed
+    await this.updateStateForMiddlewarePatch(middlewares, path, action);
+    if (!persist) {
+      // The chain was built before that await. A refresh may have changed the stored rows
+      // (and re-applied the route in memory) meanwhile: it is built again from what is
+      // held now, so that a middleware removed meanwhile is not put back.
+      middlewares = await this.settleStoredChain(
+        url,
+        routeIndex,
+        path,
+        action,
+        middlewares,
+        moduleUrl!,
+      );
+    }
     this.setGrpcRouteMiddleware(url, routeIndex, middlewares);
     this._router.patchRouteMiddlewares({
       path: path,
       action: action as ConduitRouteActions,
       middlewares: middlewares,
     });
-    await this.updateStateForMiddlewarePatch(middlewares, path, action);
+    if (!persist) return;
+    // The copy follows memory (no await in between), so that a registration arriving
+    // meanwhile is not patched with the old rows; everything is undone when the write fails.
+    const key = routeKey(action, path);
+    const copyBefore = this._storedMiddleware?.get(key);
+    this._storedMiddleware?.set(
+      key,
+      storedAfterPatch(copyBefore, path, action, middlewares, injected, removed),
+    );
+    // a refresh that read the rows before this write must not undo the copy and the chain
+    this._patchesInFlight++;
+    this._patchEpoch++;
+    try {
+      await this.storeMiddlewarePatch(
+        path,
+        action,
+        middlewares,
+        injected,
+        removed,
+        moduleUrl!,
+      );
+    } catch (e) {
+      if (copyBefore) this._storedMiddleware?.set(key, copyBefore);
+      else this._storedMiddleware?.delete(key);
+      this.setGrpcRouteMiddleware(url, routeIndex, previous);
+      this._router.patchRouteMiddlewares({
+        path: path,
+        action: action as ConduitRouteActions,
+        middlewares: previous,
+      });
+      await this.updateStateForMiddlewarePatch(previous, path, action).catch(() => {});
+      throw e;
+    } finally {
+      this._patchesInFlight--;
+      this._patchEpoch++;
+    }
+    // after the commit, so that a core that reads the rows on this message sees them
+    try {
+      this.grpcSdk.bus!.publish(
+        MIDDLEWARE_PATCHED_EVENT,
+        JSON.stringify({ path, action }),
+      );
+    } catch (err) {
+      ConduitGrpcSdk.Logger.warn(
+        `Could not announce the middleware patch of ${action} ${path}: ${(err as Error)?.message}`,
+      );
+    }
+  }
+
+  /**
+   * The chain of a re-applied route once its state write is done: built again from the
+   * chain and the stored rows held now, and written again while that differs from what
+   * was written. Nothing awaits between its return and the caller setting memory.
+   */
+  private async settleStoredChain(
+    url: string,
+    routeIndex: number,
+    path: string,
+    action: string,
+    written: string[],
+    moduleUrl: string,
+  ) {
+    const key = routeKey(action, path);
+    for (let pass = 0; pass < 3; pass++) {
+      const held = this.getGrpcRoute(url, routeIndex)!.options!.middlewares ?? [];
+      const latest = applyStoredChain(held, this._storedMiddleware?.get(key));
+      if (isDeepStrictEqual(latest, written)) return written;
+      try {
+        // as for the first chain: a middleware that is not registered fails the run
+        this._router.filterMiddlewaresPatch(held, latest, moduleUrl);
+        await this.updateStateForMiddlewarePatch(latest, path, action);
+        written = latest;
+      } catch (err) {
+        await this.updateStateForMiddlewarePatch(held, path, action).catch(() => {});
+        throw err;
+      }
+    }
+    // the rows kept changing under the state writes: the next run settles it
+    await this.updateStateForMiddlewarePatch(
+      this.getGrpcRoute(url, routeIndex)!.options!.middlewares ?? [],
+      path,
+      action,
+    ).catch(() => {});
+    throw new Error(`Stored middleware of ${action} ${path} changed while applying it`);
+  }
+
+  private async storeMiddlewarePatch(
+    path: string,
+    action: string,
+    middlewares: string[],
+    injected: string[],
+    removed: string[],
+    moduleUrl: string,
+  ) {
     await this.grpcSdk.database!.withOptionalTransaction(async db => {
       const storedMiddlewares = await AdminMiddleware.getInstance().findMany(
         { path, action },
@@ -700,19 +1035,150 @@ export default class AdminModule {
     });
   }
 
-  scheduleMiddlewareApply() {
+  /** Shutdown: the stored-middleware refresh (it writes to the database) no longer runs. */
+  stopBackground() {
+    this.stopped = true;
+    if (this._refreshTimeout) {
+      clearTimeout(this._refreshTimeout);
+      this._refreshTimeout = null;
+    }
+  }
+
+  /**
+   * Shutdown: stops accepting HTTP connections, lets in-flight requests finish within
+   * `budgetMs`, then destroys what is left. The realtime (socket.io) server is closed
+   * with its Redis adapter connection: its connections are long-lived by nature.
+   */
+  async closeHttp(budgetMs: number) {
+    const closing = closeHttpServer(this._router.server, budgetMs, ms =>
+      ConduitGrpcSdk.Sleep(ms).then(() => undefined),
+    );
+    try {
+      this._router.stopSockets();
+    } catch (error) {
+      ConduitGrpcSdk.Logger.warn(`Closing admin sockets failed: ${String(error)}`);
+    }
+    if ((await closing) === 'forced') {
+      ConduitGrpcSdk.Logger.warn(
+        `Admin HTTP server still had open connections after ${budgetMs}ms, destroyed`,
+      );
+    }
+  }
+
+  scheduleMiddlewareApply(delayMs = 3000) {
+    if (this.stopped) return;
     if (this._refreshTimeout) {
       clearTimeout(this._refreshTimeout);
       this._refreshTimeout = null;
     }
     this._refreshTimeout = setTimeout(() => {
-      try {
-        this.applyStoredMiddleware();
-      } catch (err) {
-        ConduitGrpcSdk.Logger.error(err as Error);
-      }
       this._refreshTimeout = null;
-    }, 3000);
+      if (this.stopped) return;
+      // async: a try/catch around the call would not see its rejection
+      this.applyStoredMiddleware().catch(err =>
+        ConduitGrpcSdk.Logger.error(err as Error),
+      );
+    }, delayMs);
+    this._refreshTimeout.unref();
+  }
+
+  private readonly _skippedMiddlewareWarned = new Set<string>();
+
+  private warnSkippedMiddleware(name: string) {
+    if (this._skippedMiddlewareWarned.has(name)) return;
+    this._skippedMiddlewareWarned.add(name);
+    ConduitGrpcSdk.Logger.warn(
+      `Stored middleware "${name}" is not registered: left out of re-registered admin routes until it is`,
+    );
+  }
+
+  /** Keeps the copy close to the database; called with the periodic state sync. */
+  refreshStoredMiddlewareCopy() {
+    if (this.stopped || !this.databaseHandled) return;
+    this.refreshStoredMiddleware().catch(err =>
+      ConduitGrpcSdk.Logger.warn(
+        `Refreshing stored middleware failed: ${(err as Error)?.message}`,
+      ),
+    );
+  }
+
+  private _patchesInFlight = 0;
+  private _patchEpoch = 0;
+
+  /**
+   * Reads the rows and re-applies every route whose stored chain was added, changed or
+   * removed since the previous copy, whether it was applied before or not. Nothing is
+   * written or logged when nothing changed.
+   */
+  private refreshStoredMiddleware() {
+    return this._refreshFlight();
+  }
+
+  // One read at a time, and a request made during one is answered by a read that starts
+  // after it: reads answering out of order would put an older copy over a newer one.
+  private readonly _refreshFlight = createSingleFlight(() => this.readStoredMiddleware());
+
+  private async readStoredMiddleware() {
+    const epoch = this._patchEpoch;
+    const rows = await AdminMiddleware.getInstance().findMany({});
+    // a patch of this core was written meanwhile: these rows may predate it
+    if (
+      this._storedMiddleware &&
+      (this._patchesInFlight > 0 || epoch !== this._patchEpoch)
+    ) {
+      return;
+    }
+    const previous = this._storedMiddleware;
+    const next = indexStoredMiddleware(rows);
+    this._storedMiddleware = next;
+    for (const key of changedStoredKeys(previous, next)) {
+      this.reapplyStoredRoute(key, previous?.get(key), next.get(key));
+    }
+  }
+
+  private reapplyStoredRoute(
+    key: string,
+    previous: StoredMiddleware[] | undefined,
+    next: StoredMiddleware[] | undefined,
+  ) {
+    const split = key.indexOf(' ');
+    const action = key.slice(0, split);
+    const path = key.slice(split + 1);
+    try {
+      const { url, routeIndex } = this.findGrpcRoute(path, action);
+      const isRegistered = (name: string) => this._router.hasMiddleware(name);
+      const chain = reappliedChain(
+        this.getGrpcRoute(url, routeIndex).options!.middlewares,
+        previous,
+        next,
+        isRegistered,
+      );
+      // Rows left out for a middleware that is not registered yet are for the apply run;
+      // the registration of that middleware schedules it again.
+      if (unregisteredStored(next, isRegistered).length > 0) {
+        this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(k => k !== url);
+        if (this.databaseHandled) this.scheduleMiddlewareApply();
+      }
+      if (!chain) return;
+      // memory only: the sender wrote the shared state, and the database rows are the truth
+      this.setGrpcRouteMiddleware(url, routeIndex, chain);
+      this._router.patchRouteMiddlewares({
+        path,
+        action: action as ConduitRouteActions,
+        middlewares: chain,
+      });
+      ConduitGrpcSdk.Logger.log(`Stored middleware of ${action} ${path} re-applied`);
+    } catch (err) {
+      // not registered here (yet): its registration reads the copy
+      if (
+        (err as ModuleError)?.conduitCode === errors.ADMIN_ROUTE_NOT_FOUND.conduitCode
+      ) {
+        return;
+      }
+      ConduitGrpcSdk.Logger.warn(
+        `Re-applying stored middleware to ${action} ${path} failed: ${(err as Error)?.message}`,
+      );
+    }
   }
 
   private async applyStoredMiddleware() {
@@ -727,34 +1193,39 @@ export default class AdminModule {
       );
       return;
     }
+    await this.refreshStoredMiddleware();
     for (const key of Object.keys(this._grpcRoutes)) {
+      if (this.stopped) return;
       if (this.hasAppliedMiddleware.includes(key)) {
         continue;
       }
-      for (const r of this._grpcRoutes[key]) {
-        const { path, action, middlewares } = r.options!;
+      let keyApplied = true;
+      for (const r of this._grpcRoutes[key] ?? []) {
         if (r.isMiddleware) {
           continue;
         }
-        const storedMiddleware = await AdminMiddleware.getInstance().findMany({
-          path,
-          action,
-        });
-        if (storedMiddleware.length === 0) {
+        const { path, action, middlewares } = r.options!;
+        if (!path || !action) continue;
+        const stored = this._storedMiddleware?.get(routeKey(action, path));
+        if (!stored || stored.length === 0) {
           continue;
         }
-        for (const m of storedMiddleware) {
-          if (m.position !== middlewares.indexOf(m.middleware)) {
-            middlewares.splice(m.position, 0, m.middleware);
-          }
+        // a copy: the chain in use is only replaced once the patch went through
+        const chain = applyStoredChain(middlewares, stored);
+        if (chain.length === (middlewares ?? []).length) {
+          continue;
         }
-        await this._patchRouteMiddlewares(
-          r.options!.path,
-          r.options!.action as ConduitRouteActions,
-          middlewares,
-        ).catch(() => {});
-        this.hasAppliedMiddleware.push(key);
+        try {
+          await this._patchRouteMiddlewares(path, action, chain, undefined, false);
+        } catch (err) {
+          keyApplied = false;
+          ConduitGrpcSdk.Logger.warn(
+            `Applying stored middleware to ${action} ${path} failed: ${(err as Error)?.message}`,
+          );
+        }
       }
+      // a failed patch leaves the url unmarked: a later registration retries it
+      if (keyApplied) this.hasAppliedMiddleware.push(key);
     }
   }
 

@@ -342,6 +342,12 @@ export class ConduitRoutingController {
     this._graphQLRouter?.patchRouteMiddlewares(patch);
   }
 
+  /** Whether a middleware of that name is registered (the one patches are checked against). */
+  hasMiddleware(name: string): boolean {
+    const router = this._restRouter ?? this._graphQLRouter;
+    return router ? router.hasMiddleware(name) : false;
+  }
+
   filterMiddlewaresPatch(
     routeMiddlewares: string[],
     patchMiddlewares: string[],

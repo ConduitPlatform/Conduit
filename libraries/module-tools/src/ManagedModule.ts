@@ -19,11 +19,32 @@ import {
 } from './utilities/index.js';
 import type { ConduitPeersManifest } from './utilities/conduitPeers.js';
 import { convictConfigParser } from './utilities/convictConfigParser.js';
+import {
+  registerWithRetry,
+  registrationRetryDelayMs,
+} from './utilities/registrationRetry.js';
+import { createReplayScheduler } from './utilities/replayScheduler.js';
+import {
+  createRouterStartedHandler,
+  ROUTER_STARTED_CHANNEL,
+} from './utilities/routerStarted.js';
+import { waitWithPeriodicWarning } from './utilities/periodicWarning.js';
+import { createShutdownController } from './utilities/shutdownSequence.js';
+import { parseNonNegativeIntEnv } from './utilities/envNumbers.js';
 import { reconcileStoredModuleConfig } from './utilities/reconcileModuleConfig.js';
 import { restoreRedactedSecrets } from './utilities/redactSensitiveConfig.js';
 import { mergePeerEdges, replayPeerEvents } from './utilities/peerTransitions.js';
 import { RoutingManager } from './routing/index.js';
 import { RoutingController } from './routing/RoutingController.js';
+
+const PEER_WAIT_WARN_INTERVAL_MS = 30_000;
+// Replays after a re-registration: collapse bursts, and never closer than this together
+// (the SDK also re-registers after every harmless stream recycle, about every 5 minutes).
+const REPLAY_QUIET_MS = 2_000;
+const REPLAY_MIN_INTERVAL_MS = 15_000;
+// the replicas of a module all notice the same core rollout: spread their announcements
+const REPLAY_JITTER_MS = 2_000;
+const ROUTER_STARTED_SUBSCRIBER = 'module-tools:router-started-replay';
 
 export abstract class ManagedModule<T> extends ConduitServiceModule {
   readonly config?: convict.Config<T>;
@@ -41,6 +62,10 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
   private _configInitialized = false;
   private _pendingConfigUpdates: string[] = [];
   private _processingConfig = false;
+  private _shutdownHooks: (() => void | Promise<void>)[] = [];
+  private _shutdownHandlersInstalled = false;
+  private _cancelReplays?: () => void;
+  private _disposeReRegistered?: () => void;
 
   protected constructor(moduleName: string, peerManifestRoot?: string) {
     super(moduleName);
@@ -55,6 +80,9 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       process.env.SERVICE_URL || process.env.SERVICE_IP || '0.0.0.0:' + this.servicePort;
     try {
       this.grpcSdk = initializeSdk(process.env.CONDUIT_SERVER, this.name, true, () => {
+        // The module's own state, never NOT_SERVING because of shutdown: core is not told
+        // about it (it notices through its checks) and a stray re-registration must not
+        // downgrade the module for the replicas that stay.
         return this.healthState;
       });
     } catch (e) {
@@ -76,21 +104,227 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
 
   async start() {
     assertGrpcKeyConfigured();
+    // Before anything that can wait on core, so SIGTERM works at every stage.
+    this.installShutdownHandlers();
     await this.grpcSdk.initialize();
+    // shutdown began while waiting for core: the shutdown sequence owns the exit
+    if (this.shuttingDown) return;
+    this.installReRegistrationReplay();
     this.initialize(this.serviceAddress, this.servicePort);
     try {
       await this.preRegisterLifecycle();
-      await this.grpcSdk.config.registerModule(this.name, this.address, this.healthState);
     } catch (err) {
       ConduitGrpcSdk.Logger.error('Failed to initialize server');
       ConduitGrpcSdk.Logger.error(err as Error);
-      process.exit(-1);
+      this.exitUnlessShuttingDown();
+      return;
     }
+    // Core restarting or being unreachable mid-startup is transient: retry with backoff.
+    // Only PERMISSION_DENIED, UNAUTHENTICATED and INVALID_ARGUMENT from core are permanent.
+    let registered = false;
+    try {
+      registered = await registerWithRetry({
+        register: () =>
+          this.grpcSdk.config.registerModule(this.name, this.address, this.healthState),
+        sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+        shouldStop: () => this.shuttingDown,
+        onRetry: (err, attempt, delayMs) =>
+          ConduitGrpcSdk.Logger.warn(
+            `Failed to register with core (attempt ${attempt + 1}): ${
+              (err as Error)?.message ?? err
+            }. Retrying in ${delayMs}ms`,
+          ),
+      });
+    } catch (err) {
+      ConduitGrpcSdk.Logger.error('Failed to register with core');
+      ConduitGrpcSdk.Logger.error(err as Error);
+      this.exitUnlessShuttingDown();
+      return;
+    }
+    if (!registered) return; // shutting down
+    // Registration may have completed just as a signal arrived: do not start activating a
+    // module that is going away, the shutdown handler owns the exit.
+    if (this.shuttingDown) return;
     await this.postRegisterLifecycle().catch((err: Error) => {
       ConduitGrpcSdk.Logger.error('Failed to activate module');
       ConduitGrpcSdk.Logger.error(err);
-      process.exit(-1);
+      this.exitUnlessShuttingDown();
     });
+  }
+
+  /** A startup failure must not race the shutdown handler, which owns the exit code. */
+  private exitUnlessShuttingDown() {
+    if (this.shuttingDown) return;
+    process.exit(-1);
+  }
+
+  /**
+   * Core may lose what the module announced at startup (it restarted and its Redis was
+   * empty), and so may the router: whenever the SDK registered the module with core
+   * again, announce the config schema and the admin routes again, and whenever the router
+   * comes back, the client routes. Everything replayed is idempotent on the receiver.
+   */
+  private installReRegistrationReplay() {
+    if (this._cancelReplays) return;
+    const sleep = (ms: number) =>
+      new Promise<void>(resolve => {
+        setTimeout(resolve, ms).unref();
+      });
+    const schedulerFor = (what: string, run: () => Promise<void>) =>
+      createReplayScheduler({
+        run,
+        sleep,
+        now: () => Date.now(),
+        shouldStop: () => this.shuttingDown,
+        quietMs: REPLAY_QUIET_MS,
+        jitterMs: () => Math.floor(Math.random() * REPLAY_JITTER_MS),
+        minIntervalMs: REPLAY_MIN_INTERVAL_MS,
+        retryDelayMs: registrationRetryDelayMs,
+        onError: err =>
+          ConduitGrpcSdk.Logger.warn(
+            `Could not announce ${what} again: ${
+              (err as Error)?.message ?? err
+            }. Retrying until it succeeds`,
+          ),
+        onRecovered: () => ConduitGrpcSdk.Logger.info(`Announced ${what} again`),
+      });
+    const coreReplay = schedulerFor('this module to core', () =>
+      this.replayCoreRegistrations(),
+    );
+    const routerReplay = schedulerFor('the routes to the router', () =>
+      this.replayClientRoutes(),
+    );
+    this._cancelReplays = () => {
+      coreReplay.cancel();
+      routerReplay.cancel();
+    };
+    // absent on older SDK versions
+    const sdk = this.grpcSdk as {
+      onReRegistered?: (
+        listener: (info: { replayNeeded?: boolean }) => void,
+      ) => () => void;
+    };
+    const disposers: (() => void)[] = [];
+    const offReRegistered = sdk.onReRegistered?.(info => {
+      // false: the core that answered is one this process already announced itself to.
+      // Absent on older SDK versions, which tell nothing: announce.
+      if (info.replayNeeded !== false) coreReplay.trigger();
+    });
+    if (offReRegistered) disposers.push(offReRegistered);
+    if (this.name !== 'router') {
+      // A rise only: the router answering again after a restart, possibly with nothing
+      // (Redis lost its routes). Modules that declare a router watch refresh their routes
+      // themselves too; registering twice is harmless.
+      disposers.push(
+        this.grpcSdk.watchPeer(
+          'router',
+          () => {
+            if (RoutingManager.hasRegistered('client')) routerReplay.trigger();
+          },
+          { edge: 'rising', syncInitialState: false },
+        ),
+      );
+    }
+    // The router also says so itself when it is ready for registrations; the rising edge
+    // above only sees it when the module's health check observed the router down in
+    // between, which a fast restart or a replica takeover does not show.
+    const bus = this.grpcSdk.bus;
+    if (bus && this.name !== 'router') {
+      bus.subscribe(
+        ROUTER_STARTED_CHANNEL,
+        createRouterStartedHandler({
+          isRouter: false,
+          isShuttingDown: () => this.shuttingDown,
+          hasClientRoutes: () => RoutingManager.hasRegistered('client'),
+          trigger: () => routerReplay.trigger(),
+        }),
+        ROUTER_STARTED_SUBSCRIBER,
+      );
+      disposers.push(() => this.grpcSdk.bus?.unsubscribe(ROUTER_STARTED_SUBSCRIBER));
+    }
+    this._disposeReRegistered = () => {
+      for (const d of disposers) d();
+    };
+  }
+
+  /** One replay pass towards core. Rejects only when core does not answer `configure`. */
+  private async replayCoreRegistrations() {
+    // before that, the startup sequence itself announces everything
+    if (this.shuttingDown || !this.registered) return;
+    if (this.config && this._configInitialized) {
+      // The live config, not override: when core still has one it wins, and when it
+      // lost it, it is restored from what this module runs with instead of defaults.
+      // The answer is not applied: it would re-run onConfig on every replay.
+      await this.grpcSdk.config.configure(
+        this.config.getProperties(),
+        convictConfigParser(this.config.getSchema()),
+        false,
+      );
+    }
+    await RoutingManager.replayAll('admin');
+    ConduitGrpcSdk.Logger.info('Announced config schema and admin routes to core again');
+  }
+
+  private async replayClientRoutes() {
+    if (this.shuttingDown || !this.registered) return;
+    await RoutingManager.replayAll('client');
+    ConduitGrpcSdk.Logger.info('Announced routes to the router again');
+  }
+
+  /**
+   * Registers cleanup that must run on SIGTERM/SIGINT (close realtime resources, quit the bus...).
+   * Hooks run once, concurrently, strictly after the gRPC server stopped (in-flight calls
+   * finished or were forced) and within what is left of SHUTDOWN_TIMEOUT_MS (at least a
+   * third of it). A throwing hook is logged and does not stop the others or the shutdown;
+   * one that overruns is abandoned. The shared handler exits the process: hooks must not
+   * call process.exit.
+   */
+  registerShutdownHook(hook: () => void | Promise<void>) {
+    this._shutdownHooks.push(hook);
+  }
+
+  /**
+   * SIGTERM/SIGINT: readiness and `""` go NOT_SERVING (calls are still served), drain,
+   * tryShutdown (GOAWAY), then the hooks, exit 0 (130 after SIGINT). A second signal exits
+   * at once. Does not deregister or tell core: other replicas of this module may be alive.
+   */
+  private installShutdownHandlers() {
+    if (this._shutdownHandlersInstalled) return;
+    this._shutdownHandlersInstalled = true;
+    const controller = createShutdownController({
+      beginShutdown: () => {
+        this.beginShutdown();
+        RoutingManager.beginShutdown();
+        this._cancelReplays?.();
+        this._disposeReRegistered?.();
+        // stop re-registering and probing core; absent on older SDK versions
+        (this.grpcSdk as { beginShutdown?: () => void }).beginShutdown?.();
+      },
+      // nothing to drain if core never learned about this replica
+      drainMs: () =>
+        this.registered ? parseNonNegativeIntEnv(process.env.SHUTDOWN_DRAIN_MS, 5000) : 0,
+      isInteractive: () => Boolean(process.stdin.isTTY),
+      now: () => Date.now(),
+      timeoutMs: parseNonNegativeIntEnv(process.env.SHUTDOWN_TIMEOUT_MS, 15000),
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+      hooks: () => this._shutdownHooks.splice(0),
+      tryShutdownServer: async () => this.grpcServer?.tryShutdown(),
+      forceShutdownServer: () => this.grpcServer?.forceShutdown(),
+      exit: code => process.exit(code),
+      log: {
+        warn: msg => ConduitGrpcSdk.Logger.warn(msg),
+        error: msg => ConduitGrpcSdk.Logger.error(msg),
+      },
+    });
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+      process.on(signal, () => {
+        ConduitGrpcSdk.Logger.log(`Received ${signal}`);
+        void controller.handleSignal(signal);
+      });
+    }
   }
 
   /**
@@ -201,7 +435,21 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     const peers = manifest?.peers?.await;
     if (!peers?.length) return;
     this.validateDeclaredPeerNames(peers);
-    await Promise.all(peers.map(m => this.grpcSdk.awaitPeer(m)));
+    // Keep waiting (the module cannot work without its peers), but say what for.
+    await Promise.all(
+      peers.map(m =>
+        waitWithPeriodicWarning(
+          () => this.grpcSdk.awaitPeer(m),
+          PEER_WAIT_WARN_INTERVAL_MS,
+          elapsedMs =>
+            ConduitGrpcSdk.Logger.warn(
+              `Still waiting for required peer module "${m}" (${Math.round(
+                elapsedMs / 1000,
+              )}s)`,
+            ),
+        ),
+      ),
+    );
   }
 
   protected registerDeclaredPeerWatches(): void {
@@ -225,7 +473,21 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       );
       this._lastPeerBatchStates = next;
       for (const [mod, s] of fire) {
-        this.onDeclaredPeerConnectionUpdate(mod, s);
+        // overrides often start async work: a failure there is logged, never unhandled
+        try {
+          const result: unknown = this.onDeclaredPeerConnectionUpdate(mod, s);
+          if (result instanceof Promise) {
+            result.catch(err =>
+              ConduitGrpcSdk.Logger.error(
+                `Peer update for "${mod}" failed: ${(err as Error)?.message ?? err}`,
+              ),
+            );
+          }
+        } catch (err) {
+          ConduitGrpcSdk.Logger.error(
+            `Peer update for "${mod}" failed: ${(err as Error)?.message ?? err}`,
+          );
+        }
       }
     };
     const disposers = Object.keys(edgeByModule).map(mod =>
@@ -263,6 +525,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
   async createGrpcServer() {
     this.grpcServer = new GrpcServer(this._port);
     this._port = (await this.grpcServer.createNewServer()).toString();
+    this.grpcServer.setCallGate(() => this.callRejection());
   }
 
   async startGrpcServer() {

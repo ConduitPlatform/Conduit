@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
-import { Cluster, Redis } from 'ioredis';
-import { RedisManager, withRedisKeyPrefix } from './RedisManager.js';
+import { Cluster, Redis, RedisOptions } from 'ioredis';
+import { EventEmitter } from 'node:events';
+import {
+  attachOutageLogger,
+  hasOutageLogger,
+  createReadonlyReconnect,
+  decideReadonlyReconnect,
+  RedisManager,
+  withRedisKeyPrefix,
+} from './RedisManager.js';
+import { silenceClientErrors } from './redisHelpers.js';
 
 const clients: (Redis | Cluster)[] = [];
 function track<T extends Redis | Cluster>(client: T): T {
@@ -130,5 +139,151 @@ describe('RedisManager key prefix', () => {
       options: { keyPrefix: 'new:' },
     });
     assert.equal(new RedisManager(c).prefix, 'new:');
+  });
+});
+
+describe('RedisManager failover handling', () => {
+  const readonly = new Error("READONLY You can't write against a read only replica.");
+
+  it('decides: first READONLY reconnects, then not within the window, then again', () => {
+    assert.equal(decideReadonlyReconnect(readonly, undefined, 1000, 10_000), 2);
+    assert.equal(decideReadonlyReconnect(readonly, 1000, 1001, 10_000), false);
+    assert.equal(decideReadonlyReconnect(readonly, 1000, 10_999, 10_000), false);
+    assert.equal(decideReadonlyReconnect(readonly, 1000, 11_000, 10_000), 2);
+  });
+
+  it('decides: anything but READONLY never reconnects', () => {
+    assert.equal(decideReadonlyReconnect(new Error('ECONNRESET'), undefined, 0), false);
+    assert.equal(decideReadonlyReconnect(undefined, undefined, 0), false);
+  });
+
+  it('keeps the window per client and logs the condition once per outage', () => {
+    let t = 0;
+    const timers: (() => void)[] = [];
+    const lines: string[] = [];
+    const make = () =>
+      createReadonlyReconnect({
+        log: m => lines.push(m),
+        now: () => t,
+        windowMs: 10_000,
+        schedule: fn => timers.push(fn),
+      });
+    const a = make();
+    const b = make();
+    assert.equal(a(readonly), 2);
+    assert.equal(a(readonly), false);
+    assert.equal(b(readonly), 2); // another client has its own window
+    t = 5000;
+    assert.equal(a(new Error('ECONNRESET')), false);
+    assert.equal(a(readonly), false);
+    t = 10_000;
+    assert.equal(a(readonly), 2);
+    assert.equal(lines.filter(l => /READONLY/.test(l)).length, 2); // once for a, once for b
+    // recovery: nothing for two windows, reported once
+    t = 31_000;
+    timers.shift()!();
+    assert.equal(
+      lines.some(l => /accepts writes again/.test(l)),
+      true,
+    );
+    const before = lines.length;
+    t = 32_000;
+    assert.equal(a(readonly), 2); // a new outage is reported again
+    assert.equal(lines.length, before + 1);
+  });
+
+  it('re-arms the recovery check while READONLY keeps arriving', () => {
+    let t = 0;
+    const timers: ((...a: any[]) => void)[] = [];
+    const delays: number[] = [];
+    const lines: string[] = [];
+    const f = createReadonlyReconnect({
+      log: m => lines.push(m),
+      now: () => t,
+      windowMs: 10,
+      schedule: (fn, ms) => (timers.push(fn), delays.push(ms)),
+    });
+    f(readonly);
+    t = 15;
+    f(readonly);
+    t = 20;
+    timers.shift()!(); // 5 quiet only
+    assert.equal(lines.length, 1);
+    assert.equal(delays[1], 15);
+  });
+
+  it('sets a reconnectOnError for standalone/sentinel clients', () => {
+    const c = track(standalone().getClient());
+    const own = (c.options as RedisOptions).reconnectOnError!;
+    assert.equal(typeof own, 'function');
+    // not shared between clients
+    const other = (track(standalone().getClient()).options as RedisOptions)
+      .reconnectOnError!;
+    assert.notEqual(own, other);
+    const sentinel = new RedisManager({
+      sentinels: [{ host: '127.0.0.1', port: 1 }],
+      name: 'mymaster',
+      lazyConnect: true,
+    });
+    assert.equal(
+      typeof (track(sentinel.getClient()).options as RedisOptions).reconnectOnError,
+      'function',
+    );
+  });
+
+  it('sets reconnectOnError on cluster nodes', () => {
+    const c = track(cluster().getClient()) as Cluster;
+    assert.equal(typeof c.options.redisOptions?.reconnectOnError, 'function');
+  });
+
+  it('keeps a reconnectOnError the config or the caller provided', () => {
+    const mine = () => 1 as const;
+    const s = new RedisManager({
+      host: '127.0.0.1',
+      port: 1,
+      lazyConnect: true,
+      reconnectOnError: mine,
+    });
+    assert.equal((track(s.getClient()).options as RedisOptions).reconnectOnError, mine);
+    const c = new RedisManager({
+      nodes: [{ host: '127.0.0.1', port: 1 }],
+      options: { lazyConnect: true, redisOptions: { reconnectOnError: mine } },
+    });
+    assert.equal(
+      (track(c.getClient()) as Cluster).options.redisOptions?.reconnectOnError,
+      mine,
+    );
+    const viaCaller = track(standalone().getClient({ reconnectOnError: mine }));
+    assert.equal((viaCaller.options as RedisOptions).reconnectOnError, mine);
+  });
+
+  it('logs an outage once and again after the client was ready', () => {
+    const client = new EventEmitter();
+    const lines: string[] = [];
+    attachOutageLogger(client as any, m => lines.push(m));
+    client.emit('error', new Error('ECONNREFUSED'));
+    client.emit('error', new Error('ECONNREFUSED'));
+    client.emit('error', new Error('ECONNREFUSED'));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /ECONNREFUSED/);
+    client.emit('ready');
+    client.emit('error', new Error('ETIMEDOUT'));
+    assert.equal(lines.length, 2);
+  });
+
+  it('attaches the outage logger to every client it creates', () => {
+    assert.equal(hasOutageLogger(track(standalone().getClient())), true);
+    assert.equal(hasOutageLogger(track(standalone().getUnprefixedClient())), true);
+    assert.equal(hasOutageLogger(track(cluster().getClient())), true);
+  });
+
+  it('does not add a second error listener to managed clients', () => {
+    const managed = track(standalone().getClient());
+    const before = managed.listenerCount('error');
+    silenceClientErrors(managed, 'x');
+    assert.equal(managed.listenerCount('error'), before);
+    const foreign = new EventEmitter();
+    silenceClientErrors(foreign, 'x');
+    assert.equal(foreign.listenerCount('error'), 1);
   });
 });

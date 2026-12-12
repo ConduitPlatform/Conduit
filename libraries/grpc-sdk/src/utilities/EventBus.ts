@@ -26,7 +26,13 @@ export class EventBus {
     this._subscriberChannels = new Map();
     this._redisSubscribedChannels = new Set();
     this._channelPrefix = redisManager.prefix;
-    this._clientSubscriber = redisManager.getClient({ keyPrefix: 'bus_' });
+    // INFO (the ready check) is refused once a connection is in subscriber mode, and a
+    // reconnecting subscriber can be there before its ready check runs; this client only
+    // subscribes, and ioredis resubscribes by itself when it is ready again.
+    this._clientSubscriber = redisManager.getClient({
+      keyPrefix: 'bus_',
+      enableReadyCheck: false,
+    });
     this._clientPublisher = redisManager.getClient({ keyPrefix: 'bus_' });
     this._signature = crypto.randomBytes(20).toString('hex');
     this._clientSubscriber.on('ready', () => {
@@ -44,8 +50,9 @@ export class EventBus {
   quit(): void {
     if (this._shuttingDown) return;
     this._shuttingDown = true;
-    void this._clientSubscriber.quit();
-    void this._clientPublisher.quit();
+    // quit() rejects when the connection is already gone, e.g. Redis was away
+    Promise.resolve(this._clientSubscriber.quit()).catch(() => {});
+    Promise.resolve(this._clientPublisher.quit()).catch(() => {});
   }
 
   unsubscribe(subscriberId: string): void {

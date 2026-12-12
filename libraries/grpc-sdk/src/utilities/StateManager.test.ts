@@ -93,3 +93,53 @@ describe(
     });
   },
 );
+
+describe('StateManager.quit', () => {
+  function create(client: { quit: () => Promise<unknown>; disconnect: () => void }) {
+    const existing = process.listeners('exit');
+    const state = new StateManager(
+      { getClient: () => client } as unknown as RedisManager,
+      'quit-test',
+    );
+    // the exit hook would quit the fake client at the end of the run
+    process
+      .listeners('exit')
+      .filter(l => !existing.includes(l))
+      .forEach(h => process.off('exit', h));
+    return state;
+  }
+
+  it('quits, then drops the connection', async () => {
+    const calls: string[] = [];
+    const state = create({
+      quit: async () => void calls.push('quit'),
+      disconnect: () => void calls.push('disconnect'),
+    });
+    await state.quit();
+    assert.deepEqual(calls, ['quit', 'disconnect']);
+  });
+
+  it('does not wait longer than the bound for a quit that never settles', async () => {
+    let disconnected = false;
+    const state = create({
+      quit: () => new Promise(() => {}),
+      disconnect: () => (disconnected = true),
+    });
+    const started = Date.now();
+    await state.quit(50);
+    assert.ok(Date.now() - started < 1000);
+    assert.equal(disconnected, true);
+  });
+
+  it('survives a failing quit', async () => {
+    let disconnected = false;
+    const state = create({
+      quit: async () => {
+        throw new Error('Connection is closed.');
+      },
+      disconnect: () => (disconnected = true),
+    });
+    await state.quit();
+    assert.equal(disconnected, true);
+  });
+});

@@ -24,13 +24,13 @@ const excludedGqlOperations = [
 ];
 
 async function requestExcluded(req: ConduitRequest, configManager: any) {
+  // probes first: they must not depend on any config read
+  if (excludedRestRoutes.includes(req.path)) return true;
   if (await isDev(configManager)) {
     if (req.method === 'GET' && req.originalUrl === '/graphql') return true;
     if (req.originalUrl.indexOf('/swagger') === 0) return true;
     if (req.originalUrl.indexOf('/reference') === 0) return true;
   }
-  // REST
-  if (excludedRestRoutes.includes(req.path)) return true;
   // GraphQL
   if (isGraphQlPath(req.originalUrl)) {
     const query = graphQlQueryOf(req);

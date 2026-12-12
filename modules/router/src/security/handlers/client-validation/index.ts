@@ -119,11 +119,13 @@ export class ClientValidator {
         delete req.headers.clientsecret;
         req.conduit!.clientId = validClientId;
         // expiry to force key refresh in redis so that keys can be revoked without redis restart
-        this.grpcSdk.state!.setKey(
-          cacheKey,
-          `${sha256Hex(clientsecret as string)},${valid.client!.platform},${valid.client!.domain}`,
-          100000,
-        );
+        this.grpcSdk
+          .state!.setKey(
+            cacheKey,
+            `${sha256Hex(clientsecret as string)},${valid.client!.platform},${valid.client!.domain}`,
+            100000,
+          )
+          .catch(() => {}); // a missing cache entry only costs a validation next time
         next();
       })
       .catch(() => {

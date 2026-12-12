@@ -90,8 +90,15 @@ export class DatabaseRoutes {
     this.realtimeService?.registerClient(this._routingManager);
     this._routingManager
       .registerRoutes()
-      .then(() => {
-        ConduitGrpcSdk.Logger.log('Refreshed routes');
+      .then(registered => {
+        // false: the first attempt failed and the manager keeps retrying (and logs it)
+        if (registered === false) {
+          ConduitGrpcSdk.Logger.warn(
+            'Routes refreshed locally, registration with the router is retrying in the background',
+          );
+        } else {
+          ConduitGrpcSdk.Logger.log('Refreshed routes');
+        }
       })
       .catch((err: Error) => {
         ConduitGrpcSdk.Logger.error('Failed to register routes for module');

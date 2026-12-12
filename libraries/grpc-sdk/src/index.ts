@@ -35,6 +35,8 @@ import {
 } from './utilities/GrpcSdkContext.js';
 import { checkModuleHealth, ConduitModule } from './classes/index.js';
 import { Client, CompatServiceDefinition } from 'nice-grpc';
+import { RE_REGISTERED_EVENT } from './modules/config/index.js';
+import type { CoreStatusDetail, ReRegisteredInfo } from './modules/config/index.js';
 import { status } from '@grpc/grpc-js';
 import {
   AwaitPeerOptions,
@@ -45,6 +47,10 @@ import {
   PeerWatchSpec,
 } from './types/index.js';
 import { refreshGrpcToken, signGrpcToken } from './utilities/grpcToken.js';
+import { Backoff, LogThrottle } from './utilities/backoff.js';
+import { type PeerCheckResult, waitForServingPeer } from './utilities/peerWait.js';
+import { SingleFlight } from './utilities/singleFlight.js';
+import { isPeerAvailable, planModuleListUpdate } from './utilities/peerAvailability.js';
 import { ClusterOptions, RedisOptions } from 'ioredis';
 import { IConduitLogger, IConduitMetrics } from './interfaces/index.js';
 import {
@@ -56,6 +62,10 @@ import {
 
 type UrlRemap = { [url: string]: string };
 
+// waiting for a peer re-asks it at these intervals (reset when core reports a change)
+const PEER_RECHECK_INITIAL_MS = 500;
+const PEER_RECHECK_MAX_MS = 2000;
+const PEER_CHECK_TIMEOUT_MS = 2500;
 const COMMUNICATIONS_LEGACY_MODULES = ['email', 'sms', 'pushNotifications'] as const;
 
 class ConduitGrpcSdk {
@@ -92,6 +102,17 @@ class ConduitGrpcSdk {
   private _initialized: boolean = false;
   private readonly _moduleMonitorListeners = new Map<string, Set<(s: boolean) => void>>();
   private readonly _communicationsLegacyConnectionStates = new Map<string, boolean>();
+  // what core last reported per module; see isAvailable
+  private readonly _moduleServing = new Map<string, boolean>();
+  private readonly _recovery = new SingleFlight();
+  private _watchingModules = false;
+  private _shuttingDown = false;
+  private newCoreBackoff = () => new Backoff(250, 2000);
+  // overridable for tests
+  private peerCheckTimeoutMs = PEER_CHECK_TIMEOUT_MS;
+  // a quiet reconnect (see CoreStatusDetail) that takes longer than this is reported
+  private quietReconnectMs = 5000;
+  private readonly _monitorEpochs = new Map<string, number>();
 
   constructor(
     serverUrl: string,
@@ -330,71 +351,171 @@ class ConduitGrpcSdk {
     this._initialize();
   }
 
-  async connectToCore() {
-    ConduitGrpcSdk.Logger.log('Waiting for Core...');
-    while (true) {
-      try {
-        this.core.openConnection();
-        const state = await this.core.check();
-        if ((state as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING) {
-          ConduitGrpcSdk.Logger.log('Core connection established');
-          return;
+  /**
+   * Resolves once core answers SERVING. With a quiet `detail` (see CoreStatusDetail)
+   * nothing is logged while that happens promptly: an expected stream recycle ends with
+   * a reconnect that takes milliseconds.
+   */
+  async connectToCore(detail?: CoreStatusDetail) {
+    let quiet = detail?.quiet ?? false;
+    const goLoud = () => {
+      if (!quiet) return;
+      quiet = false;
+      detail!.onSlow();
+      ConduitGrpcSdk.Logger.log('Waiting for Core...');
+    };
+    if (!quiet) ConduitGrpcSdk.Logger.log('Waiting for Core...');
+    const slowTimer = quiet ? setTimeout(goLoud, this.quietReconnectMs) : undefined;
+    slowTimer?.unref();
+    // a core that is still booting answers NOT_SERVING (or nothing); do not spin on it
+    const backoff = this.newCoreBackoff();
+    const waitingLog = new LogThrottle(10_000);
+    waitingLog.shouldLog(); // the message above is the first
+    try {
+      while (!this._shuttingDown) {
+        try {
+          this.core.openConnection();
+          const state = await this.core.check();
+          if ((state as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING) {
+            if (!quiet) ConduitGrpcSdk.Logger.log('Core connection established');
+            return;
+          }
+        } catch (err) {
+          if ((err as GrpcError).code === status.PERMISSION_DENIED) {
+            ConduitGrpcSdk.Logger.error(err as Error);
+            throw err;
+          }
         }
-      } catch (err) {
-        if ((err as GrpcError).code === status.PERMISSION_DENIED) {
-          ConduitGrpcSdk.Logger.error(err as Error);
-          throw err;
+        goLoud();
+        if (waitingLog.shouldLog()) {
+          ConduitGrpcSdk.Logger.log('Still waiting for Core...');
         }
-        await sleep(1000);
+        await sleep(backoff.next());
       }
+    } finally {
+      clearTimeout(slowTimer);
     }
   }
 
-  watchModules() {
+  /**
+   * The module is shutting down: from now on the SDK does not re-register with core,
+   * send health probes to it, restart the module-list stream or complain about core.
+   * Idempotent. Call it at the start of a graceful shutdown.
+   */
+  beginShutdown() {
+    if (this._shuttingDown) return;
+    this._shuttingDown = true;
+    this._config?.beginShutdown();
+  }
+
+  /** Set by `beginShutdown`: long-running retries of the module's own should stop. */
+  get shuttingDown() {
+    return this._shuttingDown;
+  }
+
+  /**
+   * `listener` runs each time core accepted a repeated registration of this module
+   * (after the connection to core was re-established, or core answered NOT_FOUND to a
+   * health probe), i.e. when core may have lost what the module announced at startup.
+   * `replayNeeded` is false when the answering core is one this process has seen before
+   * (it keeps what it was told, or repairs it itself), so replaying is optional.
+   * A throwing listener is logged.
+   * @returns a function that removes the listener
+   */
+  onReRegistered(listener: (info: ReRegisteredInfo) => void): () => void {
     const emitter = this.config.getModuleWatcher();
-    this.config.watchModules().then();
-    emitter.on('serving-modules-update', modules => {
-      const legacySet = new Set<string>(COMMUNICATIONS_LEGACY_MODULES);
-      Object.keys(this._modules).forEach(r => {
-        if (r === this.name) return;
-        if (legacySet.has(r)) return;
-        const found = modules.filter(
-          (m: ModuleListResponse_ModuleResponse) => m.moduleName === r && m.serving,
-        );
-        if ((!found || found.length === 0) && this._modules[r]) {
-          this._modules[r]?.closeConnection();
-          emitter.emit(`module-connection-update:${r}`, false);
-          if (r === 'communications') {
-            this.syncCommunicationsLegacyClients(false, emitter);
-          }
-        }
+    const wrapped = (info: ReRegisteredInfo) => {
+      if (this._shuttingDown) return;
+      try {
+        listener(info);
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
+      }
+    };
+    emitter.on(RE_REGISTERED_EVENT, wrapped);
+    return () => {
+      emitter.off(RE_REGISTERED_EVENT, wrapped);
+    };
+  }
+
+  watchModules() {
+    if (this._watchingModules) return;
+    this._watchingModules = true;
+    const emitter = this.config.getModuleWatcher();
+    emitter.on('serving-modules-update', (modules: ModuleListResponse_ModuleResponse[]) =>
+      this.onModuleList(modules, emitter),
+    );
+    emitter.on('core-status-update', (_status: unknown, detail?: CoreStatusDetail) =>
+      this.recoverCoreConnection(detail),
+    );
+    // after the listeners, so that nothing the stream delivers first is missed
+    this.config.watchModules().catch(() => {});
+  }
+
+  /**
+   * Core went away (the stream to it ended): wait for it, then go through
+   * `_initialize` again, which re-registers and reopens the stream. Single-flight, so
+   * that repeated notifications do not start parallel waits.
+   */
+  private recoverCoreConnection(detail?: CoreStatusDetail) {
+    if (this._shuttingDown || !this._recovery.acquire()) return;
+    this.connectToCore(detail)
+      .then(() => {
+        this._recovery.release();
+        this._initialize();
+      })
+      .catch(() => {
+        // connectToCore only gives up on PERMISSION_DENIED
+        if (!this._shuttingDown) process.exit(-1);
       });
-      modules.forEach((m: ModuleListResponse_ModuleResponse) => {
-        if (m.moduleName === this.name || !m.serving) return;
-        const existing = this._modules[m.moduleName];
-        // a live client that targets a stale address (module re-registered elsewhere)
-        // is not "active" for our purposes: it has to be moved to the registered one
-        const alreadyActive =
-          existing?.active && existing.serviceUrl === this.resolveModuleUrl(m.url);
-        if (alreadyActive && m.moduleName !== 'communications') return;
-        if (!alreadyActive) {
-          this.createModuleClient(m.moduleName, m.url);
-          emitter.emit(`module-connection-update:${m.moduleName}`, true);
-        }
-        if (m.moduleName === 'communications') {
-          this.syncCommunicationsLegacyClients(true, emitter, m.url);
-        }
-      });
+  }
+
+  private onModuleList(
+    modules: ModuleListResponse_ModuleResponse[],
+    emitter: ReturnType<Config['getModuleWatcher']>,
+  ) {
+    const actions = planModuleListUpdate({
+      list: modules,
+      self: this.name,
+      ignore: new Set<string>(COMMUNICATIONS_LEGACY_MODULES),
+      clients: this._modules,
+      flags: this._moduleServing,
+      resolveUrl: url => this.resolveModuleUrl(url),
     });
-    emitter.on('core-status-update', () => {
-      this.connectToCore()
-        .then(() => {
-          this._initialize();
-        })
-        .catch(() => {
-          process.exit(-1);
-        });
-    });
+    for (const action of actions) {
+      // a peer that is not serving, or not listed, keeps its client: the channel
+      // reconnects by itself, and closing it is what left dead clients behind
+      if (action.connectUrl !== undefined) {
+        this.createModuleClient(action.name, action.connectUrl);
+      }
+      this._moduleServing.set(action.name, action.serving);
+      if (action.emit) {
+        emitter.emit(`module-connection-update:${action.name}`, action.serving);
+      }
+    }
+    // keeps its own dedup of events; follows the communications module's state
+    // (the communications module itself has no clients to its legacy names)
+    const communications = modules.find(m => m.moduleName === 'communications');
+    if (this.name === 'communications') return;
+    if (communications) {
+      this.syncCommunicationsLegacyClients(
+        communications.serving,
+        emitter,
+        communications.url,
+      );
+    } else if (this._modules['communications']) {
+      this.syncCommunicationsLegacyClients(false, emitter);
+    }
+  }
+
+  /**
+   * What a new watcher starts from: core's last report when there is one (the same
+   * source its later events come from), else a health check of the peer.
+   */
+  private async currentPeerState(moduleName: string): Promise<boolean> {
+    if (this._moduleServing.has(moduleName)) return this.isAvailable(moduleName);
+    const res = await this._modules[moduleName]?.healthClient?.check({});
+    return res?.status === HealthCheckResponse_ServingStatus.SERVING;
   }
 
   monitorModule(
@@ -402,16 +523,19 @@ class ConduitGrpcSdk {
     callback: (serving: boolean) => void,
     wait: boolean = true,
   ) {
+    const epoch = this._monitorEpochs.get(moduleName) ?? 0;
     const waitPromise = wait ? this.waitForExistence(moduleName) : Promise.resolve();
     waitPromise
-      .then(() => this._modules[moduleName]?.healthClient?.check({}))
-      .then(res => {
-        callback(res?.status === HealthCheckResponse_ServingStatus.SERVING);
+      .then(() => this.currentPeerState(moduleName))
+      .then(serving => {
+        callback(serving);
       })
       .catch(() => {
         callback(false);
       })
       .then(() => {
+        // unmonitorModule was called while we were waiting
+        if ((this._monitorEpochs.get(moduleName) ?? 0) !== epoch) return;
         const emitter = this.config.getModuleWatcher();
         const event = `module-connection-update:${moduleName}`;
         emitter.on(event, callback);
@@ -421,10 +545,12 @@ class ConduitGrpcSdk {
           this._moduleMonitorListeners.set(moduleName, set);
         }
         set.add(callback);
-      });
+      })
+      .catch(err => ConduitGrpcSdk.Logger.error(err));
   }
 
   unmonitorModule(moduleName: string) {
+    this._monitorEpochs.set(moduleName, (this._monitorEpochs.get(moduleName) ?? 0) + 1);
     const emitter = this.config.getModuleWatcher();
     const event = `module-connection-update:${moduleName}`;
     const set = this._moduleMonitorListeners.get(moduleName);
@@ -438,17 +564,30 @@ class ConduitGrpcSdk {
 
   async awaitPeer(moduleName: string, options?: AwaitPeerOptions): Promise<void> {
     const onlyIfServing = options?.onlyIfServing ?? true;
-    if (this.isAvailable(moduleName)) return;
+    // waiting for a serving peer always asks the peer itself, even when core's flag is up
+    if (!onlyIfServing && this.peerReady(moduleName, onlyIfServing)) return;
     if (options?.timeoutMs != null) {
-      await Promise.race([
-        this.waitForExistence(moduleName, onlyIfServing),
-        sleep(options.timeoutMs).then(() => {
-          throw new GrpcError(
-            status.DEADLINE_EXCEEDED,
-            `awaitPeer(${moduleName}) timed out after ${options.timeoutMs}ms`,
-          );
-        }),
-      ]);
+      const timeoutMs = options.timeoutMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wait = this.listenForPeer(moduleName, onlyIfServing);
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new GrpcError(
+                status.DEADLINE_EXCEEDED,
+                `awaitPeer(${moduleName}) timed out after ${timeoutMs}ms`,
+              ),
+            ),
+          timeoutMs,
+        );
+      });
+      try {
+        await Promise.race([wait.promise, timeout]);
+      } finally {
+        clearTimeout(timer);
+        wait.cancel();
+      }
       return;
     }
     await this.waitForExistence(moduleName, onlyIfServing);
@@ -480,34 +619,36 @@ class ConduitGrpcSdk {
     };
 
     let attached = false;
+    let disposed = false;
     const attach = () => {
-      if (attached) return;
+      // disposed while the initial state was being read: nothing may stay attached
+      if (attached || disposed) return;
       attached = true;
       emitter.on(event, listener);
     };
 
     if (options?.syncInitialState !== false) {
-      Promise.resolve()
-        .then(() => this._modules[moduleName]?.healthClient?.check({}))
-        .then(res => {
-          const serving = res?.status === HealthCheckResponse_ServingStatus.SERVING;
+      this.currentPeerState(moduleName)
+        .then(serving => {
           last = serving;
           let fire = false;
           if (edge === 'both') fire = true;
           else if (edge === 'rising') fire = serving === true;
           else fire = serving === false;
-          if (fire) handler(serving);
+          if (fire && !disposed) handler(serving);
         })
         .catch(() => {
           last = false;
-          if (edge === 'both' || edge === 'falling') handler(false);
+          if ((edge === 'both' || edge === 'falling') && !disposed) handler(false);
         })
-        .finally(() => attach());
+        .finally(() => attach())
+        .catch(err => ConduitGrpcSdk.Logger.error(err));
     } else {
       attach();
     }
 
     return () => {
+      disposed = true;
       emitter.off(event, listener);
     };
   }
@@ -520,7 +661,9 @@ class ConduitGrpcSdk {
         if (done) return;
         done = true;
         dispose();
-        void Promise.resolve(callback());
+        Promise.resolve()
+          .then(callback)
+          .catch(err => ConduitGrpcSdk.Logger.error(err));
       },
       { edge: 'rising', syncInitialState: true },
     );
@@ -634,9 +777,11 @@ class ConduitGrpcSdk {
         const emitter = this.config.getModuleWatcher();
         this.lastSearch = Date.now();
         r.forEach(m => {
+          // a module has no client to itself (it would also make it look like a replica)
+          if (m.moduleName === this.name) return;
           // an existing client that was closed because its module is not serving stays closed
           this.createModuleClient(m.moduleName, m.url, m.serving);
-          emitter.emit(`module-connection-update:${m.moduleName}`, m.serving);
+          this.updateModuleHealth(m.moduleName, m.serving);
           if (m.moduleName === 'communications') {
             this.syncCommunicationsLegacyClients(m.serving, emitter, m.url);
           }
@@ -650,7 +795,13 @@ class ConduitGrpcSdk {
       });
   }
 
+  /**
+   * Records core's report on a module and tells the listeners of
+   * `module-connection-update:<name>`. Core's service monitor calls this on its own
+   * instance; every instance's module-list handler records the same way.
+   */
   updateModuleHealth(moduleName: string, serving: boolean) {
+    this._moduleServing.set(moduleName, serving);
     const emitter = this.config.getModuleWatcher();
     emitter.emit(`module-connection-update:${moduleName}`, serving);
   }
@@ -744,13 +895,13 @@ class ConduitGrpcSdk {
       this.createCommunicationsLegacyClients(url);
     }
     for (const legacyModule of COMMUNICATIONS_LEGACY_MODULES) {
+      // like any peer, the legacy clients are never closed because the module is down
       if (serving) {
         // follow an address change of the communications module, like its own client
         if (url) this._modules[legacyModule]?.reconnectIfStale(url);
         else this._modules[legacyModule]?.openConnection();
-      } else {
-        this._modules[legacyModule]?.closeConnection();
       }
+      this._moduleServing.set(legacyModule, serving);
       if (this._communicationsLegacyConnectionStates.get(legacyModule) !== serving) {
         this._communicationsLegacyConnectionStates.set(legacyModule, serving);
         emitter.emit(`module-connection-update:${legacyModule}`, serving);
@@ -788,30 +939,106 @@ class ConduitGrpcSdk {
     return this._modules[name]?.healthClient;
   }
 
+  /**
+   * A client exists, it is not closed, and core reports the module as serving. Until
+   * core has reported on a module (clients made directly with `createModuleClient`),
+   * the state of the channel decides.
+   */
   isAvailable(moduleName: string) {
-    return !!this._modules[moduleName]?.active;
+    return isPeerAvailable(
+      this._modules[moduleName],
+      this._moduleServing.get(moduleName),
+    );
+  }
+
+  private peerReady(moduleName: string, onlyIfServing: boolean) {
+    if (onlyIfServing) return this.isAvailable(moduleName);
+    const client = this._modules[moduleName];
+    return !!client && !client.closed;
+  }
+
+  /**
+   * Resolves once the peer is ready. For a serving peer that means core's flag AND the
+   * peer's own health check (see waitForServingPeer); otherwise the client exists.
+   */
+  private listenForPeer(moduleName: string, onlyIfServing: boolean) {
+    const emitter = this.config.getModuleWatcher();
+    const event = `module-connection-update:${moduleName}`;
+    if (onlyIfServing) {
+      const backoff = new Backoff(PEER_RECHECK_INITIAL_MS, PEER_RECHECK_MAX_MS);
+      return waitForServingPeer({
+        flagUp: () => this.isAvailable(moduleName),
+        onFlagChange: listener => {
+          emitter.on(event, listener);
+          return () => emitter.removeListener(event, listener);
+        },
+        check: signal => this.checkPeerDirectly(moduleName, signal),
+        nextDelayMs: () => backoff.next(),
+        resetDelay: () => backoff.reset(),
+      });
+    }
+    if (this.peerReady(moduleName, onlyIfServing)) {
+      return { promise: Promise.resolve(true), cancel: () => {} };
+    }
+    const listener = () => {
+      emitter.removeListener(event, listener);
+      resolve(true);
+    };
+    let resolve!: (value: boolean) => void;
+    const promise = new Promise<boolean>(r => {
+      resolve = r;
+    });
+    emitter.on(event, listener);
+    return { promise, cancel: () => emitter.removeListener(event, listener) };
+  }
+
+  /**
+   * Asks the peer itself (health service ""), over the peer's own client. "" is the
+   * module's functional state, the same thing core polls: UNKNOWN until it has
+   * registered, NOT_SERVING while inactive. A peer that answers UNAVAILABLE is
+   * starting or restarting.
+   */
+  private async checkPeerDirectly(
+    moduleName: string,
+    signal: AbortSignal,
+  ): Promise<PeerCheckResult> {
+    const healthClient = this._modules[moduleName]?.healthClient;
+    if (!healthClient) return 'unreachable';
+    // AbortSignal.any needs Node 20.3 and the package declares >=20
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, this.peerCheckTimeoutMs);
+    try {
+      const res = await healthClient.check(
+        { service: '' },
+        { signal: controller.signal },
+      );
+      return res.status === HealthCheckResponse_ServingStatus.SERVING
+        ? 'serving'
+        : 'not-serving';
+    } catch (err) {
+      return (err as { code?: number })?.code === status.UNIMPLEMENTED
+        ? 'unimplemented'
+        : 'unreachable';
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+    }
   }
 
   async waitForExistence(moduleName: string, onlyIfServing: boolean = true) {
-    if (this.isAvailable(moduleName)) return true;
-    const emitter = this.config.getModuleWatcher();
-    return new Promise(resolve => {
-      const listener = (serving: boolean) => {
-        if (!onlyIfServing || (onlyIfServing && serving)) {
-          emitter.removeListener(`module-connection-update:${moduleName}`, listener);
-          return resolve(true);
-        }
-      };
-      emitter.on(`module-connection-update:${moduleName}`, listener);
-    });
+    return this.listenForPeer(moduleName, onlyIfServing).promise;
   }
 
-  onceModuleUp(moduleName: string, callback: () => void) {
-    if (this.isAvailable(moduleName)) callback();
-    const emitter = this.config.getModuleWatcher();
-    emitter.once(`module-connection-update:${moduleName}`, (serving: boolean) =>
-      serving ? callback() : null,
-    );
+  /**
+   * @returns a function that cancels the wait
+   */
+  onceModuleUp(moduleName: string, callback: () => void): () => void {
+    const wait = this.listenForPeer(moduleName, true);
+    wait.promise.then(() => callback()).catch(err => ConduitGrpcSdk.Logger.error(err));
+    return wait.cancel;
   }
 
   onceModuleDown(moduleName: string, callback: () => void) {
@@ -833,10 +1060,15 @@ class ConduitGrpcSdk {
   }
 
   private _initialize() {
+    if (this._shuttingDown) return;
     if (this._initialized) {
       this._config?.openConnection();
       this._admin?.openConnection();
-      this.config.watchModules().then();
+      // core may have lost our registration: repeat it before the stream is reopened
+      this.config
+        .reRegister()
+        .then(() => this.config.watchModules())
+        .catch(err => ConduitGrpcSdk.Logger.error(err));
       return;
     }
     (this._config as unknown) = new Config(

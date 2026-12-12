@@ -28,6 +28,8 @@ services:
     container_name: 'conduit'
     image: 'docker.io/conduitplatform/conduit-standalone:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       redis:
         condition: service_started

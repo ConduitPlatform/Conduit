@@ -26,6 +26,14 @@
     "src/security/jwtAuthMiddleware.logic.test.ts",
     "src/security/clientValidation.logic.ts",
     "src/security/clientValidation.logic.test.ts",
+    "src/routeStateSync.logic.ts",
+    "src/routeStateSync.logic.test.ts",
+    "src/middlewarePatch.logic.ts",
+    "src/middlewarePatch.logic.test.ts",
+    "src/singleFlight.ts",
+    "src/singleFlight.test.ts",
+    "src/security/rateLimit.logic.ts",
+    "src/security/rateLimit.logic.test.ts",
     "src/event-relays/*.test.ts"
   ]
 }
