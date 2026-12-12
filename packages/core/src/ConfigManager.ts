@@ -39,6 +39,10 @@ export default class ConfigManager {
   private stopped = false;
   private _configStorage: ConfigStorage;
   private adminModule: any;
+  // schemas of the modules that configured: lets core put them back into the Redis state
+  // (which the config routes are recovered from) after Redis lost it
+  private readonly configSchemas = new Map<string, convict.Config<unknown>>();
+  private readonly schemaRepairs = new Set<string>();
   private readonly modelsInitializer = createModelsInitializer({
     register: () => this.registerModels(),
     sync: () => this._configStorage.onDatabaseAvailable(),
@@ -58,6 +62,20 @@ export default class ConfigManager {
     this.adminModule = adminModule;
     // other cores learn module admin routes from the bus; repair a lost message
     this.serviceDiscovery.onStateSynced(state => adminModule.syncRoutesFromState(state));
+  }
+
+  private repairStateSchemas(state: Indexable) {
+    const modules = Array.isArray(state?.modules)
+      ? (state.modules as IModuleConfig[])
+      : [];
+    for (const entry of modules) {
+      const schema = this.configSchemas.get(entry?.name);
+      if (!schema || entry.configSchema || this.schemaRepairs.has(entry.name)) continue;
+      this.schemaRepairs.add(entry.name);
+      this.updateState(entry.name, schema).finally(() =>
+        this.schemaRepairs.delete(entry.name),
+      );
+    }
   }
 
   getModuleUrlByName(moduleName: string): string | undefined {
@@ -132,6 +150,8 @@ export default class ConfigManager {
   /** The Config service itself is added by GrpcServer, as soon as the port is bound. */
   async initialize() {
     this.serviceDiscovery.beginMonitors();
+    this.serviceDiscovery.onStateSynced(state => this.repairStateSchemas(state));
+    this._configStorage.beginConfigRepair();
   }
 
   async recoverConfigRoutes() {
@@ -232,6 +252,15 @@ export default class ConfigManager {
       .catch(() => null);
   }
 
+  /**
+   * `get` for request paths: when the config is missing in Redis it answers with the last
+   * known one (null if none) instead of nothing, and asks for Redis to be repaired.
+   * Writers must keep using `get`: "missing" decides whether defaults are stored.
+   */
+  getForRequest(moduleName: string) {
+    return this._configStorage.getConfigForRequest(moduleName);
+  }
+
   async set(moduleName: string, moduleConfig: any) {
     try {
       await this._configStorage.setConfig(moduleName, JSON.stringify(moduleConfig));
@@ -282,12 +311,17 @@ export default class ConfigManager {
         let existingConfig = await this.get(moduleName);
         existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
         if (!existingConfig) {
+          // the database may just not be registered yet: its copy must win later
+          this._configStorage.markProvisional(moduleName);
           await this.set(moduleName, config);
         }
         config = await this.addFieldsToModule(moduleName, config);
       }
+      // every call, not only the first: a repeated configure (module re-registering after
+      // Redis lost its state) re-creates the module's config routes and state entry
+      this.configSchemas.set(moduleName, configSchema);
       this.registerConfigRoutes(moduleName, configSchema);
-      this.updateState(moduleName, configSchema);
+      this.updateState(moduleName, configSchema).catch(() => {});
       return callback(null, { result: JSON.stringify(config) });
     } catch (e) {
       return callback(grpcCallbackError(e, errors.CONFIG_UPDATE_FAILED));
@@ -298,6 +332,7 @@ export default class ConfigManager {
     let existingConfig = await this.get(moduleName);
     existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
     if (!existingConfig) {
+      this._configStorage.markProvisional(moduleName);
       await this.set(moduleName, config);
     }
     parseConfigSchema(schema);
@@ -368,12 +403,12 @@ export default class ConfigManager {
     }
   }
 
-  private updateState(name: string, configSchema: convict.Config<any>) {
+  private updateState(name: string, configSchema: convict.Config<any>): Promise<void> {
     // The module's registration writes its own state entry without awaiting it, and with
     // several cores `configure` can reach one that has not seen the registration yet
     // (its bus message or state sync is still on the way): retry for a few seconds
     // before giving up, so the config schema is not silently lost. Fire and forget.
-    retryBounded(
+    return retryBounded(
       () =>
         this.grpcSdk.state!.modifyState(async (existingState: Indexable) => {
           const existing = (existingState?.modules as IModuleConfig[] | undefined)?.find(

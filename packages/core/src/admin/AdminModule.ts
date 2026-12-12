@@ -58,6 +58,8 @@ import { errors } from '../errors.js';
 import { fileURLToPath } from 'node:url';
 import { loadReadinessConfig } from '../health/config.js';
 import { getReadinessMiddleware } from '../health/readinessMiddleware.js';
+import { guardMiddleware } from '../utils/guardMiddleware.js';
+import { createFailureLogThrottle } from '../utils/failureLogThrottle.js';
 import { ReadinessService } from '../health/ReadinessService.js';
 import type { CoreHealthProvider } from '../health/types.js';
 import { stripUndeclaredConfigParams } from '../utils/stripUndeclaredConfigParams.js';
@@ -85,6 +87,12 @@ export default class AdminModule {
   private _refreshTimeout: NodeJS.Timeout | null = null;
   private stopped = false;
   readonly configManager: any;
+  // an unexpected error in a request middleware is logged, at most once a minute per kind
+  private readonly guardDeps = {
+    throttle: createFailureLogThrottle(60_000),
+    now: Date.now,
+    log: (message: string) => ConduitGrpcSdk.Logger.error(message),
+  };
 
   constructor(
     grpcSdk: ConduitGrpcSdk,
@@ -173,21 +181,38 @@ export default class AdminModule {
     });
     ConfigController.getInstance().config = await this.configManager.get('admin');
     this.onConfig();
-    this._router.registerMiddleware((req: Request, res: Response, next: NextFunction) => {
-      const config = ConfigController.getInstance().config;
-      if (config.cors.enabled === false) return next();
-      cors({
-        origin: config.cors.origin.includes(',')
-          ? config.cors.origin.split(',')
-          : config.cors.origin,
-        credentials: config.cors.credentials,
-        methods: config.cors.methods,
-        allowedHeaders: config.cors.allowedHeaders,
-        exposedHeaders: config.cors.exposedHeaders,
-        maxAge: config.cors.maxAge,
-      })(req, res, next);
-    }, true);
+    this._router.registerMiddleware(
+      guardMiddleware(
+        'cors',
+        (req: Request, res: Response, next: NextFunction) => {
+          const config = ConfigController.getInstance().config;
+          if (config.cors.enabled === false) return next();
+          cors({
+            origin: config.cors.origin.includes(',')
+              ? config.cors.origin.split(',')
+              : config.cors.origin,
+            credentials: config.cors.credentials,
+            methods: config.cors.methods,
+            allowedHeaders: config.cors.allowedHeaders,
+            exposedHeaders: config.cors.exposedHeaders,
+            maxAge: config.cors.maxAge,
+          })(req, res, next);
+        },
+        this.guardDeps,
+      ),
+      true,
+    );
     // Register Middleware
+    // The probes answer before the middlewares that read config and check credentials:
+    // /live must not depend on Redis, and /ready reports its own status.
+    this._router.registerMiddleware(
+      guardMiddleware(
+        'readiness',
+        getReadinessMiddleware(() => this._readinessService),
+        this.guardDeps,
+      ),
+      false,
+    );
     this._router.registerMiddleware(
       (req: ConduitRequest, res: Response, next: NextFunction) => {
         req['conduit'] = {};
@@ -196,17 +221,21 @@ export default class AdminModule {
       true,
     );
     this._router.registerMiddleware(
-      middleware.getAdminMiddleware(this.configManager),
+      guardMiddleware(
+        'admin',
+        middleware.getAdminMiddleware(this.configManager),
+        this.guardDeps,
+      ),
       true,
     );
 
     this._router.registerMiddleware(
-      middleware.getAuthMiddleware(this.grpcSdk, this.configManager),
+      guardMiddleware(
+        'auth',
+        middleware.getAuthMiddleware(this.grpcSdk, this.configManager),
+        this.guardDeps,
+      ),
       true,
-    );
-    this._router.registerMiddleware(
-      getReadinessMiddleware(() => this._readinessService),
-      false,
     );
     this._router.registerMiddleware(helmet(), false);
     this._router.registerMiddleware((req: Request, res: Response, next: NextFunction) => {
@@ -287,7 +316,17 @@ export default class AdminModule {
   }
 
   registerRoute(route: ConduitRoute): void {
-    this._sdkRoutes.push(route);
+    // a repeated registration (a module configuring again) replaces the route
+    const duplicate = this._sdkRoutes.findIndex(
+      known =>
+        known.input.action === route.input.action &&
+        known.input.path === route.input.path,
+    );
+    if (duplicate === -1) {
+      this._sdkRoutes.push(route);
+    } else {
+      this._sdkRoutes[duplicate] = route;
+    }
     this._router.registerConduitRoute(route);
     this.cleanupRoutes();
   }
