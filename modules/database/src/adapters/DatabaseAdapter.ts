@@ -392,7 +392,19 @@ export abstract class DatabaseAdapter<T extends Schema> {
     });
   }
 
+  /** Destructive: may drop/re-type columns. Only for schemas a user edited through the admin API. */
   abstract syncSchema(name: string): Promise<void>;
+
+  /** Non-destructive sync of a module-owned schema (see SequelizeAdapter.migrateSchema). */
+  abstract migrateSchema(name: string): Promise<void>;
+
+  /** SQL only. Lists (and with `apply` drops) redundant unique constraints. */
+  async dedupeUniqueConstraints(
+    apply: boolean,
+  ): Promise<{ redundant: string[]; dropped: string[]; failed: string[] }> {
+    void apply;
+    return { redundant: [], dropped: [], failed: [] };
+  }
 
   fixDatabaseSchemaOwnership(schema: ConduitSchema) {
     const dbSchemas = ['CustomEndpoints', '_PendingSchemas', 'MigratedSchemas', 'Views'];

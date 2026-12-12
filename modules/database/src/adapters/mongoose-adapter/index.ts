@@ -1122,6 +1122,10 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     return;
   }
 
+  async migrateSchema(_name: string) {
+    return;
+  }
+
   protected connect() {
     this.mongoose = new Mongoose();
     ConduitGrpcSdk.Logger.log('Connecting to database...');

@@ -253,6 +253,21 @@ export default class DatabaseModule extends ManagedModule<Config> {
             }
           },
         },
+        {
+          // Older versions added another UNIQUE constraint per unique column on every
+          // start. Dropping constraints is opt-in; without it, only report.
+          name: 'dedupe unique constraints',
+          run: async () => {
+            const apply = process.env.DB_DEDUPE_UNIQUE_CONSTRAINTS === 'true';
+            const { redundant } = await adapter.dedupeUniqueConstraints(apply);
+            if (!apply && redundant.length > 0) {
+              ConduitGrpcSdk.Logger.warn(
+                `Found ${redundant.length} redundant duplicate unique constraint(s)/index(es) ` +
+                  'left by earlier versions. Set DB_DEDUPE_UNIQUE_CONSTRAINTS=true to drop them on the next start.',
+              );
+            }
+          },
+        },
       ],
       runWithLock: state
         ? fn => state.usingLock(STARTUP_LOCK, STARTUP_LOCK_TTL_MS, fn)
@@ -1302,7 +1317,8 @@ export default class DatabaseModule extends ManagedModule<Config> {
     try {
       if (this._activeAdapter.getDatabaseType() !== 'MongoDB') {
         const schemaName = call.request.schemaName;
-        await this._activeAdapter.syncSchema(schemaName).catch(async () => {
+        // Module-owned schemas, migrated by every start of every replica: additive only.
+        await this._activeAdapter.migrateSchema(schemaName).catch(async () => {
           const views: IView[] = await this._activeAdapter
             .getSchemaModel('Views')
             .model.findMany({});
@@ -1311,7 +1327,7 @@ export default class DatabaseModule extends ManagedModule<Config> {
               await this._activeAdapter.deleteView(view.name);
             }
           }
-          await this._activeAdapter.syncSchema(schemaName);
+          await this._activeAdapter.migrateSchema(schemaName);
         });
       }
       callback(null, {});

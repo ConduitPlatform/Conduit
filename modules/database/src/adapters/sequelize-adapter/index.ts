@@ -1,4 +1,4 @@
-import { Sequelize, Transaction } from 'sequelize';
+import { ModelStatic, QueryTypes, Sequelize, Transaction } from 'sequelize';
 import {
   ConduitGrpcSdk,
   ConduitModel,
@@ -80,6 +80,12 @@ import {
 } from '../utils/indexes.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import { detectColumnDrift, LiveColumn, ModelColumn } from './utils/schemaDrift.js';
+import {
+  dropRedundantUniqueSql,
+  selectRedundantUniques,
+  UniqueIndexInfo,
+} from './utils/uniqueDedupe.js';
 
 const sqlSchemaName = process.env.SQL_SCHEMA ?? 'public';
 
@@ -793,8 +799,245 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       });
   }
 
+  /**
+   * Destructive sync (`alter: true`: drops columns the model does not define, re-types
+   * columns, resets defaults). Only for a schema a user has just edited through the
+   * admin API, where removing or retyping a field is the intent.
+   */
   async syncSchema(name: string) {
     await this.models[name].model.sync({ alter: true });
+  }
+
+  /**
+   * Non-destructive sync for schemas owned by modules, which are migrated by every
+   * start of every replica: during a rolling update an older version must not drop or
+   * re-type what a newer one added. Adds missing columns and declared indexes (and
+   * unique constraints on existing columns), leaves everything else alone, and warns
+   * about columns whose definition differs from the model. Emits no DDL when the
+   * table is up to date.
+   */
+  async migrateSchema(name: string) {
+    const schema = this.models[name];
+    if (!schema) throw new ModuleError(errors.SCHEMA_NOT_FOUND);
+    if (schema.isView) return;
+    await schema.sync();
+    const models = [schema.model];
+    for (const value of Object.values(schema.extractedRelations)) {
+      if (!Array.isArray(value)) continue;
+      const junction =
+        this.sequelize.models[`${schema.model.name}_${value[0].originalSchema.name}`];
+      if (junction) models.push(junction);
+    }
+    for (const model of models) {
+      try {
+        await this.ensureUniqueColumns(model);
+        await this.warnOnColumnDrift(model);
+      } catch (e) {
+        ConduitGrpcSdk.Logger.warn(
+          `Could not verify table of schema "${name}" after migration: ${(e as Error).message}`,
+        );
+      }
+    }
+  }
+
+  private async ensureUniqueColumns(model: ModelStatic<any>) {
+    const table = model.getTableName();
+    const tableName = typeof table === 'string' ? table : table.tableName;
+    const queryInterface = this.sequelize.getQueryInterface();
+    const liveColumns = await queryInterface.describeTable(table);
+    const covered = new Set<string>();
+    for (const index of (await queryInterface.showIndex(table)) as UntypedArray) {
+      const fields = (index.fields ?? []).map((f: any) => f.attribute ?? f);
+      if (index.unique && !index.primary && fields.length === 1) covered.add(fields[0]);
+    }
+    for (const attribute of Object.values(model.getAttributes()) as any[]) {
+      const column = attribute.field;
+      if (attribute.unique !== true || attribute.primaryKey) continue;
+      if (!liveColumns[column] || covered.has(column)) continue;
+      try {
+        await queryInterface.addConstraint(table, {
+          fields: [column],
+          type: 'unique',
+          name: `${tableName}_${column}_key`,
+        });
+        ConduitGrpcSdk.Logger.log(`Added unique constraint on ${tableName}.${column}`);
+      } catch (e) {
+        ConduitGrpcSdk.Logger.warn(
+          `Could not add unique constraint on ${tableName}.${column} (existing duplicate values?): ${(e as Error).message}`,
+        );
+      }
+    }
+  }
+
+  private readonly reportedDrift = new Set<string>();
+
+  private async warnOnColumnDrift(model: ModelStatic<any>) {
+    const table = model.getTableName();
+    const tableName = typeof table === 'string' ? table : table.tableName;
+    const liveColumns = (await this.sequelize
+      .getQueryInterface()
+      .describeTable(table)) as Record<string, any>;
+    const live: Record<string, LiveColumn> = {};
+    for (const [column, info] of Object.entries(liveColumns)) {
+      live[column] = {
+        type: String(info.type),
+        allowNull: !!info.allowNull,
+        primaryKey: !!info.primaryKey,
+      };
+    }
+    const wanted: Record<string, ModelColumn> = {};
+    for (const attribute of Object.values(model.getAttributes()) as any[]) {
+      let sqlType: string | undefined;
+      try {
+        sqlType = attribute.type?.toSql?.();
+      } catch {
+        sqlType = undefined;
+      }
+      wanted[attribute.field] = {
+        sqlType,
+        allowNull: attribute.allowNull !== false && !attribute.primaryKey,
+        primaryKey: !!attribute.primaryKey,
+      };
+    }
+    for (const drift of detectColumnDrift(live, wanted)) {
+      const key = `${tableName}.${drift.column}.${drift.kind}`;
+      if (this.reportedDrift.has(key)) continue;
+      this.reportedDrift.add(key);
+      ConduitGrpcSdk.Logger.warn(
+        `Column ${tableName}.${drift.column} differs from its schema definition (${drift.kind}: database has ${drift.database}, schema has ${drift.model}). ` +
+          'Existing columns are not altered on module start; migrate the column manually if the change is intended.',
+      );
+    }
+  }
+
+  /**
+   * Finds (and with `apply` drops) redundant unique constraints/indexes on the tables
+   * of registered schemas, see `selectRedundantUniques`. Postgres, MySQL and MariaDB
+   * only. Returns `table.name` labels.
+   */
+  async dedupeUniqueConstraints(
+    apply: boolean,
+  ): Promise<{ redundant: string[]; dropped: string[]; failed: string[] }> {
+    const dialect = this.sequelize.getDialect();
+    const result = {
+      redundant: [] as string[],
+      dropped: [] as string[],
+      failed: [] as string[],
+    };
+    if (dialect !== 'postgres' && dialect !== 'mysql' && dialect !== 'mariadb') {
+      return result;
+    }
+    const tables = new Map<string, string | undefined>();
+    const protectedNames = new Set<string>();
+    for (const model of Object.values(this.sequelize.models)) {
+      const table = model.getTableName();
+      const tableName = typeof table === 'string' ? table : table.tableName;
+      tables.set(tableName, typeof table === 'string' ? undefined : table.schema);
+      for (const index of (model as any).options?.indexes ?? []) {
+        if (index.name) protectedNames.add(index.name);
+      }
+      for (const key of Object.keys((model as any).uniqueKeys ?? {})) {
+        protectedNames.add(key);
+      }
+    }
+    if (tables.size === 0) return result;
+    const names = [...tables.keys()];
+    const infos =
+      dialect === 'postgres'
+        ? await this.listPostgresUniques(names, sqlSchemaName)
+        : await this.listMysqlUniques(names);
+    const redundant = selectRedundantUniques(infos, protectedNames);
+    result.redundant = redundant.map(r => `${r.table}.${r.name}`);
+    if (!apply) return result;
+    for (const entry of redundant) {
+      const label = `${entry.table}.${entry.name}`;
+      try {
+        await this.sequelize.query(
+          dropRedundantUniqueSql(
+            dialect,
+            entry,
+            dialect === 'postgres'
+              ? (tables.get(entry.table) ?? sqlSchemaName)
+              : undefined,
+          ),
+        );
+        result.dropped.push(label);
+        ConduitGrpcSdk.Logger.log(
+          `Dropped redundant unique ${label} (same columns as ${entry.keptName})`,
+        );
+      } catch (e) {
+        result.failed.push(label);
+        ConduitGrpcSdk.Logger.warn(
+          `Could not drop redundant unique ${label}: ${(e as Error).message}`,
+        );
+      }
+    }
+    return result;
+  }
+
+  private async listPostgresUniques(
+    tables: string[],
+    schemaName: string,
+  ): Promise<UniqueIndexInfo[]> {
+    // Plain (non-partial, non-expression) unique btree indexes with their columns in
+    // index order, whether a UNIQUE constraint owns them and whether a foreign key
+    // depends on them.
+    const rows = await this.sequelize.query(
+      `SELECT t.relname AS "table", i.relname AS "name",
+              ix.indisprimary AS "primary",
+              EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype IN ('u','p') AND c.conrelid = t.oid) AS "isConstraint",
+              EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype = 'f') AS "backsForeignKey",
+              ARRAY(SELECT a.attname::text FROM unnest(ix.indkey::int2[]) WITH ORDINALITY k(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord) AS "columns"
+       FROM pg_index ix
+       JOIN pg_class i ON i.oid = ix.indexrelid
+       JOIN pg_class t ON t.oid = ix.indrelid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+       JOIN pg_am am ON am.oid = i.relam
+       WHERE ix.indisunique AND ix.indpred IS NULL AND ix.indexprs IS NULL
+         AND am.amname = 'btree' AND ix.indnkeyatts = ix.indnatts
+         AND n.nspname = :schemaName AND t.relname IN (:tables)`,
+      { replacements: { schemaName, tables }, type: QueryTypes.SELECT },
+    );
+    return (rows as any[]).map(r => ({
+      table: r.table,
+      name: r.name,
+      columns: r.columns,
+      primary: r.primary,
+      isConstraint: r.isConstraint,
+      backsForeignKey: r.backsForeignKey,
+    }));
+  }
+
+  private async listMysqlUniques(tables: string[]): Promise<UniqueIndexInfo[]> {
+    const rows = await this.sequelize.query(
+      `SELECT TABLE_NAME AS tableName, INDEX_NAME AS indexName, SEQ_IN_INDEX AS seq,
+              COLUMN_NAME AS columnName, SUB_PART AS subPart
+       FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE() AND NON_UNIQUE = 0 AND TABLE_NAME IN (:tables)
+       ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`,
+      { replacements: { tables }, type: QueryTypes.SELECT },
+    );
+    const byIndex = new Map<string, UniqueIndexInfo & { unusable?: boolean }>();
+    for (const r of rows as any[]) {
+      const key = `${r.tableName}/${r.indexName}`;
+      let info = byIndex.get(key);
+      if (!info) {
+        info = {
+          table: r.tableName,
+          name: r.indexName,
+          columns: [],
+          primary: r.indexName === 'PRIMARY',
+          isConstraint: false,
+          backsForeignKey: false,
+        };
+        byIndex.set(key, info);
+      }
+      // Prefix and functional indexes are not comparable by column list.
+      if (r.subPart !== null || r.columnName === null) info.unusable = true;
+      else info.columns.push(r.columnName);
+    }
+    return [...byIndex.values()].filter(i => !i.unusable);
   }
 
   protected connect() {

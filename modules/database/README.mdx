@@ -43,6 +43,38 @@ since the latter need to go through parsers that are otherwise unnecessary for M
 |  `DB_CONN_URI`   | DB Connection URI                                                                               |  False   | `postgres://conduit:pass@localhost:5432/conduit` | `mongodb://localhost:27017` |
 |    `DB_TYPE`     | DB Engine Type                                                                                  |  False   |                    `postgres`                    |          `mongodb`          |
 |  `SQL_POOL_MAX`  | Maximum connections in the SQL connection pool. Each open transaction holds one                 |  False   |                       `20`                       |            `10`             |
+| `DB_DEDUPE_UNIQUE_CONSTRAINTS` | PostgreSQL/MySQL/MariaDB: drop redundant duplicate unique constraints on start (see [Schema migration on SQL](#sql-migrations)) | False | `true` | `false` |
+
+## Schema migration on SQL <a name="sql-migrations"></a>
+
+Modules call the database module's `migrate` on every start, and several versions of a
+module can run at once during a rolling update. On PostgreSQL, MySQL and MariaDB this
+sync is therefore **additive**: it adds missing columns, declared indexes and unique
+constraints, and never drops or alters anything. Starting an unchanged schema issues
+no DDL. Removing a column, changing its type, nullability or default has to be done by
+hand (or by a migration); when an existing column no longer matches the schema, the
+module logs a warning naming the table and column, for example:
+
+```
+Column Users.age differs from its schema definition (type: database has INTEGER, schema has VARCHAR(255)). Existing columns are not altered on module start; migrate the column manually if the change is intended.
+```
+
+Schemas a user edits through the admin API (CMS schemas) are still synced destructively,
+so removing or retyping a field there takes effect, as the edit intends.
+
+### Duplicate unique constraints from older versions
+
+Earlier versions added another `UNIQUE` constraint per unique column on every start
+(`<table>_<column>_key1`, `_key2`, ... on PostgreSQL, `<column>_2`, `<column>_3`, ... on
+MySQL/MariaDB). They are harmless to correctness but slow down writes. When such duplicates
+exist the database module logs one warning with their count. Set
+`DB_DEDUPE_UNIQUE_CONSTRAINTS=true` to drop them on the next start: for every table
+of a registered schema, constraints or indexes covering exactly the same ordered columns
+as another one are dropped, keeping the original (un-suffixed) one, and each drop is logged. Primary
+keys, indexes a PostgreSQL foreign key depends on, and indexes declared by name in a
+schema are never dropped, nor is the last unique on a column set. The cleanup runs under
+the startup lock and does nothing when there are no duplicates, so the variable can stay set.
+Edits of CMS schemas through the admin API can still create a new duplicate each time.
 
 ## Replica Set Configuration
 
