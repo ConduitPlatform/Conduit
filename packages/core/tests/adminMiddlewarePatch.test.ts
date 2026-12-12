@@ -2,9 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyStoredChain,
+  changedStoredKeys,
   indexStoredMiddleware,
+  parseMiddlewarePatchedEvent,
   planRegistration,
   planTrustedRegistration,
+  reappliedChain,
   storedAfterPatch,
   withStoredPatch,
 } from '../src/admin/middlewarePatch.ts';
@@ -210,5 +213,65 @@ describe('unregistered stored middleware', () => {
     });
     assert.deepEqual(plan.routes[0].options.middlewares, ['gone', 'm', 'a']);
     assert.equal(plan.needsApply, false);
+  });
+});
+
+describe('changedStoredKeys', () => {
+  const a = indexStoredMiddleware([row('/x', 'm', 1)]);
+
+  it('reports nothing without a previous copy or when nothing changed', () => {
+    assert.deepEqual(changedStoredKeys(null, a), []);
+    assert.deepEqual(
+      changedStoredKeys(a, indexStoredMiddleware([row('/x', 'm', 1)])),
+      [],
+    );
+  });
+
+  it('reports added, changed and removed routes', () => {
+    const next = indexStoredMiddleware([row('/x', 'm', 2), row('/y', 'n', 0)]);
+    assert.deepEqual(changedStoredKeys(a, next).sort(), ['GET /x', 'GET /y']);
+    assert.deepEqual(changedStoredKeys(a, new Map()), ['GET /x']);
+  });
+});
+
+describe('reappliedChain', () => {
+  const m = [row('/x', 'm', 0)];
+
+  it('applies a newly stored row to the registered chain', () => {
+    assert.deepEqual(reappliedChain(['a'], undefined, m), ['m', 'a']);
+  });
+
+  it('is a no-op when the route already serves the stored chain', () => {
+    assert.equal(reappliedChain(['m', 'a'], m, m), null);
+  });
+
+  it('reverts a removed row to the registered chain', () => {
+    assert.deepEqual(reappliedChain(['m', 'a'], m, undefined), ['a']);
+  });
+
+  it('moves a changed row', () => {
+    assert.deepEqual(reappliedChain(['m', 'a'], m, [row('/x', 'm', 1)]), ['a', 'm']);
+  });
+
+  it('leaves out stored middleware that is not registered', () => {
+    assert.equal(
+      reappliedChain(['a'], undefined, m, () => false),
+      null,
+    );
+    assert.deepEqual(
+      reappliedChain(['m', 'a'], m, m, () => false),
+      ['a'],
+    );
+  });
+});
+
+describe('parseMiddlewarePatchedEvent', () => {
+  it('reads path and action, rejects anything else', () => {
+    assert.deepEqual(
+      parseMiddlewarePatchedEvent('{"path":"/x","action":"GET","middlewares":["a"]}'),
+      { path: '/x', action: 'GET' },
+    );
+    assert.equal(parseMiddlewarePatchedEvent('{"path":"/x"}'), null);
+    assert.equal(parseMiddlewarePatchedEvent('nope'), null);
   });
 });

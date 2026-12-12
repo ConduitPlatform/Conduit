@@ -188,3 +188,67 @@ export function planTrustedRegistration<T extends RouteLike>(
     needsApply: true,
   };
 }
+
+function rowsSignature(rows: readonly StoredMiddleware[] | undefined) {
+  return (rows ?? [])
+    .map(row => `${row.position}:${row.middleware}`)
+    .sort()
+    .join('|');
+}
+
+/**
+ * Route keys whose stored rows differ between two copies: added, changed or removed.
+ * Without a previous copy (first load) nothing is reported; the apply run covers that.
+ */
+export function changedStoredKeys(
+  previous: StoredPatchIndex | null,
+  next: StoredPatchIndex,
+): string[] {
+  if (!previous) return [];
+  const keys = new Set([...previous.keys(), ...next.keys()]);
+  return [...keys].filter(
+    key => rowsSignature(previous.get(key)) !== rowsSignature(next.get(key)),
+  );
+}
+
+/**
+ * The chain a route must serve after its stored rows went from `previous` to `next`,
+ * or null when it already does. The registered chain is the current one without the
+ * previously stored middlewares (they are what the patch put there), so a removed or
+ * changed row is reverted and an unchanged one is not applied twice. Stored
+ * middlewares that are not registered are left out, as on registration.
+ */
+export function reappliedChain(
+  current: readonly string[] | undefined,
+  previous: readonly StoredMiddleware[] | undefined,
+  next: readonly StoredMiddleware[] | undefined,
+  isRegistered?: (name: string) => boolean,
+): string[] | null {
+  const patched = new Set((previous ?? []).map(row => row.middleware));
+  const base = (current ?? []).filter(name => !patched.has(name));
+  const usable = (next ?? []).filter(
+    row => !isRegistered || isRegistered(row.middleware),
+  );
+  const chain = applyStoredChain(base, usable);
+  return isDeepStrictEqual(chain, current ?? []) ? null : chain;
+}
+
+/** What the middleware-patched bus event carries: the route, never the chain. */
+export interface MiddlewarePatchedEvent {
+  path: string;
+  action: string;
+}
+
+export function parseMiddlewarePatchedEvent(
+  message: string,
+): MiddlewarePatchedEvent | null {
+  try {
+    const parsed = JSON.parse(message);
+    if (typeof parsed?.path === 'string' && typeof parsed?.action === 'string') {
+      return { path: parsed.path, action: parsed.action };
+    }
+  } catch {
+    // dropped by the caller
+  }
+  return null;
+}
