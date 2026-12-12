@@ -26,6 +26,7 @@ import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
 import { fileURLToPath } from 'node:url';
 import { settleThenThrow } from './utils/settleThenThrow.js';
+import { createModelsInitializer } from './utils/createModelsInitializer.js';
 
 const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications', 'sms']);
 
@@ -34,7 +35,11 @@ export default class ConfigManager {
   private readonly serviceDiscovery: ServiceDiscovery;
   private _configStorage: ConfigStorage;
   private adminModule: any;
-  private modelsRegistered = false;
+  private readonly modelsInitializer = createModelsInitializer({
+    register: () => this.registerModels(),
+    sync: () => this._configStorage.onDatabaseAvailable(),
+    onFirstAttempt: () => this._configStorage.startDbSyncDeadline(),
+  });
 
   constructor(
     grpcSdk: ConduitGrpcSdk,
@@ -149,14 +154,8 @@ export default class ConfigManager {
     this.recoverConfigRoutes();
   }
 
-  async initializeModels() {
-    // Retried when only the first sync failed; the schemas are already in place.
-    if (!this.modelsRegistered) {
-      await this.registerModels();
-      this.modelsRegistered = true;
-    }
-    // Now initialize config storage
-    await this._configStorage.onDatabaseAvailable();
+  initializeModels() {
+    return this.modelsInitializer();
   }
 
   private async registerModels() {

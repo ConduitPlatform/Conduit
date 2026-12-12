@@ -11,7 +11,8 @@ type Emitter = {
  *
  * One listener lives for the whole retry loop (not per wait), so that the last seen
  * state survives between waits and transitions during an attempt are not lost: such a
- * transition wakes the next wait immediately. Call `dispose` once the loop is done.
+ * transition wakes the next wait immediately, even if that attempt had already seen
+ * the database up: this costs at most one immediate retry. Call `dispose` once the loop is done.
  * Takes the emitter as a parameter so that this module has no runtime imports.
  */
 export function createServingEdgeWakeUp(

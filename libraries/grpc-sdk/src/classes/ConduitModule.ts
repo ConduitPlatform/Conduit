@@ -136,6 +136,21 @@ export class ConduitModule<T extends CompatServiceDefinition> {
     monitorChannel();
   }
 
+  /**
+   * Reconnects to `serviceUrl` when the channel was closed or the module is registered
+   * at a different address than the one this client targets. A live channel at the
+   * right address is left alone.
+   * @param allowed false leaves the client untouched, e.g. for a module that is not
+   * serving, so that a client closed for that reason stays closed.
+   * @returns whether the client was reconnected
+   */
+  reconnectIfStale(serviceUrl: string, allowed: boolean = true): boolean {
+    if (!allowed || (!this.closed && this._serviceUrl === serviceUrl)) return false;
+    this.closeConnection();
+    this.openConnection(serviceUrl);
+    return true;
+  }
+
   closeConnection() {
     if (!this.channel) return;
     // ConduitGrpcSdk.Logger.warn(`Closing connection for ${this._serviceName}`);

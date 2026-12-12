@@ -54,3 +54,48 @@ describe('ConduitModule connection lifecycle', () => {
     module.closeConnection();
   });
 });
+
+describe('ConduitModule.reconnectIfStale', () => {
+  it('leaves a live client at the same address untouched', () => {
+    const module = create('localhost:1');
+    const channel = (module as any).channel;
+    assert.equal(module.reconnectIfStale('localhost:1'), false);
+    assert.equal((module as any).channel, channel);
+    module.closeConnection();
+  });
+
+  it('moves a live client to a changed address', () => {
+    const module = create('localhost:1');
+    const channel = (module as any).channel;
+    assert.equal(module.reconnectIfStale('localhost:2'), true);
+    assert.notEqual((module as any).channel, channel);
+    assert.equal((module as any).channel.getTarget(), 'dns:localhost:2');
+    assert.equal(module.serviceUrl, 'localhost:2');
+    module.closeConnection();
+  });
+
+  it('reopens a closed client, at the new address when it moved', () => {
+    const module = create('localhost:1');
+    module.closeConnection();
+    assert.equal(module.reconnectIfStale('localhost:1'), true);
+    assert.equal(module.closed, false);
+    assert.equal(module.serviceUrl, 'localhost:1');
+    module.closeConnection();
+    assert.equal(module.reconnectIfStale('localhost:2'), true);
+    assert.equal((module as any).channel.getTarget(), 'dns:localhost:2');
+    module.closeConnection();
+  });
+
+  it('does nothing when not allowed', () => {
+    const module = create('localhost:1');
+    module.closeConnection();
+    assert.equal(module.reconnectIfStale('localhost:2', false), false);
+    assert.equal(module.closed, true);
+    assert.equal(module.serviceUrl, 'localhost:1');
+    const live = create('localhost:1');
+    const channel = (live as any).channel;
+    assert.equal(live.reconnectIfStale('localhost:2', false), false);
+    assert.equal((live as any).channel, channel);
+    live.closeConnection();
+  });
+});
