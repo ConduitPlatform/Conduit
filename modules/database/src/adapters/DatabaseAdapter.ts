@@ -90,7 +90,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
     this.legacyDeployment = await this.hasLegacyCollections();
   }
 
-  async registerSystemSchema(schema: ConduitSchema, isReplica: boolean) {
+  async registerSystemSchema(schema: ConduitSchema, isReplica = false) {
     // @dirty-type-cast
     await this.createSchemaFromAdapter(schema, false, false, isReplica);
     this._systemSchemas.add(schema.name);
@@ -385,7 +385,11 @@ export abstract class DatabaseAdapter<T extends Schema> {
     });
   }
 
-  abstract syncSchema(name: string): Promise<void>;
+  /**
+   * @param options.additiveOnly Only add what is missing (SQL: new columns and indexes),
+   * never drop or alter existing columns. Used by startup, which runs on every start.
+   */
+  abstract syncSchema(name: string, options?: { additiveOnly?: boolean }): Promise<void>;
 
   fixDatabaseSchemaOwnership(schema: ConduitSchema) {
     const dbSchemas = ['CustomEndpoints', '_PendingSchemas', 'MigratedSchemas', 'Views'];

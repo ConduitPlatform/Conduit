@@ -793,8 +793,12 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       });
   }
 
-  async syncSchema(name: string) {
-    await this.models[name].model.sync({ alter: true });
+  async syncSchema(name: string, options?: { additiveOnly?: boolean }) {
+    // alter: true also drops every column the model does not define and re-issues
+    // changeColumn for all columns; `drop: false` limits sync to missing columns/indexes.
+    await this.models[name].model.sync({
+      alter: options?.additiveOnly ? { drop: false } : true,
+    });
   }
 
   protected connect() {

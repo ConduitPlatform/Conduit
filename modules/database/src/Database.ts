@@ -9,6 +9,7 @@ import {
   VectorSimilarity,
   defaultVectorIndexMethod,
   isGrpcStatusError,
+  isLockContention,
   parseErrorPayload,
 } from '@conduitplatform/grpc-sdk';
 import { AdminHandlers } from './admin/index.js';
@@ -101,6 +102,7 @@ import { fileURLToPath } from 'node:url';
 import { RealtimeService } from './realtime/index.js';
 import { errors } from './errors.js';
 import { toDatabaseError } from './utils/databaseErrors.js';
+import { runStartupSteps } from './utils/startupSteps.js';
 import {
   DatabaseTransaction,
   transactionOf,
@@ -115,6 +117,18 @@ function importErrorText(e: unknown): string {
   const { message, conduitCode } = parseErrorPayload(e);
   return conduitCode ? `${conduitCode}: ${message}` : message;
 }
+
+// Serialises migrations, system schema sync and index creation across instances.
+// Not the leader-style locks (change stream, views): this one is only held while starting.
+// The lease is auto-extended while the steps run; if Redis fails over and the lease is
+// lost, two instances may overlap, which is acceptable only because every step is
+// idempotent. TTL is short so a crashed holder frees the lock well inside the wait budget.
+const STARTUP_LOCK = 'startup_sync';
+const STARTUP_LOCK_TTL_MS = 15_000;
+// Kept under the ~60s a container may take to become healthy before the kubelet restarts it.
+const STARTUP_LOCK_WAIT_MS = 45_000;
+const STARTUP_LOCK_ATTEMPT_TIMEOUT_MS = 10_000;
+const STARTUP_LOCK_RETRY_DELAY_MS = 1_000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -188,30 +202,67 @@ export default class DatabaseModule extends ManagedModule<Config> {
   }
 
   async onServerStart() {
-    const isReplica = this.grpcSdk.isAvailable('database');
-    await this._activeAdapter.registerSystemSchema(models.DeclaredSchema, isReplica);
-    await this._activeAdapter.registerSystemSchema(models.MigratedSchemas, isReplica);
-    for (const model of DATABASE_SYSTEM_SCHEMAS) {
-      if (
-        model.name === models.DeclaredSchema.name ||
-        model.name === models.MigratedSchemas.name
-      ) {
-        continue;
-      }
-      await this._activeAdapter.registerSystemSchema(model, isReplica);
-    }
-    await this._activeAdapter.retrieveForeignSchemas();
-    await this._activeAdapter.recoverSchemasFromDatabase();
-    await this._activeAdapter.recoverViewsFromDatabase();
-    if (!isReplica) {
-      await runMigrations(this._activeAdapter);
-    }
-    for (const model of DATABASE_SYSTEM_SCHEMAS) {
-      await this._activeAdapter.registerSystemSchema(model, isReplica);
-      if (this._activeAdapter.getDatabaseType() !== 'MongoDB' && !isReplica) {
-        await this._activeAdapter.syncSchema(model.name);
-      }
-    }
+    // Whether a `database` client or peer exists says nothing about whether this
+    // database is up to date (the SDK creates a client for every registered module,
+    // this one included, and during a rolling update the old pod is still serving),
+    // so these steps run on every start, serialised by a lock instead.
+    const adapter = this._activeAdapter;
+    const state = this.grpcSdk.state;
+    await runStartupSteps({
+      steps: [
+        {
+          name: 'register system schemas',
+          run: async () => {
+            await adapter.registerSystemSchema(models.DeclaredSchema);
+            await adapter.registerSystemSchema(models.MigratedSchemas);
+            for (const model of DATABASE_SYSTEM_SCHEMAS) {
+              if (
+                model.name === models.DeclaredSchema.name ||
+                model.name === models.MigratedSchemas.name
+              ) {
+                continue;
+              }
+              await adapter.registerSystemSchema(model);
+            }
+          },
+        },
+        {
+          name: 'recover schemas and views',
+          run: async () => {
+            await adapter.retrieveForeignSchemas();
+            await adapter.recoverSchemasFromDatabase();
+            await adapter.recoverViewsFromDatabase();
+          },
+        },
+        { name: 'run migrations', run: () => runMigrations(adapter) },
+        {
+          name: 'sync system schemas',
+          run: async () => {
+            for (const model of DATABASE_SYSTEM_SCHEMAS) {
+              await adapter.registerSystemSchema(model);
+              if (adapter.getDatabaseType() !== 'MongoDB') {
+                // Additive only: a start must never drop columns (an older or newer
+                // instance may know columns this one does not) and never delete views.
+                await adapter.syncSchema(model.name, { additiveOnly: true });
+              }
+            }
+          },
+        },
+      ],
+      runWithLock: state
+        ? fn => state.usingLock(STARTUP_LOCK, STARTUP_LOCK_TTL_MS, fn)
+        : undefined,
+      isContention: isLockContention,
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+      now: () => Date.now(),
+      logger: ConduitGrpcSdk.Logger,
+      waitBudgetMs: STARTUP_LOCK_WAIT_MS,
+      attemptTimeoutMs: STARTUP_LOCK_ATTEMPT_TIMEOUT_MS,
+      retryDelayMs: STARTUP_LOCK_RETRY_DELAY_MS,
+    });
     this.updateHealth(HealthCheckStatus.SERVING);
   }
 
