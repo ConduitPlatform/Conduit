@@ -21,14 +21,24 @@ Files roll once per day and are not gzipped. Metadata in file lines is single-li
 
 ## Service discovery and shutdown
 
-| Variable                           | Default  | Description                                                                                                                                                                                                           |
-| ---------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GRPC_MAX_CONNECTION_AGE_MS`       | `300000` | Max age of a client connection to the module's gRPC server. grpc-js clients re-resolve DNS only when a connection drops, so this is how they discover new replicas. `0` disables. Non-numeric values use the default. |
-| `GRPC_MAX_CONNECTION_AGE_GRACE_MS` | `30000`  | Time in-flight calls get to finish after a connection reached its max age.                                                                                                                                            |
-| `SHUTDOWN_DRAIN_MS`                | `5000`   | After SIGTERM/SIGINT the module reports NOT_SERVING and answers new calls with UNAVAILABLE, then waits this long so peers and probes notice, before stopping the gRPC server. Skipped if the module never registered. |
-| `SHUTDOWN_TIMEOUT_MS`              | `15000`  | Upper bound for the graceful gRPC stop and for shutdown hooks (`registerShutdownHook`). On expiry the server is force-stopped. A second signal exits immediately.                                                     |
+| Variable                           | Default  | Description                                                                                                                                                                                                                                                                                        |
+| ---------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GRPC_MAX_CONNECTION_AGE_MS`       | `300000` | Max age of a client connection to the module's gRPC server. grpc-js clients re-resolve DNS only when a connection drops, so this is how they discover new replicas. `0` disables it. Other values below `10000` are raised to `10000` (one warning is logged). Non-numeric values use the default. |
+| `GRPC_MAX_CONNECTION_AGE_GRACE_MS` | `90000`  | Time in-flight calls and streams get to finish after a connection reached its max age. `0` cuts streams immediately at max age. Keep it above the longest stream you serve (database transaction streams may run 60s).                                                                             |
+| `SHUTDOWN_DRAIN_MS`                | `5000`   | After SIGTERM the module keeps serving normally for this long (readiness is already NOT_SERVING) so orchestrators stop routing new connections to it. Skipped on SIGINT, on an interactive terminal and if the module never registered.                                                            |
+| `SHUTDOWN_TIMEOUT_MS`              | `15000`  | Budget for stopping the gRPC server plus running the shutdown hooks (`registerShutdownHook`), counted after the drain. The server stop gets at most two thirds of it (then it is force-stopped), the hooks always keep at least a third. A hook that overruns is abandoned with a warning.         |
 
-Health service names: `""` is the functional state core polls, `liveness` is always SERVING, `readiness` is SERVING once the module registered with core (independent of `active`, peers and config) and NOT_SERVING while starting and shutting down. Until registered, and once shutdown began, the module's own non-health RPCs fail with UNAVAILABLE.
+Shutdown sequence on the first SIGTERM/SIGINT (a second signal exits immediately with 130/143):
+
+1. Health `readiness` and `""` answer NOT_SERVING, `liveness` stays SERVING. The module's RPCs are not refused: they keep being served.
+2. Drain for `SHUTDOWN_DRAIN_MS` (skipped on SIGINT or when stdin is a TTY).
+3. `tryShutdown`: the server sends GOAWAY, so clients move to other replicas, and in-flight calls finish. It is force-stopped if it has not settled within two thirds of `SHUTDOWN_TIMEOUT_MS`.
+4. Only then the shutdown hooks run, within the remaining budget.
+5. Exit code `0` after SIGTERM, `130` after SIGINT.
+
+Core is not told about the shutdown and the module does not deregister: other replicas may be alive, and core notices through its own health checks. Give the container more than drain plus timeout to stop (`terminationGracePeriodSeconds`, compose `stop_grace_period`, pm2 `kill_timeout`; 25s or more with the defaults).
+
+Health service names: `""` is the functional state core polls, `liveness` is always SERVING, `readiness` is SERVING once the module registered with core (independent of `active`, peers and config) and NOT_SERVING while starting and shutting down. Until registered, the module's own non-health RPCs fail with UNAVAILABLE (clients retry it elsewhere).
 
 ## Errors
 

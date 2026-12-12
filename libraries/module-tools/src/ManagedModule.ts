@@ -63,7 +63,10 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       process.env.SERVICE_URL || process.env.SERVICE_IP || '0.0.0.0:' + this.servicePort;
     try {
       this.grpcSdk = initializeSdk(process.env.CONDUIT_SERVER, this.name, true, () => {
-        return this.reportedHealthState;
+        // The module's own state, never NOT_SERVING because of shutdown: core is not told
+        // about it (it notices through its checks) and a stray re-registration must not
+        // downgrade the module for the replicas that stay.
+        return this.healthState;
       });
     } catch (e) {
       throw new Error('Failed to initialize grpcSdk');
@@ -93,7 +96,8 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     } catch (err) {
       ConduitGrpcSdk.Logger.error('Failed to initialize server');
       ConduitGrpcSdk.Logger.error(err as Error);
-      process.exit(-1);
+      this.exitUnlessShuttingDown();
+      return;
     }
     // Core restarting or being unreachable mid-startup is transient: retry with backoff.
     // Only PERMISSION_DENIED, UNAUTHENTICATED and INVALID_ARGUMENT from core are permanent.
@@ -114,40 +118,53 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     } catch (err) {
       ConduitGrpcSdk.Logger.error('Failed to register with core');
       ConduitGrpcSdk.Logger.error(err as Error);
-      process.exit(-1);
+      this.exitUnlessShuttingDown();
+      return;
     }
     if (!registered) return; // shutting down
+    // Registration may have completed just as a signal arrived: do not start activating a
+    // module that is going away, the shutdown handler owns the exit.
+    if (this.shuttingDown) return;
     await this.postRegisterLifecycle().catch((err: Error) => {
       ConduitGrpcSdk.Logger.error('Failed to activate module');
       ConduitGrpcSdk.Logger.error(err);
-      process.exit(-1);
+      this.exitUnlessShuttingDown();
     });
+  }
+
+  /** A startup failure must not race the shutdown handler, which owns the exit code. */
+  private exitUnlessShuttingDown() {
+    if (this.shuttingDown) return;
+    process.exit(-1);
   }
 
   /**
    * Registers cleanup that must run on SIGTERM/SIGINT (close realtime resources, quit the bus...).
-   * Hooks run once, concurrently, after the drain delay and alongside the gRPC server stop,
-   * bounded by SHUTDOWN_TIMEOUT_MS. A throwing hook is logged and does not stop the others
-   * or the shutdown. The shared handler exits the process: hooks must not call process.exit.
+   * Hooks run once, concurrently, strictly after the gRPC server stopped (in-flight calls
+   * finished or were forced) and within what is left of SHUTDOWN_TIMEOUT_MS (at least a
+   * third of it). A throwing hook is logged and does not stop the others or the shutdown;
+   * one that overruns is abandoned. The shared handler exits the process: hooks must not
+   * call process.exit.
    */
   registerShutdownHook(hook: () => void | Promise<void>) {
     this._shutdownHooks.push(hook);
   }
 
   /**
-   * SIGTERM/SIGINT: report NOT_SERVING and answer UNAVAILABLE, drain, stop the gRPC
-   * server, exit 0. A second signal exits at once. Does not deregister: other replicas
-   * of this module may be alive.
+   * SIGTERM/SIGINT: readiness and `""` go NOT_SERVING (calls are still served), drain,
+   * tryShutdown (GOAWAY), then the hooks, exit 0 (130 after SIGINT). A second signal exits
+   * at once. Does not deregister or tell core: other replicas of this module may be alive.
    */
   private installShutdownHandlers() {
     if (this._shutdownHandlersInstalled) return;
     this._shutdownHandlersInstalled = true;
     const controller = createShutdownController({
       beginShutdown: () => this.beginShutdown(),
-      pushHealth: () => this.reportHealthToCore(),
       // nothing to drain if core never learned about this replica
       drainMs: () =>
         this.registered ? parseNonNegativeIntEnv(process.env.SHUTDOWN_DRAIN_MS, 5000) : 0,
+      isInteractive: () => Boolean(process.stdin.isTTY),
+      now: () => Date.now(),
       timeoutMs: parseNonNegativeIntEnv(process.env.SHUTDOWN_TIMEOUT_MS, 15000),
       sleep: ms =>
         new Promise<void>(resolve => {

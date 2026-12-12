@@ -73,9 +73,10 @@ describe('call gating', () => {
     assert.equal(isModuleReady(flags(true, true)), false);
   });
 
-  it('rejects before registration and during shutdown, never while ready', () => {
+  it('rejects before registration only, never while ready or shutting down', () => {
     assert.match(callRejectionMessage('storage', flags(false))!, /storage.*starting/);
-    assert.match(callRejectionMessage('storage', flags(true, true))!, /shutting down/);
     assert.equal(callRejectionMessage('storage', flags(true)), undefined);
+    // no gating because of shutdown: in-flight and new calls are served until GOAWAY
+    assert.equal(callRejectionMessage('storage', flags(true, true)), undefined);
   });
 });

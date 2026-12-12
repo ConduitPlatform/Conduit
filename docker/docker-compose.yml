@@ -40,6 +40,8 @@ services:
     container_name: 'conduit'
     image: 'docker.io/conduitplatform/conduit:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       - redis
       - prometheus
@@ -88,6 +90,8 @@ services:
     container_name: 'conduit-database'
     image: 'docker.io/conduitplatform/database:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       core:
         condition: service_started
@@ -126,6 +130,8 @@ services:
     container_name: 'conduit-router'
     image: 'docker.io/conduitplatform/router:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       - core
       - database
@@ -161,6 +167,8 @@ services:
     container_name: 'conduit-authentication'
     image: 'docker.io/conduitplatform/authentication:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       - core
       - database
@@ -186,6 +194,8 @@ services:
     container_name: 'conduit-authorization'
     image: 'docker.io/conduitplatform/authorization:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       - core
       - database
@@ -212,6 +222,8 @@ services:
     container_name: 'conduit-chat'
     image: 'docker.io/conduitplatform/chat:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       - core
       - database
@@ -239,6 +251,8 @@ services:
     container_name: 'conduit-communications'
     image: 'docker.io/conduitplatform/communications:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       - core
       - database
@@ -264,6 +278,8 @@ services:
     container_name: 'conduit-embeddings'
     image: 'docker.io/conduitplatform/embeddings:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     profiles: ['embeddings']
     depends_on:
       - core
@@ -290,6 +306,8 @@ services:
     container_name: 'conduit-storage'
     image: 'docker.io/conduitplatform/storage:${IMAGE_TAG}'
     restart: unless-stopped
+    # drain + graceful gRPC stop + hooks: SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s by default
+    stop_grace_period: 30s
     depends_on:
       - core
       - database

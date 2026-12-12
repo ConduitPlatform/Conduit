@@ -50,12 +50,14 @@ export function resolveHealthStatus(args: {
 /**
  * Why the module's own (non-health) RPCs must not be served right now, or undefined.
  * Callers answer UNAVAILABLE, which clients retry (UNIMPLEMENTED is not retried).
+ * Startup only: during shutdown calls are still served (a round_robin client keeps using a
+ * backend that answers UNAVAILABLE at application level, so refusing would only fail
+ * requests); the server's GOAWAY on tryShutdown is what moves clients away.
  */
 export function callRejectionMessage(
   moduleName: string,
   flags: ModuleLifecycleFlags,
 ): string | undefined {
-  if (flags.shuttingDown) return `Module ${moduleName} is shutting down`;
   if (!flags.registered) return `Module ${moduleName} is starting and not ready yet`;
   return undefined;
 }

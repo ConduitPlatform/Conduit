@@ -87,20 +87,15 @@ export abstract class ConduitServiceModule {
     return this._serviceHealthState;
   }
 
-  /** What core is told: NOT_SERVING once shutdown began, whatever the module's own state is. */
-  get reportedHealthState(): HealthCheckStatus {
-    return this._shuttingDown ? HealthCheckStatus.NOT_SERVING : this._serviceHealthState;
-  }
-
   /**
    * Own (non-health) RPCs must be answered with UNAVAILABLE while this returns a reason:
-   * before registration and once shutdown began. Not tied to `active`, see isModuleReady.
+   * before registration only, never because of shutdown. Not tied to `active`, see isModuleReady.
    */
   protected callRejection(): string | undefined {
     return callRejectionMessage(this._moduleName, this.lifecycleFlags);
   }
 
-  /** Readiness and `""` report NOT_SERVING from now on and own RPCs answer UNAVAILABLE. */
+  /** Readiness and `""` report NOT_SERVING from now on. Own RPCs keep being served. */
   beginShutdown() {
     if (this._shuttingDown) return;
     this._shuttingDown = true;
@@ -108,9 +103,13 @@ export abstract class ConduitServiceModule {
     this.events.emit(HEALTH_CHANGED_EVENT);
   }
 
-  /** Pushes the current health to core, as done on every health change. */
+  /**
+   * Pushes the current health to core, as done on every health change. Never during
+   * shutdown: core learns about the exit from its own checks, and a probe could make
+   * the SDK re-register this dying replica.
+   */
   protected reportHealthToCore() {
-    if (!this._registered) return;
+    if (!this._registered || this._shuttingDown) return;
     try {
       this._grpcSdk?.config.moduleHealthProbe(this._moduleName, this._address);
     } catch (e) {

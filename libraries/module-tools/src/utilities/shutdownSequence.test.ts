@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createShutdownController, type ShutdownDeps } from './shutdownSequence.ts';
+import {
+  createShutdownController,
+  serverStopBudgetMs,
+  type ShutdownDeps,
+} from './shutdownSequence.ts';
 
 function setup(overrides: Partial<ShutdownDeps> = {}) {
   const events: string[] = [];
   const pendingSleeps: { ms: number; resolve: () => void }[] = [];
+  let clock = 0;
   const deps: ShutdownDeps = {
     beginShutdown: () => events.push('begin'),
-    pushHealth: () => events.push('push'),
     drainMs: () => 5000,
+    isInteractive: () => false,
     timeoutMs: 15000,
     // sleeps resolve only when the test says so
     sleep: ms =>
@@ -16,6 +21,7 @@ function setup(overrides: Partial<ShutdownDeps> = {}) {
         events.push(`sleep:${ms}`);
         pendingSleeps.push({ ms, resolve });
       }),
+    now: () => clock,
     hooks: () => [],
     tryShutdownServer: async () => {
       events.push('try');
@@ -30,32 +36,62 @@ function setup(overrides: Partial<ShutdownDeps> = {}) {
   };
   const releaseSleep = (ms: number) =>
     pendingSleeps.filter(s => s.ms === ms).forEach(s => s.resolve());
-  return { deps, events, releaseSleep, controller: createShutdownController(deps) };
+  const advance = (ms: number) => {
+    clock += ms;
+  };
+  return {
+    deps,
+    events,
+    releaseSleep,
+    advance,
+    controller: createShutdownController(deps),
+  };
 }
 
 const tick = () => new Promise(r => setImmediate(r));
+const withoutSleeps = (events: string[]) => events.filter(e => !e.startsWith('sleep'));
 
 describe('shutdown controller', () => {
-  it('marks, pushes health, drains, stops the server then exits 0', async () => {
-    const { controller, events, releaseSleep } = setup();
+  it('marks, drains while serving, stops the server, then runs hooks and exits 0', async () => {
+    const hooks = [
+      async () => {
+        events.push('hook');
+      },
+    ];
+    const { controller, events, releaseSleep } = setup({ hooks: () => hooks });
     const done = controller.handleSignal('SIGTERM');
     await tick();
-    assert.deepEqual(events, ['begin', 'push', 'sleep:5000']);
+    // draining: the server has not been touched
+    assert.deepEqual(events, ['begin', 'sleep:5000']);
     releaseSleep(5000);
     await done;
-    assert.deepEqual(
-      events.filter(e => !e.startsWith('sleep')),
-      ['begin', 'push', 'try', 'exit:0'],
-    );
+    assert.deepEqual(withoutSleeps(events), ['begin', 'try', 'hook', 'exit:0']);
+  });
+
+  it('never tells core: there is no health push dependency at all', async () => {
+    const { deps } = setup();
+    assert.ok(!('pushHealth' in deps));
+  });
+
+  it('skips the drain on SIGINT and exits 130', async () => {
+    const { controller, events } = setup();
+    await controller.handleSignal('SIGINT');
+    assert.deepEqual(withoutSleeps(events), ['begin', 'try', 'exit:130']);
+    assert.ok(!events.includes('sleep:5000'));
+    assert.ok(!events.includes('sleep:5000'));
+  });
+
+  it('skips the drain on an interactive terminal, even for SIGTERM, and exits 0', async () => {
+    const { controller, events } = setup({ isInteractive: () => true });
+    await controller.handleSignal('SIGTERM');
+    assert.deepEqual(withoutSleeps(events), ['begin', 'try', 'exit:0']);
+    assert.ok(!events.includes('sleep:5000'));
   });
 
   it('skips the drain when the delay is 0', async () => {
     const { controller, events } = setup({ drainMs: () => 0 });
-    await controller.handleSignal('SIGINT');
-    assert.deepEqual(
-      events.filter(e => !e.startsWith('sleep')),
-      ['begin', 'push', 'try', 'exit:0'],
-    );
+    await controller.handleSignal('SIGTERM');
+    assert.deepEqual(withoutSleeps(events), ['begin', 'try', 'exit:0']);
     assert.ok(!events.includes('sleep:5000'));
   });
 
@@ -65,27 +101,106 @@ describe('shutdown controller', () => {
     await tick();
     await controller.handleSignal('SIGINT');
     assert.equal(events.at(-1), 'exit:130');
-    assert.equal(events.filter(e => e === 'begin').length, 1);
+    await controller.handleSignal('SIGTERM');
+    assert.equal(events.at(-1), 'exit:143');
     releaseSleep(5000);
     await first;
     assert.equal(events.filter(e => e === 'begin').length, 1);
     assert.equal(events.filter(e => e === 'try').length, 1);
   });
 
-  it('falls back to forceShutdown when the graceful stop times out', async () => {
+  it('hooks start strictly after the server stop settled', async () => {
+    let finishStop!: () => void;
+    const { controller, events } = setup({
+      drainMs: () => 0,
+      hooks: () => [
+        async () => {
+          events.push('hook');
+        },
+      ],
+      tryShutdownServer: () =>
+        new Promise<void>(resolve => {
+          events.push('try');
+          finishStop = () => {
+            events.push('stopped');
+            resolve();
+          };
+        }),
+    });
+    const done = controller.handleSignal('SIGTERM');
+    await tick();
+    await tick();
+    assert.deepEqual(withoutSleeps(events), ['begin', 'try']);
+    finishStop();
+    await done;
+    assert.deepEqual(withoutSleeps(events), [
+      'begin',
+      'try',
+      'stopped',
+      'hook',
+      'exit:0',
+    ]);
+  });
+
+  it('gives the server stop two thirds of the budget and forces it afterwards', async () => {
+    assert.equal(serverStopBudgetMs(15000), 10000);
     const { controller, events, releaseSleep } = setup({
       drainMs: () => 0,
+      hooks: () => [
+        async () => {
+          events.push('hook');
+        },
+      ],
       tryShutdownServer: () => new Promise<void>(() => {}),
     });
     const done = controller.handleSignal('SIGTERM');
     await tick();
-    releaseSleep(15000);
+    assert.ok(events.includes('sleep:10000'));
+    releaseSleep(10000);
     await done;
-    assert.ok(events.some(e => e.startsWith('warn:gRPC server did not stop')));
-    assert.deepEqual(
-      events.filter(e => e === 'force' || e.startsWith('exit')),
-      ['force', 'exit:0'],
+    assert.ok(
+      events.some(e => e.startsWith('warn:gRPC server did not stop within 10000ms')),
     );
+    // forced first, hooks only after
+    assert.deepEqual(
+      events.filter(e => e === 'force' || e === 'hook' || e.startsWith('exit')),
+      ['force', 'hook', 'exit:0'],
+    );
+  });
+
+  it('hooks get the remaining budget but never less than a third', async () => {
+    // the server stop took 4s: 11s left for hooks
+    const a = setup({
+      drainMs: () => 0,
+      tryShutdownServer: async () => {},
+      hooks: () => [() => new Promise<void>(() => {})],
+    });
+    const origTry = a.deps.tryShutdownServer;
+    a.deps.tryShutdownServer = async () => {
+      a.advance(4000);
+      await origTry();
+    };
+    const doneA = a.controller.handleSignal('SIGTERM');
+    await tick();
+    await tick();
+    assert.ok(a.events.includes('sleep:11000'), a.events.join('|'));
+    a.releaseSleep(11000);
+    await doneA;
+
+    // a (clock-wise) overrun stop still leaves a third for the hooks
+    const b = setup({
+      drainMs: () => 0,
+      hooks: () => [() => new Promise<void>(() => {})],
+    });
+    b.deps.tryShutdownServer = async () => {
+      b.advance(14000);
+    };
+    const doneB = b.controller.handleSignal('SIGTERM');
+    await tick();
+    await tick();
+    assert.ok(b.events.includes('sleep:5000'), b.events.join('|'));
+    b.releaseSleep(5000);
+    await doneB;
   });
 
   it('forces shutdown when the graceful stop fails', async () => {
@@ -98,7 +213,13 @@ describe('shutdown controller', () => {
     assert.equal(events.at(-1), 'exit:0');
   });
 
-  it('runs every hook once, survives a throwing one and still stops and exits', async () => {
+  it('does not force a server that stopped gracefully', async () => {
+    const { controller, events } = setup({ drainMs: () => 0 });
+    await controller.handleSignal('SIGTERM');
+    assert.ok(!events.includes('force'));
+  });
+
+  it('runs every hook once, survives a throwing one and still exits', async () => {
     const ran: string[] = [];
     const hooks = [
       () => {
@@ -128,33 +249,47 @@ describe('shutdown controller', () => {
     );
   });
 
-  it('does not wait forever for a hanging hook', async () => {
+  it('abandons an overrunning hook with a warning and still exits', async () => {
     const { controller, events, releaseSleep } = setup({
       drainMs: () => 0,
       hooks: () => [() => new Promise<void>(() => {})],
     });
     const done = controller.handleSignal('SIGTERM');
     await tick();
+    await tick();
     releaseSleep(15000);
     await done;
-    assert.ok(events.some(e => e.startsWith('warn:Shutdown hooks timed out')));
+    assert.ok(events.some(e => e.startsWith('warn:Shutdown hooks did not finish')));
     assert.equal(events.at(-1), 'exit:0');
   });
 
-  it('still exits when marking, pushing or stopping throws synchronously', async () => {
+  it('exits 130 after SIGINT even when the stop failed or a hook overran', async () => {
+    const { controller, events, releaseSleep } = setup({
+      tryShutdownServer: () => Promise.reject(new Error('x')),
+      hooks: () => [() => new Promise<void>(() => {})],
+    });
+    const done = controller.handleSignal('SIGINT');
+    await tick();
+    await tick();
+    releaseSleep(15000);
+    await done;
+    assert.equal(events.at(-1), 'exit:130');
+  });
+
+  it('still exits when marking, stopping or hooks throw synchronously', async () => {
     const { controller, events } = setup({
       drainMs: () => 0,
       beginShutdown: () => {
         throw new Error('a');
-      },
-      pushHealth: () => {
-        throw new Error('b');
       },
       tryShutdownServer: () => {
         throw new Error('c');
       },
       forceShutdownServer: () => {
         throw new Error('d');
+      },
+      hooks: () => {
+        throw new Error('e');
       },
     });
     await controller.handleSignal('SIGTERM');

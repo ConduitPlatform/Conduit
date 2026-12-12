@@ -19,10 +19,10 @@ describe('parseNonNegativeIntEnv', () => {
 });
 
 describe('connectionAgeOptions', () => {
-  it('defaults to 5 minutes with a 30s grace', () => {
+  it('defaults to 5 minutes with a 90s grace', () => {
     assert.deepEqual(connectionAgeOptions({}), {
       'grpc.max_connection_age_ms': 300000,
-      'grpc.max_connection_age_grace_ms': 30000,
+      'grpc.max_connection_age_grace_ms': 90000,
     });
   });
 
@@ -39,6 +39,35 @@ describe('connectionAgeOptions', () => {
     );
   });
 
+  it('raises an age below the 10s minimum and warns', () => {
+    const warnings: string[] = [];
+    assert.deepEqual(
+      connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_MS: '500' }, m => warnings.push(m)),
+      {
+        'grpc.max_connection_age_ms': 10000,
+        'grpc.max_connection_age_grace_ms': 90000,
+      },
+    );
+    assert.equal(warnings.length, 1);
+    // the minimum itself and larger values pass untouched, silently
+    assert.equal(
+      connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_MS: '10000' }, m =>
+        warnings.push(m),
+      )['grpc.max_connection_age_ms'],
+      10000,
+    );
+    assert.equal(warnings.length, 1);
+  });
+
+  it('a grace of 0 is passed through (streams are cut at max age)', () => {
+    assert.equal(
+      connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_GRACE_MS: '0' })[
+        'grpc.max_connection_age_grace_ms'
+      ],
+      0,
+    );
+  });
+
   it('0 disables the limit', () => {
     assert.deepEqual(connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_MS: '0' }), {});
   });
@@ -51,7 +80,7 @@ describe('connectionAgeOptions', () => {
       }),
       {
         'grpc.max_connection_age_ms': 300000,
-        'grpc.max_connection_age_grace_ms': 30000,
+        'grpc.max_connection_age_grace_ms': 90000,
       },
     );
   });

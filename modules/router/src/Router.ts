@@ -58,6 +58,9 @@ import {
   EventRelayManager,
 } from './event-relays/index.js';
 
+// Within the shutdown hook budget (at least a third of SHUTDOWN_TIMEOUT_MS, 5s by default).
+const HTTP_CLOSE_TIMEOUT_MS = 4000;
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -408,11 +411,38 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
   }
 
+  /**
+   * Runs after module-tools stopped the gRPC server. Stops accepting HTTP and socket
+   * connections first, lets in-flight HTTP requests finish (bounded), then tears down
+   * what they may still use: the event relays and the bus.
+   */
   async shutdown(): Promise<void> {
+    // Socket.IO disconnects its clients and closes its own listener.
+    this._internalRouter.stopSockets();
+    await this.closeHttpServer();
     if (this.eventRelayManager) {
       await this.eventRelayManager.stop();
     }
     this.grpcSdk.bus?.quit();
+  }
+
+  private closeHttpServer(): Promise<void> {
+    const server = this._internalRouter.server;
+    return new Promise<void>(resolve => {
+      // never leave the rest of the shutdown waiting for a stuck connection
+      const timer = setTimeout(() => {
+        server.closeAllConnections();
+        resolve();
+      }, HTTP_CLOSE_TIMEOUT_MS);
+      timer.unref();
+      // also calls back (with ERR_SERVER_NOT_RUNNING) when it never listened
+      server.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+      // keep-alive connections without a request would hold close() until they time out
+      server.closeIdleConnections();
+    });
   }
 
   getRegisteredRoutes() {
