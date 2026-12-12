@@ -13,6 +13,7 @@
     "src/index.ts",
     "src/index.test.ts",
     "src/reconnect.test.ts",
+    "src/peerCheck.test.ts",
     "src/modules/core/index.ts",
     "src/modules/config/index.ts",
     "src/modules/config/config.test.ts",

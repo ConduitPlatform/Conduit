@@ -224,6 +224,8 @@ export default class AdminModule {
 
   /** Used to update the configuration on the same Core instance (Redis broadcast limitation). */
   handleConfigUpdate(config: convict.Config<any>) {
+    // a late bus message after shutdown began must not re-bind the sockets/MCP ports
+    if (this.stopped) return;
     ConfigController.getInstance().config = config;
     this.onConfig();
   }
@@ -384,6 +386,7 @@ export default class AdminModule {
   }
 
   protected onConfig() {
+    if (this.stopped) return;
     let restEnabled = ConfigController.getInstance().config.transports.rest;
     const graphqlEnabled = ConfigController.getInstance().config.transports.graphql;
     if (!restEnabled && !graphqlEnabled) {

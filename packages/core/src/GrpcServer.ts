@@ -23,12 +23,17 @@ import { fileURLToPath } from 'node:url';
 import { assertSameRpcNames, createGatedHandlers } from './utils/gatedHandlers.js';
 import { CONFIG_RPCS } from './utils/rpcNames.js';
 import { coreHealthStatus } from './utils/coreHealth.js';
+import { createOpenStreams, tryShutdownThenEndStreams } from './utils/openStreams.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export class GrpcServer {
   private readonly server: ConduitGrpcServer;
+  private readonly healthWatches =
+    createOpenStreams<
+      ServerWritableStream<{ service: string }, { status: HealthCheckStatus }>
+    >();
   private readonly events: EventEmitter;
   private configManager: any;
   private adminModule: any;
@@ -129,7 +134,15 @@ export class GrpcServer {
   }
 
   tryShutdownGrpc() {
-    return this.server.tryShutdown();
+    // the watch streams never end by themselves: without ending them, tryShutdown
+    // would wait out its whole budget and be forced
+    return tryShutdownThenEndStreams(
+      () => this.server.tryShutdown(),
+      () => {
+        this.healthWatches.endAll();
+        this.configManager?.endStreams();
+      },
+    );
   }
 
   forceShutdownGrpc() {
@@ -271,19 +284,29 @@ export class GrpcServer {
   private healthWatch(
     call: ServerWritableStream<{ service: string }, { status: HealthCheckStatus }>,
   ) {
+    // false: shutdown already ended the streams, the call is ended and must not be written
+    if (!this.healthWatches.add(call)) return;
     const service = call.request.service;
     let last = this.getServiceHealthState(service);
     call.write({ status: last });
+    // stays open, as the health protocol wants; ended at shutdown
     if (last === HealthCheckStatus.SERVICE_UNKNOWN) return;
     // liveness never changes; the others follow core's state, which changes once
     const listener = () => {
+      if (!this.healthWatches.isOpen(call)) {
+        this.events.removeListener('grpc-health-change:Core', listener);
+        return;
+      }
       const status = this.getServiceHealthState(service);
       if (status === last) return;
       last = status;
       call.write({ status });
     };
     this.events.on('grpc-health-change:Core', listener);
-    const detach = () => this.events.removeListener('grpc-health-change:Core', listener);
+    const detach = () => {
+      this.healthWatches.remove(call);
+      this.events.removeListener('grpc-health-change:Core', listener);
+    };
     call.on('cancelled', detach);
     call.on('close', detach);
     call.on('error', detach);

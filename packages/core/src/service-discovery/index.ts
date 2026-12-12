@@ -23,6 +23,7 @@ import { upsertModuleInState } from '../utils/moduleState.js';
 import { withTimeout } from '../utils/withTimeout.js';
 import { subscribeBounded } from '../utils/boundedSubscribe.js';
 import { applySyncWrites, reconcileActions } from '../utils/stateReconcile.js';
+import { createOpenStreams } from '../utils/openStreams.js';
 import { readMonitorConfig } from '../utils/moduleHealthState.js';
 
 /*
@@ -52,6 +53,8 @@ export class ServiceDiscovery {
 
   private readonly _serviceRegistry: ServiceRegistry;
   private readonly _serviceMonitor: ServiceMonitor;
+  private readonly watchers =
+    createOpenStreams<ServerWritableStream<void, ModuleListResponse>>();
   private busSubscribed = false;
   private stateSyncLoop?: ReturnType<typeof createRearmingLoop>;
   private stopped = false;
@@ -361,8 +364,22 @@ export class ServiceDiscovery {
     callback(null, { modules });
   }
 
+  /**
+   * Ends the module-list streams normally (shutdown, after tryShutdown started): they
+   * never end by themselves and would hold tryShutdown until it is forced. Idempotent.
+   */
+  endStreams() {
+    this.watchers.endAll();
+  }
+
   watchModules(call: ServerWritableStream<void, ModuleListResponse>) {
+    // false: shutdown already ended the streams, the call is ended and must not be written
+    if (!this.watchers.add(call)) return;
     const listener = () => {
+      if (!this.watchers.isOpen(call)) {
+        this.moduleRegister.removeListener('serving-modules-update', listener);
+        return;
+      }
       try {
         const modules = this._serviceRegistry.getModuleDetailsList();
         call.write({ modules });
@@ -372,6 +389,7 @@ export class ServiceDiscovery {
     };
     this.moduleRegister.on('serving-modules-update', listener);
     const detach = () => {
+      this.watchers.remove(call);
       this.moduleRegister.removeListener('serving-modules-update', listener);
     };
     call.on('cancelled', detach);

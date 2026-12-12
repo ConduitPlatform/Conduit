@@ -16,6 +16,38 @@ export function createRiseDetector(): (serving: boolean) => boolean {
   };
 }
 
+export const DEFAULT_SCHEMA_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+
+/**
+ * The anti-entropy interval from `SCHEMA_TYPES_REFRESH_INTERVAL_MS`: unset or not a
+ * number gives the default, 0 (or less) disables the periodic refresh.
+ */
+export function parseRefreshIntervalMs(
+  raw: string | undefined,
+  defaultMs = DEFAULT_SCHEMA_REFRESH_INTERVAL_MS,
+): number {
+  if (raw === undefined || raw.trim() === '') return defaultMs;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return defaultMs;
+  return value > 0 ? Math.floor(value) : 0;
+}
+
+/**
+ * Calls `onTick` every `intervalMs` without keeping the process alive; an interval of 0
+ * starts nothing. Returns the function that stops it.
+ */
+export function startPeriodicTrigger(
+  intervalMs: number,
+  onTick: () => void,
+  setIntervalFn: (fn: () => void, ms: number) => { unref?: () => unknown } = setInterval,
+  clearIntervalFn: (timer: any) => void = clearInterval,
+): () => void {
+  if (!(intervalMs > 0)) return () => {};
+  const timer = setIntervalFn(onTick, intervalMs);
+  timer.unref?.();
+  return () => clearIntervalFn(timer);
+}
+
 export interface SchemaRefresherDeps {
   /** fetches and applies the schema types; throws when the database cannot be reached */
   refresh: () => Promise<void>;

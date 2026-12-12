@@ -100,6 +100,11 @@ export default class ConfigManager {
     this._configStorage.stop();
   }
 
+  /** Shutdown: ends the module-list streams, see ServiceDiscovery.endStreams. */
+  endStreams() {
+    this.serviceDiscovery.endStreams();
+  }
+
   /** Resolves when module recovery is done or its bound has passed. */
   recovered() {
     return this.serviceDiscovery.recovered;

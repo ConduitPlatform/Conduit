@@ -107,6 +107,8 @@ class ConduitGrpcSdk {
   private _watchingModules = false;
   private _shuttingDown = false;
   private newCoreBackoff = () => new Backoff(250, 2000);
+  // overridable for tests
+  private peerCheckTimeoutMs = PEER_CHECK_TIMEOUT_MS;
   // a quiet reconnect (see CoreStatusDetail) that takes longer than this is reported
   private quietReconnectMs = 5000;
   private readonly _monitorEpochs = new Map<string, number>();
@@ -971,10 +973,16 @@ class ConduitGrpcSdk {
   ): Promise<PeerCheckResult> {
     const healthClient = this._modules[moduleName]?.healthClient;
     if (!healthClient) return 'unreachable';
+    // AbortSignal.any needs Node 20.3 and the package declares >=20
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, this.peerCheckTimeoutMs);
     try {
       const res = await healthClient.check(
         { service: '' },
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(PEER_CHECK_TIMEOUT_MS)]) },
+        { signal: controller.signal },
       );
       return res.status === HealthCheckResponse_ServingStatus.SERVING
         ? 'serving'
@@ -983,6 +991,9 @@ class ConduitGrpcSdk {
       return (err as { code?: number })?.code === status.UNIMPLEMENTED
         ? 'unimplemented'
         : 'unreachable';
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
     }
   }
 
