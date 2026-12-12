@@ -90,6 +90,8 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     // Before anything that can wait on core, so SIGTERM works at every stage.
     this.installShutdownHandlers();
     await this.grpcSdk.initialize();
+    // shutdown began while waiting for core: the shutdown sequence owns the exit
+    if (this.shuttingDown) return;
     this.initialize(this.serviceAddress, this.servicePort);
     try {
       await this.preRegisterLifecycle();

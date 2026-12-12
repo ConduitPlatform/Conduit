@@ -19,7 +19,10 @@ export class GrpcServer {
     functions: { [name: string]: Function };
   }[] = [];
 
-  constructor(port?: string) {
+  constructor(
+    port?: string,
+    private readonly defaultMaxConnectionAgeMs?: number,
+  ) {
     this._url = `0.0.0.0:${port ?? '5000'}`;
   }
 
@@ -39,7 +42,7 @@ export class GrpcServer {
     if (isNil(this._useForce)) {
       this._useForce = useForce;
     }
-    const serverResult = await createServer(this._url);
+    const serverResult = await createServer(this._url, this.defaultMaxConnectionAgeMs);
     this.grpcServer = serverResult.server;
     this._url = this._url.split(':')[0] + ':' + serverResult.port.toString();
     return serverResult.port;

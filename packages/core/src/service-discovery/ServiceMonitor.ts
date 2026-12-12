@@ -7,6 +7,7 @@ import { ServiceRegistry } from './ServiceRegistry.js';
 import { EventEmitter } from 'events';
 import { removeModuleFromState } from '../utils/moduleState.js';
 import { ModuleHealthTracker } from '../utils/moduleHealthTracker.js';
+import { createFailureLogThrottle } from '../utils/failureLogThrottle.js';
 import { type CheckOutcome, readMonitorConfig } from '../utils/moduleHealthState.js';
 
 /*
@@ -22,6 +23,7 @@ export class ServiceMonitor {
   private readonly config = readMonitorConfig(process.env);
   private readonly tracker: ModuleHealthTracker;
   private started = false;
+  private readonly failureLog = createFailureLogThrottle();
 
   private constructor(
     private readonly grpcSdk: ConduitGrpcSdk,
@@ -189,13 +191,20 @@ export class ServiceMonitor {
         {},
         { signal: AbortSignal.timeout(deadlineMs) },
       );
+      if (this.failureLog.onSuccess(name)) {
+        ConduitGrpcSdk.Logger.log(
+          `SD/health: ${name} ${address} answers health checks again`,
+        );
+      }
       return (res.status as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING
         ? 'serving'
         : 'not-serving';
     } catch (error) {
-      ConduitGrpcSdk.Logger.log(
-        `SD/health: check failed for ${name} ${address}: ${describe(error)}`,
-      );
+      if (this.failureLog.onFailure(name, Date.now())) {
+        ConduitGrpcSdk.Logger.log(
+          `SD/health: check failed for ${name} ${address}: ${describe(error)}`,
+        );
+      }
       return 'no-answer';
     }
   }

@@ -30,7 +30,7 @@ Files roll once per day and are not gzipped. Metadata in file lines is single-li
 
 Shutdown sequence on the first SIGTERM/SIGINT (a second signal exits immediately with 130/143):
 
-1. Health `readiness` and `""` answer NOT_SERVING, `liveness` stays SERVING. The module's RPCs are not refused: they keep being served.
+1. Health `readiness` answers NOT_SERVING, `liveness` stays SERVING. `""` (and the module's own service name) keep answering the module's functional state, because older cores mark a module down on one non-SERVING `""` check. The module's RPCs are not refused: they keep being served.
 2. Drain for `SHUTDOWN_DRAIN_MS` (skipped on SIGINT or when stdin is a TTY).
 3. `tryShutdown`: the server sends GOAWAY, so clients move to other replicas, and in-flight calls finish. It is force-stopped if it has not settled within two thirds of `SHUTDOWN_TIMEOUT_MS`.
 4. Only then the shutdown hooks run, within the remaining budget.
@@ -38,7 +38,7 @@ Shutdown sequence on the first SIGTERM/SIGINT (a second signal exits immediately
 
 Core is not told about the shutdown and the module does not deregister: other replicas may be alive, and core notices through its own health checks. Give the container more than drain plus timeout to stop (`terminationGracePeriodSeconds`, compose `stop_grace_period`, pm2 `kill_timeout`; 25s or more with the defaults).
 
-Health service names: `""` is the functional state core polls, `liveness` is always SERVING, `readiness` is SERVING once the module registered with core (independent of `active`, peers and config) and NOT_SERVING while starting and shutting down. Until registered, the module's own non-health RPCs fail with UNAVAILABLE (clients retry it elsewhere).
+Health service names: `""` is the functional state core polls, `liveness` is always SERVING, `readiness` is SERVING once the module registered with core (independent of `active`, peers and config) and NOT_SERVING while starting and shutting down (`""` is not affected by shutdown). Until registered, the module's own non-health RPCs fail with UNAVAILABLE (clients retry it elsewhere).
 
 ## Errors
 

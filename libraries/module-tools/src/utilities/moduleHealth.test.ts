@@ -50,8 +50,18 @@ describe('resolveHealthStatus', () => {
     );
   });
 
-  it('"" is NOT_SERVING during shutdown', () => {
-    assert.equal(status('', flags(true, true)), ServingStatus.NOT_SERVING);
+  it('"" and the own service name keep the functional state during shutdown', () => {
+    assert.equal(status('', flags(true, true)), ServingStatus.SERVING);
+    assert.equal(
+      status('conduit.Authentication', flags(true, true)),
+      ServingStatus.SERVING,
+    );
+    assert.equal(
+      status('', flags(true, true), ServingStatus.NOT_SERVING),
+      ServingStatus.NOT_SERVING,
+    );
+    assert.equal(status('readiness', flags(true, true)), ServingStatus.NOT_SERVING);
+    assert.equal(status('liveness', flags(true, true)), ServingStatus.SERVING);
   });
 
   it('answers the module own service name like ""', () => {

@@ -610,17 +610,64 @@ describe('ModuleHealthTracker second-hand knowledge', () => {
   it('recent reports are a snapshot that is only forgotten on request', () => {
     const s = setup();
     s.tracker.report('register', 'a', 'a:1', true);
-    s.tracker.report('probe', 'b', 'b:1', false);
+    s.tracker.report('register', 'b', 'b:1', false);
     const snapshot = s.tracker.recentReportsSnapshot();
     assert.deepEqual([...snapshot.keys()].sort(), ['a', 'b']);
     // looking does not consume
     assert.equal(s.tracker.recentReportsSnapshot().size, 2);
     // reported again while the sync was running: that one is not forgotten
-    s.tracker.report('probe', 'b', 'b:1', false);
+    s.tracker.report('register', 'b', 'b:1', false);
     s.tracker.forgetRecentReports(snapshot);
     assert.deepEqual([...s.tracker.recentReportsSnapshot().keys()], ['b']);
     s.tracker.forgetRecentReports(s.tracker.recentReportsSnapshot());
     assert.equal(s.tracker.recentReportsSnapshot().size, 0);
+  });
+
+  it('a probe is not a recent report (it cannot move the address)', () => {
+    const s = setup();
+    s.tracker.report('probe', 'p', 'p:1', true);
+    s.tracker.report('probe', 'q', 'q:1', false);
+    assert.equal(s.tracker.recentReportsSnapshot().size, 0);
+    s.tracker.report('register', 'p', 'p:1', true);
+    assert.deepEqual([...s.tracker.recentReportsSnapshot().keys()], ['p']);
+  });
+
+  it('a non-serving registration keeps the failures of a failing module, a serving one resets them', async () => {
+    const s = setup();
+    s.tracker.report('register', 'db', 'db:1', true);
+    s.answer('db', 'none');
+    await s.tracker.tick(); // failure 1 of 3, still serving
+    await s.tracker.tick(); // failure 2
+    s.tracker.report('register', 'db', 'db:1', false); // confirmation burst: all fail = failure 3
+    await flush();
+    await flush();
+    assert.equal(s.modules.get('db')!.serving, false, 'failures were not reset');
+    // a SERVING registration resets
+    s.tracker.report('register', 'db', 'db:1', true);
+    s.answer('db', 'none');
+    await s.tracker.tick();
+    await s.tracker.tick();
+    assert.equal(s.modules.get('db')!.serving, true, 'two failures after a raise');
+  });
+
+  it('a non-serving registration for a not-serving module is checked on the next tick, despite backoff', async () => {
+    const s = setup();
+    s.tracker.report('register', 'db', 'db:1', true);
+    s.answer('db', 'none');
+    for (let i = 0; i < 3; i++) {
+      s.clock.now += 3_600_000;
+      await s.tracker.tick();
+    }
+    assert.equal(s.modules.get('db')!.serving, false);
+    const before = s.checks.length;
+    s.clock.now += 1; // still inside the backoff of the failed recheck
+    await s.tracker.tick();
+    assert.equal(s.checks.length, before, 'backed off');
+    s.answer('db', true);
+    s.tracker.report('register', 'db', 'db:2', false);
+    await s.tracker.tick();
+    assert.ok(s.checks.length > before, 'checked promptly after the registration');
+    assert.equal(s.modules.get('db')!.serving, true);
   });
 
   it('moveTo follows a new address and checks it next tick, keeping the entry', async () => {

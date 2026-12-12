@@ -105,12 +105,16 @@ export class ModuleHealthTracker {
     reportedServing: boolean,
   ) {
     const now = this.deps.now();
-    this.recentReports.set(name, ++this.reportSeq);
+    // a probe does not move the address, so it must not make this core's address win
+    // the state sync
+    if (kind === 'register') this.recentReports.set(name, ++this.reportSeq);
     const previous = this.deps.modules.get(name);
     const address = kind === 'probe' && previous ? previous.address : reportedAddress;
     const decision = decideReport(previous?.serving, reportedServing);
     const tracking = this.track(name);
-    if (kind === 'register' || decision === 'raise') tracking.failures = 0;
+    // only raising a module is evidence of health: a non-serving registration must not
+    // erase the failures (and backoff) of a module that is being counted down
+    if (decision === 'raise') tracking.failures = 0;
     if (kind === 'register' || decision === 'raise' || previous?.address !== address) {
       tracking.epoch++;
     }
@@ -174,7 +178,7 @@ export class ModuleHealthTracker {
   }
 
   /**
-   * Snapshot of the modules reported (registered or probed) since they were last
+   * Snapshot of the modules registered since they were last
    * forgotten. Nothing is consumed: a sync that fails half-way keeps them for the next.
    */
   recentReportsSnapshot(): ReadonlyMap<string, number> {

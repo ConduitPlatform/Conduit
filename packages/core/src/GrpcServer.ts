@@ -39,7 +39,9 @@ export class GrpcServer {
   ) {
     this.events = new EventEmitter();
     this.events.setMaxListeners(150);
-    this.server = new ConduitGrpcServer(this.port.toString());
+    // age 0: core does not cut module connections by default (each cut makes every module
+    // re-register); GRPC_MAX_CONNECTION_AGE_MS still applies when set
+    this.server = new ConduitGrpcServer(this.port.toString(), 0);
     this.server
       .createNewServer(true)
       .then(async port => {

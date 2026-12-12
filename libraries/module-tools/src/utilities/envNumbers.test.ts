@@ -84,4 +84,29 @@ describe('connectionAgeOptions', () => {
       },
     );
   });
+
+  it('a default age of 0 disables the limit unless the env sets one', () => {
+    assert.deepEqual(connectionAgeOptions({}, undefined, 0), {});
+    assert.deepEqual(
+      connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_MS: 'x' }, undefined, 0),
+      {},
+    );
+    assert.deepEqual(
+      connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_MS: '60000' }, undefined, 0),
+      {
+        'grpc.max_connection_age_ms': 60000,
+        'grpc.max_connection_age_grace_ms': 90000,
+      },
+    );
+    assert.equal(
+      connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_MS: '500' }, undefined, 0)[
+        'grpc.max_connection_age_ms'
+      ],
+      10000,
+    );
+    assert.deepEqual(
+      connectionAgeOptions({ GRPC_MAX_CONNECTION_AGE_MS: '0' }, undefined, 300000),
+      {},
+    );
+  });
 });

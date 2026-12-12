@@ -27,17 +27,16 @@ export const MIN_MAX_CONNECTION_AGE_MS = 10_000;
  * grpc-js clients only re-resolve DNS when a connection drops, so without a bounded
  * connection age a client channel never discovers replicas added behind a headless
  * Service. `GRPC_MAX_CONNECTION_AGE_MS=0` disables the limit; other values below
- * MIN_MAX_CONNECTION_AGE_MS are raised to it (`warn` is told once). A grace of 0 cuts
+ * MIN_MAX_CONNECTION_AGE_MS are raised to it (`warn` is told once). `defaultAgeMs` applies
+ * when the env var is unset or invalid (core passes 0: its connections are not cut by default). A grace of 0 cuts
  * streams immediately when the age is reached.
  */
 export function connectionAgeOptions(
   env: Record<string, string | undefined>,
   warn?: (msg: string) => void,
+  defaultAgeMs: number = DEFAULT_MAX_CONNECTION_AGE_MS,
 ): Record<string, number> {
-  let age = parseNonNegativeIntEnv(
-    env.GRPC_MAX_CONNECTION_AGE_MS,
-    DEFAULT_MAX_CONNECTION_AGE_MS,
-  );
+  let age = parseNonNegativeIntEnv(env.GRPC_MAX_CONNECTION_AGE_MS, defaultAgeMs);
   if (age === 0) return {};
   if (age < MIN_MAX_CONNECTION_AGE_MS) {
     warn?.(

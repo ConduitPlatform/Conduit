@@ -25,7 +25,8 @@ export function isModuleReady(flags: ModuleLifecycleFlags): boolean {
 
 /**
  * Status for a health request.
- * `liveness` and `readiness` are for orchestrator probes; core only ever asks for `""`.
+ * `liveness` and `readiness` are for orchestrator probes; core only ever asks for `""`,
+ * which keeps the module's functional state during shutdown.
  */
 export function resolveHealthStatus(args: {
   service: string;
@@ -42,7 +43,8 @@ export function resolveHealthStatus(args: {
   }
   const name = service.substring(service.indexOf('.') + 1);
   if (name && name !== ownServiceName) return ServingStatus.SERVICE_UNKNOWN;
-  if (flags.shuttingDown) return ServingStatus.NOT_SERVING;
+  // Not NOT_SERVING while shutting down: older cores mark a module down on one non-SERVING ""
+  // check, which would flap it on every rolling update. Only `readiness` signals the drain.
   if (!flags.registered) return ServingStatus.UNKNOWN;
   return functionalState;
 }
