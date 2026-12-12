@@ -15,7 +15,7 @@ export type RetryUntilSuccessOptions = {
   /**
    * Lets an external signal cut the current wait short. Called once per wait with a
    * callback that ends it; returns an unsubscribe function, which is called when the
-   * wait ends, however it ends.
+   * wait ends, however it ends. If it throws, the wait is a plain sleep.
    */
   retryNow?: (retry: () => void) => () => void;
   /** Test hook; defaults to an unref'd setTimeout. */
@@ -42,12 +42,16 @@ export async function retryUntilSuccess<T>(
   options: RetryUntilSuccessOptions = {},
 ): Promise<T> {
   const { onRetry, retryNow } = options;
+  // NaN and Infinity pass through Math.min/max clamps (or poison them), so they
+  // fall back to the defaults instead.
+  const finiteOr = (value: number | undefined, fallback: number) =>
+    Number.isFinite(value) ? value! : fallback;
   const initialDelayMs = Math.min(
-    Math.max(options.initialDelayMs ?? 1000, 1),
+    Math.max(finiteOr(options.initialDelayMs, 1000), 1),
     MAX_TIMER_DELAY_MS,
   );
   const maxDelayMs = Math.max(
-    Math.min(options.maxDelayMs ?? 30_000, MAX_TIMER_DELAY_MS),
+    Math.min(finiteOr(options.maxDelayMs, 30_000), MAX_TIMER_DELAY_MS),
     initialDelayMs,
   );
   const sleep = options.sleep ?? defaultSleep;
@@ -65,11 +69,17 @@ export async function retryUntilSuccess<T>(
       }
       let unsubscribe: (() => void) | undefined;
       try {
-        const wakeUp = retryNow
-          ? new Promise<void>(resolve => {
-              unsubscribe = retryNow(resolve);
-            })
-          : undefined;
+        let wakeUp: Promise<void> | undefined;
+        try {
+          wakeUp = retryNow
+            ? new Promise<void>(resolve => {
+                unsubscribe = retryNow(resolve);
+              })
+            : undefined;
+        } catch {
+          // A broken wake-up source must not end the loop; fall back to plain sleep.
+          wakeUp = undefined;
+        }
         await (wakeUp ? Promise.race([sleep(delayMs), wakeUp]) : sleep(delayMs));
       } finally {
         unsubscribe?.();

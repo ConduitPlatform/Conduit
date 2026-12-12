@@ -61,6 +61,7 @@ export class ServiceMonitor {
    * Used by healthCheckRegisteredModules(), reviveService()
    */
   private async healthCheckService(module: string, address: string) {
+    this.reopenClosedClient(module, address);
     const healthClient = this.grpcSdk.getHealthClient(module);
     let status = HealthCheckStatus.SERVING;
     if (healthClient) {
@@ -72,6 +73,17 @@ export class ServiceMonitor {
     if (!isRegistered && status === HealthCheckStatus.SERVICE_UNKNOWN) return;
     this.updateModuleHealth(module, address, status);
     return status;
+  }
+
+  /*
+   * Core only creates module clients when a module registers. A client closed in
+   * the meantime (e.g. a failed revive) would otherwise stay closed for a module
+   * that is healthy again, and health checks on it would fail forever.
+   */
+  private reopenClosedClient(moduleName: string, moduleUrl: string) {
+    if (this.grpcSdk.getModule(moduleName)?.closed) {
+      this.grpcSdk.createModuleClient(moduleName, moduleUrl);
+    }
   }
 
   handleUnresponsiveModule(
@@ -102,6 +114,11 @@ export class ServiceMonitor {
   ) {
     if (moduleStatus === HealthCheckStatus.SERVICE_UNKNOWN) {
       return this.handleUnresponsiveModule(moduleName, moduleUrl, moduleStatus);
+    }
+
+    if (moduleStatus === HealthCheckStatus.SERVING) {
+      // before the connection-update event below, so that listeners see a live client
+      this.reopenClosedClient(moduleName, moduleUrl);
     }
 
     let module = this._serviceRegistry.getModule(moduleName);
@@ -157,6 +174,8 @@ export class ServiceMonitor {
       }
     };
     const onFailure = () => {
+      // a check may have succeeded on the last attempt; don't close a healthy module
+      if (Object.keys(this.moduleHealth).includes(name)) return;
       this.grpcSdk.getModule(name)?.closeConnection();
       ConduitGrpcSdk.Logger.log(
         `SD/health/revive: check connection closed  ${name} ${address}`,

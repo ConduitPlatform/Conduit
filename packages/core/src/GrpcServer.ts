@@ -17,6 +17,7 @@ import { ServerWritableStream } from '@grpc/grpc-js';
 import ConfigManager from './ConfigManager.js';
 import { retryUntilSuccess } from './utils/retryUntilSuccess.js';
 import { initializeDatabaseModels } from './utils/initializeDatabaseModels.js';
+import { createServingEdgeWakeUp } from './utils/servingEdge.js';
 import convict from 'convict';
 import { fileURLToPath } from 'node:url';
 
@@ -129,25 +130,29 @@ export class GrpcServer {
     // out the waitForDbSync timeout.
     this._grpcSdk
       .waitForExistence('database')
-      .then(() =>
-        initializeDatabaseModels({
-          retry: retryUntilSuccess,
-          initializeModels: () => this.configManager.initializeModels(),
-          onReady: () => this.adminModule.handleDatabase(),
-          logger: ConduitGrpcSdk.Logger,
-          // Skip the rest of the backoff once the database reports serving again.
-          retryNow: retry => {
-            const emitter = this._grpcSdk.config.getModuleWatcher();
-            const listener = (serving: boolean) => {
-              if (serving) retry();
-            };
-            emitter.on('module-connection-update:database', listener);
-            return () => {
-              emitter.removeListener('module-connection-update:database', listener);
-            };
-          },
-        }),
-      )
+      .then(async () => {
+        // Skip the rest of the backoff when the database comes back up (a
+        // not-serving -> serving transition, not every serving health tick).
+        const wakeUp = createServingEdgeWakeUp(
+          this._grpcSdk.config.getModuleWatcher(),
+          'module-connection-update:database',
+          // Whether the database is serving is not known here: it can be registered
+          // from recovered state before it is reachable. Starting from "not serving"
+          // costs at most one early retry on the first serving health tick.
+          false,
+        );
+        try {
+          await initializeDatabaseModels({
+            retry: retryUntilSuccess,
+            initializeModels: () => this.configManager.initializeModels(),
+            onReady: () => this.adminModule.handleDatabase(),
+            logger: ConduitGrpcSdk.Logger,
+            retryNow: wakeUp.retryNow,
+          });
+        } finally {
+          wakeUp.dispose();
+        }
+      })
       .catch(err => {
         ConduitGrpcSdk.Logger.error(err);
       });

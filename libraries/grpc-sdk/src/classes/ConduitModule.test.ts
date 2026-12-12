@@ -44,4 +44,13 @@ describe('ConduitModule connection lifecycle', () => {
     assert.equal(channel.getTarget(), 'dns:localhost:1');
     module.closeConnection();
   });
+
+  it('exposes the address it was last opened with', () => {
+    const module = create('localhost:1');
+    assert.equal(module.serviceUrl, 'localhost:1');
+    module.closeConnection();
+    module.openConnection('localhost:2');
+    assert.equal(module.serviceUrl, 'localhost:2');
+    module.closeConnection();
+  });
 });

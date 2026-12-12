@@ -634,7 +634,8 @@ class ConduitGrpcSdk {
         const emitter = this.config.getModuleWatcher();
         this.lastSearch = Date.now();
         r.forEach(m => {
-          this.createModuleClient(m.moduleName, m.url);
+          // a client closed because its module is not serving must stay closed
+          this.createModuleClient(m.moduleName, m.url, m.serving);
           emitter.emit(`module-connection-update:${m.moduleName}`, m.serving);
           if (m.moduleName === 'communications') {
             this.syncCommunicationsLegacyClients(m.serving, emitter, m.url);
@@ -654,14 +655,21 @@ class ConduitGrpcSdk {
     emitter.emit(`module-connection-update:${moduleName}`, serving);
   }
 
-  createModuleClient(moduleName: string, moduleUrl: string) {
+  /**
+   * @param reopen whether an existing client that is closed, or that points at a
+   * different address, may be (re)connected. Pass false for a module that is not
+   * serving, so that a client closed for that reason stays closed.
+   */
+  createModuleClient(moduleName: string, moduleUrl: string, reopen: boolean = true) {
     moduleUrl = this.resolveModuleUrl(moduleUrl);
-    if (this._modules[moduleName]) {
-      if (this._modules[moduleName].closed) {
-        // the connection was closed (e.g. service monitor gave up reviving it);
-        // reopen it, pointing at the (possibly new) address
+    const existing = this._modules[moduleName];
+    if (existing) {
+      if (reopen && (existing.closed || existing.serviceUrl !== moduleUrl)) {
+        // the connection was closed (e.g. service monitor gave up reviving it) or the
+        // module re-registered at a new address; (re)connect to the registered one
         ConduitGrpcSdk.Logger.info(`Reopening gRPC client for ${moduleName}`);
-        this._modules[moduleName].openConnection(moduleUrl);
+        existing.closeConnection();
+        existing.openConnection(moduleUrl);
       }
       if (moduleName === 'communications') {
         this.createCommunicationsLegacyClients(moduleUrl);

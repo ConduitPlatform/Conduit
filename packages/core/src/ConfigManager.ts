@@ -34,6 +34,7 @@ export default class ConfigManager {
   private readonly serviceDiscovery: ServiceDiscovery;
   private _configStorage: ConfigStorage;
   private adminModule: any;
+  private modelsRegistered = false;
 
   constructor(
     grpcSdk: ConduitGrpcSdk,
@@ -149,6 +150,16 @@ export default class ConfigManager {
   }
 
   async initializeModels() {
+    // Retried when only the first sync failed; the schemas are already in place.
+    if (!this.modelsRegistered) {
+      await this.registerModels();
+      this.modelsRegistered = true;
+    }
+    // Now initialize config storage
+    await this._configStorage.onDatabaseAvailable();
+  }
+
+  private async registerModels() {
     // Register all schemas
     const promises = Object.values(models).map(model => {
       const modelInstance = model.getInstance(this.grpcSdk.database!);
@@ -162,9 +173,6 @@ export default class ConfigManager {
       return this.grpcSdk.database!.migrate(modelInstance.name);
     });
     await settleThenThrow(migrationPromises);
-
-    // Now initialize config storage
-    await this._configStorage.onDatabaseAvailable();
   }
 
   getGrpc(call: GrpcRequest<{ key: string }>, callback: GrpcResponse<{ data: string }>) {

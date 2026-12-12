@@ -156,4 +156,39 @@ describe('retryUntilSuccess hooks and limits', () => {
       2 ** 31 - 1,
     ]);
   });
+
+  it('falls back to the defaults for non-finite delay options', async () => {
+    const waits: number[] = [];
+    await retryUntilSuccess(failTimes(3), {
+      initialDelayMs: NaN,
+      maxDelayMs: Infinity,
+      sleep: async ms => {
+        waits.push(ms);
+      },
+    });
+    assert.deepEqual(waits, [1000, 2000, 4000]);
+    const capped: number[] = [];
+    await retryUntilSuccess(failTimes(6), {
+      initialDelayMs: Infinity,
+      maxDelayMs: NaN,
+      sleep: async ms => {
+        capped.push(ms);
+      },
+    });
+    assert.deepEqual(capped, [1000, 2000, 4000, 8000, 16000, 30000]);
+  });
+
+  it('keeps retrying when subscribing to retryNow throws', async () => {
+    const waits: number[] = [];
+    const result = await retryUntilSuccess(failTimes(2), {
+      retryNow: () => {
+        throw new Error('subscribe failed');
+      },
+      sleep: async ms => {
+        waits.push(ms);
+      },
+    });
+    assert.equal(result, 3);
+    assert.deepEqual(waits, [1000, 2000]);
+  });
 });
