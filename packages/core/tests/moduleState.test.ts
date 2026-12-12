@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import './resolveTsSources.ts';
 
-const { upsertModuleInState, removeModuleFromState } =
+const { upsertModuleInState, removeModuleFromState, upsertModuleSchemaInState } =
   await import('../src/utils/moduleState.ts');
 
 describe('upsertModuleInState', () => {
@@ -77,5 +77,58 @@ describe('removeModuleFromState', () => {
   it('tolerates a missing state or module list', () => {
     assert.deepEqual(removeModuleFromState(undefined, 'a'), {});
     assert.deepEqual(removeModuleFromState({ routes: [] }, 'a'), { routes: [] });
+  });
+});
+
+describe('upsertModuleSchemaInState', () => {
+  const entry = { name: 'chat', fallbackUrl: 'fallback:1', configSchema: 'mine' };
+
+  it('adds the schema, taking the url from the entry or the registry', () => {
+    assert.deepEqual(
+      upsertModuleSchemaInState({ modules: [{ name: 'chat', url: 'a:1' }] }, entry)
+        .modules,
+      [{ name: 'chat', url: 'a:1', configSchema: 'mine' }],
+    );
+    assert.deepEqual(upsertModuleSchemaInState({}, entry).modules, [
+      { name: 'chat', url: 'fallback:1', configSchema: 'mine' },
+    ]);
+    assert.throws(() =>
+      upsertModuleSchemaInState({}, { name: 'chat', configSchema: 'mine' }),
+    );
+  });
+
+  it('replaces an existing schema unless onlyIfMissing', () => {
+    const state = () => ({
+      modules: [{ name: 'chat', url: 'a:1', configSchema: 'theirs' }],
+    });
+    assert.equal(
+      upsertModuleSchemaInState(state(), entry).modules![0].configSchema,
+      'mine',
+    );
+    assert.equal(
+      upsertModuleSchemaInState(state(), { ...entry, onlyIfMissing: true }).modules![0]
+        .configSchema,
+      'theirs',
+    );
+  });
+
+  it('a repair from a stale snapshot does not overwrite a schema written meanwhile', async () => {
+    // a state store with a lock: the modifier sees the state as it is when it runs
+    let stored: any = { modules: [{ name: 'chat', url: 'a:1' }] };
+    const modify = async (fn: (s: any) => any) => {
+      stored = fn(structuredClone(stored));
+    };
+    const snapshot = structuredClone(stored); // the repair decides from this: no schema
+    assert.equal(snapshot.modules[0].configSchema, undefined);
+    // another replica writes a newer schema before the repair's modifier runs
+    stored = { modules: [{ name: 'chat', url: 'a:1', configSchema: 'newer' }] };
+    await modify(s =>
+      upsertModuleSchemaInState(s, {
+        name: 'chat',
+        configSchema: 'stale-local',
+        onlyIfMissing: true,
+      }),
+    );
+    assert.equal(stored.modules[0].configSchema, 'newer');
   });
 });

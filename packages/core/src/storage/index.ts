@@ -6,12 +6,18 @@ import { ServiceRegistry } from '../service-discovery/ServiceRegistry.js';
 import { parseConfigBusMessage } from '../configBus.js';
 import { isRemoteReconcileStale } from '../utils/reconcileFlag.js';
 import { shouldWaitForDbSync } from '../utils/dbSyncWait.js';
+import {
+  createFirstSyncState,
+  decideFirstSyncCopy,
+  shouldAdoptDatabaseConfig,
+} from '../utils/firstSyncState.js';
 import { RetryStoppedError } from '../utils/retryUntilSuccess.js';
 import {
   createLastKnownConfigs,
   parseVersionKey,
-  planConfigRepair,
-  type ConfigRepairInput,
+  RAISE_VERSION_SCRIPT,
+  runConfigRepair,
+  type RepairStore,
   type StoredConfig,
 } from '../utils/configRepair.js';
 import { readConfigWithFallback } from '../utils/configFallback.js';
@@ -40,15 +46,20 @@ export class ConfigStorage {
   private onProcessExit?: () => void;
   private resolveDbSync!: () => void;
   private dbSyncDeadline?: NodeJS.Timeout;
-  private dbSyncSettled = false;
-  // names seeded with module defaults before the first database sync: the database
-  // copy wins over them, see markProvisional
-  private readonly provisional = new Set<string>();
+  // names seeded with module defaults before the first database sync (the database
+  // copy wins over them, see markProvisional), and whether that sync really ran
+  private readonly firstSyncState = createFirstSyncState();
+  /**
+   * Called after the first sync with every config that was seeded from defaults and
+   * replaced by the database copy, so this process can switch to what is stored now.
+   */
+  onProvisionalReplaced?: (name: string, config: unknown) => void;
   private readonly lastKnown = createLastKnownConfigs();
   private readonly readWarnings = createFailureLogThrottle(60_000);
   private repairLoop?: ReturnType<typeof createRearmingLoop>;
   private repairClient?: {
     set(...args: any[]): Promise<unknown>;
+    eval(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
     on(event: string, listener: () => void): unknown;
     disconnect(): void;
   };
@@ -62,10 +73,7 @@ export class ConfigStorage {
    * for it once in total, not once per call.
    */
   readonly dbSynced: Promise<void> = new Promise(resolve => {
-    this.resolveDbSync = () => {
-      this.dbSyncSettled = true;
-      resolve();
-    };
+    this.resolveDbSync = () => resolve();
   });
 
   constructor(
@@ -90,6 +98,7 @@ export class ConfigStorage {
       ConduitGrpcSdk.Logger.error('Reconciliation with db failed!');
       throw e;
     }
+    this.firstSyncState.completeFirstSync();
     ConduitGrpcSdk.Logger.log('Reconciliation with db successful');
     this.changeState(false);
     this.reconcileMonitor();
@@ -213,6 +222,8 @@ export class ConfigStorage {
 
   async firstSync() {
     this.changeState(true);
+    const provisional = this.firstSyncState.snapshot();
+    const adopt: { name: string; config: unknown }[] = [];
     const configDocs = await models.Config.getInstance().findMany({});
     if (configDocs.length === 0) {
       // flush redis stored configuration to the database
@@ -251,13 +262,14 @@ export class ConfigStorage {
           redisConfig = null;
         }
 
-        // a config seeded from module defaults before this sync (the database was not
-        // registered yet when its module configured) must not win by version
-        if (
-          !redisConfig ||
-          dbVersion >= redisVersion ||
-          this.provisional.has(config.name)
-        ) {
+        const wasProvisional = provisional.has(config.name);
+        const decision = decideFirstSyncCopy({
+          dbVersion,
+          redisConfig,
+          redisVersion,
+          provisional: wasProvisional,
+        });
+        if (decision === 'database') {
           this.lastKnown.remember(config.name, JSON.stringify(config.config), dbVersion);
           await this.grpcSdk.state!.setKey(
             `moduleConfigs.${config.name}`,
@@ -267,6 +279,16 @@ export class ConfigStorage {
             this.versionKey(config.name),
             String(dbVersion),
           );
+          if (
+            shouldAdoptDatabaseConfig({
+              decision,
+              provisional: wasProvisional,
+              previousConfig: redisConfig,
+              databaseConfig: config.config,
+            })
+          ) {
+            adopt.push({ name: config.name, config: config.config });
+          }
         } else {
           await models.Config.getInstance().findByIdAndUpdate(config._id, {
             config: redisConfig,
@@ -275,7 +297,7 @@ export class ConfigStorage {
         }
       }
     }
-    this.provisional.clear();
+    this.firstSyncState.settle(provisional);
     // Update Admin and all active modules
     const registeredModules = ServiceRegistry.getInstance().getRegisteredModules();
     const moduleConfigs = await models.Config.getInstance().findMany({}, {
@@ -291,6 +313,19 @@ export class ConfigStorage {
         this.grpcSdk.bus!.publish(
           `${config.name}:config:update`,
           JSON.stringify(config.config),
+        );
+      }
+    }
+    // after the modules were told: core and admin are not in the loop above, and this
+    // process (like the others) still runs on what it was seeded with
+    for (const { name, config } of adopt) {
+      try {
+        this.onProvisionalReplaced?.(name, config);
+      } catch (e) {
+        ConduitGrpcSdk.Logger.error(
+          `Could not adopt the stored ${name} config: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
         );
       }
     }
@@ -411,10 +446,9 @@ export class ConfigStorage {
     // until the first database sync the Redis content is not settled yet; the sync
     // itself fills Redis from the database
     if (
-      !this.dbSyncSettled &&
-      shouldWaitForDbSync({
-        databaseRegistered: !!ServiceRegistry.getInstance().getModule('database'),
-      })
+      !this.firstSyncState.repairAllowed(
+        !!ServiceRegistry.getInstance().getModule('database'),
+      )
     ) {
       return;
     }
@@ -446,48 +480,25 @@ export class ConfigStorage {
       ]),
     ];
     const state = this.grpcSdk.state!;
-    const inputs: ConfigRepairInput[] = await withTimeout(
-      'reading config keys',
-      () =>
-        Promise.all(
-          names.map(async name => {
-            const [config, version] = await Promise.all([
-              state.getKey(`moduleConfigs.${name}`),
-              state.getKey(this.versionKey(name)),
-            ]);
-            const parsedVersion = parseVersionKey(version);
-            // keep the fallback of the missing case up to date while Redis is healthy
-            if (config) this.lastKnown.remember(name, config, parsedVersion ?? undefined);
-            return {
-              name,
-              redis: { config, version: parsedVersion },
-              memory: this.lastKnown.recall(name),
-            };
-          }),
-        ),
-      REPAIR_TIMEOUT_MS,
-    );
-    const needsMirror = (input: ConfigRepairInput) =>
-      !input.redis.config || input.redis.version === null;
-    if (inputs.some(needsMirror)) {
-      const mirror = await this.readMirror(inputs.filter(needsMirror).map(i => i.name));
-      for (const input of inputs) input.mirror = mirror.get(input.name);
-    }
-    const actions = planConfigRepair(inputs);
-    const repaired: string[] = [];
-    for (const action of actions) {
-      if (this.stopped) break;
-      const written = await withTimeout(
-        `restoring config ${action.name}`,
-        () => this.writeRepair(action),
-        REPAIR_TIMEOUT_MS,
-      );
-      if (written) {
-        repaired.push(`${action.name} (${action.source})`);
-        this.lastKnown.remember(action.name, action.config, action.version);
-      }
-    }
-    return repaired;
+    return runConfigRepair({
+      names,
+      readRedis: async name => {
+        const [config, version] = await Promise.all([
+          state.getKey(`moduleConfigs.${name}`),
+          state.getKey(this.versionKey(name)),
+        ]);
+        return { config, version };
+      },
+      lastKnown: this.lastKnown,
+      readMirror: names => this.readMirror(names),
+      store: this.repairStore(),
+      guard: (what, op) => withTimeout(what, op, REPAIR_TIMEOUT_MS),
+      isStopped: () => this.stopped,
+      // running modules (and the other cores' admin) hold what they had; the normal
+      // set path tells them the same way
+      onRestoredDiffers: (name, config) =>
+        this.grpcSdk.bus!.publish(`${name}:config:update`, config),
+    });
   }
 
   private async readMirror(names: string[]): Promise<Map<string, StoredConfig>> {
@@ -513,33 +524,38 @@ export class ConfigStorage {
     return mirror;
   }
 
-  /** True when this call wrote the config (or version) key. */
-  private async writeRepair(action: {
-    name: string;
-    config: string;
-    version: number;
-    writeConfig: boolean;
-    writeVersion: boolean;
-  }) {
-    const key = `moduleConfigs.${action.name}`;
-    if (action.writeConfig) {
-      if (this.repairClient) {
-        // NX: a value written by another core since the plan was made is newer
-        const result = await this.repairClient.set(key, action.config, 'NX');
-        if (result !== 'OK') return false;
-      } else {
-        if (await this.grpcSdk.state!.getKey(key)) return false;
-        await this.grpcSdk.state!.setKey(key, action.config);
-      }
-    }
-    if (action.writeVersion) {
-      const versionKey = this.versionKey(action.name);
-      const current = parseVersionKey(await this.grpcSdk.state!.getKey(versionKey));
-      if (current === null || current < action.version) {
-        await this.grpcSdk.state!.setKey(versionKey, String(action.version));
-      }
-    }
-    return true;
+  private repairStore(): RepairStore {
+    const state = this.grpcSdk.state!;
+    return {
+      setConfigIfAbsent: async (name, config) => {
+        const key = `moduleConfigs.${name}`;
+        if (this.repairClient) {
+          const result = await this.repairClient.set(key, config, 'NX');
+          return result === 'OK';
+        }
+        if (await state.getKey(key)) return false;
+        await state.setKey(key, config);
+        return true;
+      },
+      raiseVersion: async (name, version) => {
+        if (this.repairClient) {
+          // one atomic step: a setConfig that raised the version meanwhile is not undone
+          await this.repairClient.eval(
+            RAISE_VERSION_SCRIPT,
+            1,
+            this.versionKey(name),
+            String(version),
+          );
+          return;
+        }
+        // without the dedicated connection only read-then-write is possible
+        const versionKey = this.versionKey(name);
+        const current = parseVersionKey(await state.getKey(versionKey));
+        if (current === null || current < version) {
+          await state.setKey(versionKey, String(version));
+        }
+      },
+    };
   }
 
   async waitForReconcile() {
@@ -611,7 +627,7 @@ export class ConfigStorage {
    * could run: the database copy, if it has one, takes precedence in that sync.
    */
   markProvisional(moduleName: string) {
-    if (!this.dbSyncSettled) this.provisional.add(moduleName);
+    this.firstSyncState.markProvisional(moduleName);
   }
 
   async setConfigAtVersion(

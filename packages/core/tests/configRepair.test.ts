@@ -5,6 +5,10 @@ import {
   parseVersionKey,
   pickRepairSource,
   planConfigRepair,
+  runConfigRepair,
+  writeRepair,
+  RAISE_VERSION_SCRIPT,
+  type RepairStore,
 } from '../src/utils/configRepair.ts';
 import { readConfigWithFallback } from '../src/utils/configFallback.ts';
 import { guardMiddleware } from '../src/utils/guardMiddleware.ts';
@@ -52,6 +56,33 @@ describe('planConfigRepair', () => {
       writeConfig: true,
       writeVersion: true,
     });
+  });
+
+  it('ignores a memory copy that never came with a version when the mirror exists', () => {
+    const [a] = planConfigRepair([
+      {
+        name: 'x',
+        redis: { config: null, version: null },
+        mirror,
+        memory: { config: cfg({ other: 1 }), version: null },
+      },
+    ]);
+    assert.equal(a.source, 'database');
+    assert.equal(a.version, 2);
+  });
+
+  it('restores an unversioned memory copy without a version key when nothing else exists', () => {
+    const [a] = planConfigRepair([
+      {
+        name: 'x',
+        redis: { config: null, version: null },
+        memory: { config: cfg({ a: 1 }), version: null },
+      },
+    ]);
+    assert.equal(a.source, 'memory');
+    assert.equal(a.writeConfig, true);
+    assert.equal(a.writeVersion, false);
+    assert.equal(a.version, null);
   });
 
   it('falls back to the in-memory copy when the database mirror is unavailable', () => {
@@ -134,11 +165,16 @@ describe('planConfigRepair', () => {
 });
 
 describe('last known configs and version keys', () => {
-  it('keeps the version when a read does not know it', () => {
+  it('keeps the version only for the content it came with', () => {
     const known = createLastKnownConfigs();
     known.remember('a', '{"x":1}', 4);
+    known.remember('a', '{"x":1}');
+    assert.deepEqual(known.recall('a'), { config: '{"x":1}', version: 4 });
+    // other content read without its version is not labelled with the old one
     known.remember('a', '{"x":2}');
-    assert.deepEqual(known.recall('a'), { config: '{"x":2}', version: 4 });
+    assert.deepEqual(known.recall('a'), { config: '{"x":2}', version: null });
+    known.remember('a', '{"x":2}', 6);
+    assert.deepEqual(known.recall('a'), { config: '{"x":2}', version: 6 });
     known.forget('a');
     assert.equal(known.recall('a'), undefined);
   });
@@ -282,5 +318,186 @@ describe('guardMiddleware', () => {
     await ok.run();
     assert.deepEqual(ok.nexts, [undefined]);
     assert.equal(ok.logs.length, 0);
+  });
+});
+
+class FakeRedis implements RepairStore {
+  data = new Map<string, string>();
+  versions = new Map<string, number>();
+  /** runs after the config write and before the version write: a concurrent setConfig */
+  beforeVersionWrite?: () => void;
+  async setConfigIfAbsent(name: string, config: string) {
+    if (this.data.has(name)) return false;
+    this.data.set(name, config);
+    return true;
+  }
+  async raiseVersion(name: string, version: number) {
+    this.beforeVersionWrite?.();
+    const current = this.versions.get(name);
+    if (current === undefined || current < version) this.versions.set(name, version);
+  }
+}
+
+describe('writeRepair', () => {
+  const action = {
+    name: 'chat',
+    config: cfg({ a: 1 }),
+    version: 3,
+    writeConfig: true,
+    writeVersion: true,
+  };
+
+  it('writes config with NX and then the version', async () => {
+    const redis = new FakeRedis();
+    assert.equal(await writeRepair(redis, action), true);
+    assert.equal(redis.data.get('chat'), action.config);
+    assert.equal(redis.versions.get('chat'), 3);
+  });
+
+  it('writes nothing when another core got the config in first', async () => {
+    const redis = new FakeRedis();
+    redis.data.set('chat', cfg({ newer: true }));
+    assert.equal(await writeRepair(redis, action), false);
+    assert.equal(redis.data.get('chat'), cfg({ newer: true }));
+    assert.equal(redis.versions.has('chat'), false);
+  });
+
+  it('does not lower a version raised concurrently', async () => {
+    const redis = new FakeRedis();
+    redis.beforeVersionWrite = () => redis.versions.set('chat', 9);
+    await writeRepair(redis, action);
+    assert.equal(redis.versions.get('chat'), 9);
+  });
+
+  it('writes no version for an unversioned source', async () => {
+    const redis = new FakeRedis();
+    await writeRepair(redis, { ...action, version: null });
+    assert.equal(redis.data.has('chat'), true);
+    assert.equal(redis.versions.has('chat'), false);
+  });
+});
+
+describe('runConfigRepair', () => {
+  type Redis = { config: string | null; version: unknown };
+  function setup(opts: {
+    redis: Record<string, Redis>;
+    mirror?: Record<string, { config: string; version: number }>;
+    lastKnown?: ReturnType<typeof createLastKnownConfigs>;
+  }) {
+    const store = new FakeRedis();
+    const published: [string, string][] = [];
+    const lastKnown = opts.lastKnown ?? createLastKnownConfigs();
+    const run = () =>
+      runConfigRepair({
+        names: Object.keys(opts.redis),
+        readRedis: async name => opts.redis[name],
+        lastKnown,
+        readMirror: async names =>
+          new Map(
+            Object.entries(opts.mirror ?? {}).filter(([name]) => names.includes(name)),
+          ),
+        store,
+        onRestoredDiffers: (name, config) => published.push([name, config]),
+      });
+    return { store, published, lastKnown, run };
+  }
+
+  it('restores from the database and publishes when this core held something else', async () => {
+    const lastKnown = createLastKnownConfigs();
+    lastKnown.remember('chat', cfg({ v: 'old' }), 1);
+    const s = setup({
+      redis: { chat: { config: null, version: null } },
+      mirror: { chat: { config: cfg({ v: 'new' }), version: 4 } },
+      lastKnown,
+    });
+    assert.deepEqual(await s.run(), ['chat (database)']);
+    assert.equal(s.store.data.get('chat'), cfg({ v: 'new' }));
+    assert.equal(s.store.versions.get('chat'), 4);
+    assert.deepEqual(s.published, [['chat', cfg({ v: 'new' })]]);
+    assert.deepEqual(lastKnown.recall('chat'), { config: cfg({ v: 'new' }), version: 4 });
+  });
+
+  it('does not publish when the restored value equals this core copy', async () => {
+    const lastKnown = createLastKnownConfigs();
+    lastKnown.remember('chat', JSON.stringify({ b: 1, a: 2 }), 4);
+    const s = setup({
+      redis: { chat: { config: null, version: null } },
+      mirror: { chat: { config: JSON.stringify({ a: 2, b: 1 }), version: 4 } },
+      lastKnown,
+    });
+    assert.deepEqual(await s.run(), ['chat (database)']);
+    assert.deepEqual(s.published, []);
+  });
+
+  it('does not publish when it lost the NX race or only restored a version key', async () => {
+    const s = setup({
+      redis: {
+        chat: { config: null, version: null },
+        sms: { config: cfg({ a: 1 }), version: null },
+      },
+      mirror: {
+        chat: { config: cfg({ a: 1 }), version: 2 },
+        sms: { config: cfg({ a: 1 }), version: 2 },
+      },
+    });
+    s.store.data.set('chat', cfg({ other: 1 }));
+    assert.deepEqual(await s.run(), ['sms (database)']);
+    assert.deepEqual(s.published, []);
+    assert.equal(s.store.versions.get('sms'), 2);
+  });
+
+  it('stale memory does not beat the database mirror', async () => {
+    // this core read v5/A from Redis, then another core stored B (v6, mirrored) and this
+    // core read B without its version; Redis then lost its keys
+    const lastKnown = createLastKnownConfigs();
+    lastKnown.remember('chat', cfg({ v: 'A' }), 5);
+    lastKnown.remember('chat', cfg({ v: 'B' }));
+    const s = setup({
+      redis: { chat: { config: null, version: null } },
+      mirror: { chat: { config: cfg({ v: 'B' }), version: 6 } },
+      lastKnown,
+    });
+    await s.run();
+    assert.equal(s.store.data.get('chat'), cfg({ v: 'B' }));
+    assert.equal(s.store.versions.get('chat'), 6);
+  });
+
+  it('memory wins over the mirror only with a strictly higher observed version', async () => {
+    const lastKnown = createLastKnownConfigs();
+    lastKnown.remember('chat', cfg({ v: 'mine' }), 7);
+    const s = setup({
+      redis: { chat: { config: null, version: null } },
+      mirror: { chat: { config: cfg({ v: 'db' }), version: 6 } },
+      lastKnown,
+    });
+    assert.deepEqual(await s.run(), ['chat (memory)']);
+    assert.equal(s.store.data.get('chat'), cfg({ v: 'mine' }));
+    assert.equal(s.store.versions.get('chat'), 7);
+    // equal version: the database wins
+    const tie = setup({
+      redis: { chat: { config: null, version: null } },
+      mirror: { chat: { config: cfg({ v: 'db' }), version: 7 } },
+      lastKnown: (() => {
+        const k = createLastKnownConfigs();
+        k.remember('chat', cfg({ v: 'mine' }), 7);
+        return k;
+      })(),
+    });
+    assert.deepEqual(await tie.run(), ['chat (database)']);
+  });
+
+  it('records what a healthy Redis returns, with its version', async () => {
+    const s = setup({
+      redis: { chat: { config: cfg({ a: 1 }), version: '3' } },
+    });
+    await s.run();
+    assert.deepEqual(s.lastKnown.recall('chat'), { config: cfg({ a: 1 }), version: 3 });
+  });
+});
+
+describe('RAISE_VERSION_SCRIPT', () => {
+  it('is a single-key compare-and-set', () => {
+    assert.match(RAISE_VERSION_SCRIPT, /KEYS\[1\]/);
+    assert.match(RAISE_VERSION_SCRIPT, /ARGV\[1\]/);
   });
 });

@@ -24,7 +24,7 @@ import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
 import { settleThenThrow } from './utils/settleThenThrow.js';
 import type { GrpcHandler } from './utils/gatedHandlers.js';
-import { upsertModuleInState } from './utils/moduleState.js';
+import { upsertModuleSchemaInState } from './utils/moduleState.js';
 import { createModelsInitializer } from './utils/createModelsInitializer.js';
 import { retryBounded } from './utils/retryBounded.js';
 
@@ -56,6 +56,25 @@ export default class ConfigManager {
     this.grpcSdk = grpcSdk;
     this.serviceDiscovery = new ServiceDiscovery(grpcSdk);
     this._configStorage = new ConfigStorage(core, grpcSdk, this.serviceDiscovery);
+    this._configStorage.onProvisionalReplaced = (name, config) =>
+      this.adoptStoredConfig(name, config);
+  }
+
+  /**
+   * The first database sync replaced a config this process had seeded from defaults
+   * (core and admin configure before the database is registered; a random admin token
+   * secret was generated then). Takes the same path as a config update from the bus:
+   * locally right away, and published for the replicas that run on their own copy.
+   */
+  private adoptStoredConfig(name: string, config: unknown) {
+    const json = JSON.stringify(config);
+    if (name === 'admin') {
+      this.adminModule?.handleConfigUpdate(config);
+      this.grpcSdk.bus!.publish('admin:config:update', json);
+    } else if (name === 'core') {
+      // nothing in this process caches the core config: it is read from Redis
+      this.grpcSdk.bus!.publish('core:config:update', json);
+    }
   }
 
   setAdminModule(adminModule: any) {
@@ -72,7 +91,8 @@ export default class ConfigManager {
       const schema = this.configSchemas.get(entry?.name);
       if (!schema || entry.configSchema || this.schemaRepairs.has(entry.name)) continue;
       this.schemaRepairs.add(entry.name);
-      this.updateState(entry.name, schema).finally(() =>
+      // onlyIfMissing: the snapshot may be stale by the time the state is locked
+      this.updateState(entry.name, schema, true).finally(() =>
         this.schemaRepairs.delete(entry.name),
       );
     }
@@ -403,7 +423,11 @@ export default class ConfigManager {
     }
   }
 
-  private updateState(name: string, configSchema: convict.Config<any>): Promise<void> {
+  private updateState(
+    name: string,
+    configSchema: convict.Config<any>,
+    onlyIfMissing = false,
+  ): Promise<void> {
     // The module's registration writes its own state entry without awaiting it, and with
     // several cores `configure` can reach one that has not seen the registration yet
     // (its bus message or state sync is still on the way): retry for a few seconds
@@ -411,15 +435,12 @@ export default class ConfigManager {
     return retryBounded(
       () =>
         this.grpcSdk.state!.modifyState(async (existingState: Indexable) => {
-          const existing = (existingState?.modules as IModuleConfig[] | undefined)?.find(
-            module => module.name === name,
-          );
-          const url =
-            existing?.url ?? ServiceRegistry.getInstance().getModule(name)?.address;
-          if (!url) {
-            throw new Error(`Config-manager: ${name} is not registered`);
-          }
-          return upsertModuleInState(existingState, { name, url, configSchema });
+          return upsertModuleSchemaInState(existingState, {
+            name,
+            fallbackUrl: ServiceRegistry.getInstance().getModule(name)?.address,
+            configSchema,
+            onlyIfMissing,
+          });
         }),
       {
         attempts: UPDATE_STATE_ATTEMPTS,
