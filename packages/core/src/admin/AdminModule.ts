@@ -447,6 +447,38 @@ export default class AdminModule {
     });
   }
 
+  private lastStateRoutes?: string;
+
+  /**
+   * Anti-entropy for admin routes: the `admin` bus message that carries a module's
+   * routes to the other cores can be lost. Applies the routes stored in Redis when they
+   * changed since the last sync. Applying is idempotent (it is what a bus message does)
+   * and only ever adds or replaces: missing or empty state never removes routes of
+   * modules that are serving.
+   */
+  syncRoutesFromState(state: unknown) {
+    const stored = (state as { routes?: unknown } | undefined)?.routes;
+    if (!Array.isArray(stored) || stored.length === 0) return;
+    const serialized = JSON.stringify(stored);
+    if (serialized === this.lastStateRoutes) return;
+    for (const entry of adminRoutesFromState<RegisterAdminRouteRequest_PathDefinition>(
+      state,
+    )) {
+      if (
+        JSON.stringify(this._grpcRoutes[entry.url]) === JSON.stringify(entry.routes) &&
+        (!entry.moduleName || this._moduleUrls.get(entry.moduleName) === entry.url)
+      ) {
+        continue;
+      }
+      try {
+        this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName);
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
+      }
+    }
+    this.lastStateRoutes = serialized;
+  }
+
   private async highAvailability() {
     // Subscribe first so a registration published during recovery is not lost.
     this.grpcSdk.bus!.subscribe('admin', (message: string) => {

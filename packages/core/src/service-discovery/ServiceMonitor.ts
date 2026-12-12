@@ -4,25 +4,65 @@ import {
   HealthCheckStatus,
 } from '@conduitplatform/grpc-sdk';
 import { ServiceRegistry } from './ServiceRegistry.js';
-import { linearBackoffTimeout } from '@conduitplatform/module-tools';
 import { EventEmitter } from 'events';
+import { removeModuleFromState } from '../utils/moduleState.js';
+import { ModuleHealthTracker } from '../utils/moduleHealthTracker.js';
+import { readMonitorConfig } from '../utils/moduleHealthState.js';
 
+/*
+ * Wires the health tracker (utils/moduleHealthTracker) to the gRPC SDK, the service
+ * registry and Redis state. Decisions live in the tracker.
+ * - One timer, re-armed after each tick completes: ticks never overlap.
+ * - Modules that are down are rechecked with backoff by the same tick; their
+ *   clients stay open and they stay in the registry (as not serving) until pruned.
+ */
 export class ServiceMonitor {
   private static _instance: ServiceMonitor;
-  private readonly moduleHealth: {
-    [module: string]: { address: string; timestamp: number; status: HealthCheckStatus };
-  } = {};
   private readonly _serviceRegistry = ServiceRegistry.getInstance();
-  private monitorIntervalMs = 5000;
-  private serviceReconnectionInitMs = 500;
-  private serviceReconnectionRetries = 10;
-  private readonly _consecutiveFailures: Map<string, number> = new Map();
-  private readonly maxConsecutiveFailures = 3;
+  private readonly config = readMonitorConfig(process.env);
+  private readonly tracker: ModuleHealthTracker;
+  private timer?: NodeJS.Timeout;
+  private started = false;
 
   private constructor(
     private readonly grpcSdk: ConduitGrpcSdk,
     private readonly moduleRegister: EventEmitter,
-  ) {}
+  ) {
+    this.tracker = new ModuleHealthTracker({
+      config: this.config,
+      modules: {
+        get: name => this._serviceRegistry.getModule(name),
+        set: (name, module) => this._serviceRegistry.updateModule(name, module),
+        delete: name => this._serviceRegistry.removeModule(name),
+        names: () => this._serviceRegistry.getRegisteredModules(),
+      },
+      connect: (name, address) => this.grpcSdk.createModuleClient(name, address),
+      check: (name, address, deadlineMs) => this.healthCheck(name, address, deadlineMs),
+      publishServing: (name, address, serving, transition) => {
+        // on every result (not only transitions): the SDK keeps the flag, and
+        // listeners that missed an edge are healed by the next tick
+        this.grpcSdk.updateModuleHealth(name, serving);
+        if (!transition) return;
+        if (transition === 'down') {
+          ConduitGrpcSdk.Logger.warn(
+            `SD/health: ${name} ${address} is not serving, removed from serving modules`,
+          );
+        } else {
+          ConduitGrpcSdk.Logger.info(`SD/health: ${name} ${address} is serving again`);
+        }
+        this.moduleRegister.emit('serving-modules-update');
+      },
+      onPrune: (name, address, notServingForMs) =>
+        this.prune(name, address, notServingForMs),
+      onError: (message, error) =>
+        ConduitGrpcSdk.Logger.error(`SD/health: ${message}: ${describe(error)}`),
+      now: () => Date.now(),
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+    });
+  }
 
   public static getInstance(grpcSdk?: ConduitGrpcSdk, moduleRegister?: EventEmitter) {
     if ((!grpcSdk || !moduleRegister) && !this._instance) {
@@ -35,192 +75,155 @@ export class ServiceMonitor {
   }
 
   beginMonitors() {
-    if (process.env.DEBUG__DISABLE_SERVICE_REMOVAL === 'true') {
+    if (this.config.disableRemoval) {
       ConduitGrpcSdk.Logger.warn(
         'Service discovery module removal disabled for Debugging!',
       );
-    } else {
-      const specifiedInterval = parseInt(process.env.SERVICE_MONITOR_INTERVAL_MS ?? '');
-      const specifiedRetries = parseInt(process.env.SERVICE_RECONN_RETRIES ?? '');
-      const specifiedRetryInit = parseInt(process.env.SERVICE_RECONN_INIT_MS ?? '');
-      if (!isNaN(specifiedRetryInit)) this.serviceReconnectionInitMs = specifiedRetryInit;
-      if (!isNaN(specifiedInterval)) this.monitorIntervalMs = specifiedInterval;
-      if (!isNaN(specifiedRetries)) this.serviceReconnectionRetries = specifiedRetries;
-      ConduitGrpcSdk.Logger.log(
-        `Service discovery monitoring interval set to ${this.monitorIntervalMs}ms`,
-      );
-      setInterval(() => {
-        this.monitorModules().then();
-      }, this.monitorIntervalMs);
+      return;
     }
+    if (this.started) return;
+    this.started = true;
+    ConduitGrpcSdk.Logger.log(
+      `Service discovery monitoring interval set to ${this.config.intervalMs}ms`,
+    );
+    this.scheduleTick();
   }
 
-  /*
-   * Health checks target module service, updating its health state.
-   * Any services that do not provide a gRPC health check service are assumed to be healthy.
-   * Used by healthCheckRegisteredModules(), reviveService()
+  stopMonitors() {
+    this.started = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  /**
+   * A registration, recovery or health probe for a module. It never lowers a serving
+   * module directly (see ModuleHealthTracker.report).
    */
-  private async healthCheckService(module: string, address: string) {
-    this.reopenClosedClient(module, address);
-    const healthClient = this.grpcSdk.getHealthClient(module);
-    let status = HealthCheckStatus.SERVING;
-    if (healthClient) {
-      status = await healthClient
-        .check({})
-        .then((res: HealthCheckResponse) => res.status as unknown as HealthCheckStatus);
-    }
-    const isRegistered = Object.keys(this.moduleHealth).includes(module);
-    if (!isRegistered && status === HealthCheckStatus.SERVICE_UNKNOWN) return;
-    this.updateModuleHealth(module, address, status);
-    return status;
-  }
-
-  /*
-   * Core only creates module clients when a module registers. A client closed in
-   * the meantime (e.g. a failed revive) would otherwise stay closed for a module
-   * that is healthy again, and health checks on it would fail forever.
-   */
-  private reopenClosedClient(moduleName: string, moduleUrl: string) {
-    if (this.grpcSdk.getModule(moduleName)?.closed) {
-      this.grpcSdk.createModuleClient(moduleName, moduleUrl);
-    }
-  }
-
-  handleUnresponsiveModule(
+  reportModule(
+    kind: 'register' | 'probe',
     moduleName: string,
     moduleUrl: string,
-    status: HealthCheckStatus,
+    status: HealthCheckStatus | undefined,
   ) {
-    const isRegistered = Object.keys(this.moduleHealth).includes(moduleName);
-    if (!isRegistered && status === HealthCheckStatus.SERVICE_UNKNOWN) {
+    if (status === undefined) {
+      // second-hand news without a status (an older core's bus message): never
+      // assume SERVING, let a health check decide
+      if (this.tracker.adopt(moduleName, moduleUrl)) {
+        ConduitGrpcSdk.Logger.info(
+          `SD/health: adopted ${moduleName} ${moduleUrl}, checking it`,
+        );
+      }
+      return;
+    }
+    if (
+      status === HealthCheckStatus.SERVICE_UNKNOWN &&
+      !this._serviceRegistry.getModule(moduleName)
+    ) {
       ConduitGrpcSdk.Logger.info(
         `SD/health: unresponsive ${moduleName} ${moduleUrl} with no health history`,
       );
       return;
     }
-
-    ConduitGrpcSdk.Logger.log(`SD/health: update ${moduleName} ${moduleUrl} unknown`);
-    this.grpcSdk.updateModuleHealth(moduleName, false);
-    // Deregister Unresponsive Module
-    delete this.moduleHealth[moduleName];
-    this._serviceRegistry.removeModule(moduleName);
-    this.reviveService(moduleName, moduleUrl);
+    this.tracker.report(
+      kind,
+      moduleName,
+      moduleUrl,
+      status === HealthCheckStatus.SERVING,
+    );
   }
 
-  updateModuleHealth(
-    moduleName: string,
-    moduleUrl: string,
-    moduleStatus: HealthCheckStatus,
-  ) {
-    if (moduleStatus === HealthCheckStatus.SERVICE_UNKNOWN) {
-      return this.handleUnresponsiveModule(moduleName, moduleUrl, moduleStatus);
-    }
+  /** A module known from persisted state: not serving until a health check says so. */
+  adoptModule(moduleName: string, moduleUrl: string) {
+    return this.tracker.adopt(moduleName, moduleUrl);
+  }
 
-    if (moduleStatus === HealthCheckStatus.SERVING) {
-      // before the connection-update event below, so that listeners see a live client
-      this.reopenClosedClient(moduleName, moduleUrl);
-    }
+  moveModule(moduleName: string, moduleUrl: string) {
+    this.tracker.moveTo(moduleName, moduleUrl);
+  }
 
-    let module = this._serviceRegistry.getModule(moduleName);
-    if (!module) {
-      module = {
-        address: moduleUrl,
-        serving: moduleStatus === HealthCheckStatus.SERVING,
-      };
-      // ConduitGrpcSdk.Logger.log(
-      //   `SD/health: update unregistered module ${moduleName} ${moduleUrl} ${moduleStatus}`,
-      // );
-      this._serviceRegistry.updateModule(moduleName, module);
-    } else {
-      const prevStatus = module.serving;
-      // ConduitGrpcSdk.Logger.log(
-      //   `SD/health: update registered module ${moduleName} ${moduleUrl} to ${moduleStatus} from serving: ${prevStatus}`,
-      // );
-      module.serving = moduleStatus === HealthCheckStatus.SERVING;
-    }
-    this.grpcSdk.updateModuleHealth(
-      moduleName,
-      moduleStatus === HealthCheckStatus.SERVING,
-    );
-    this._serviceRegistry.updateModule(moduleName, module);
-    this.moduleHealth[moduleName] = {
-      address: moduleUrl,
-      timestamp: Date.now(),
-      status: moduleStatus,
-    };
+  checkModuleNow(moduleName: string) {
+    return this.tracker.checkNow(moduleName);
+  }
+
+  takeRecentReports() {
+    return this.tracker.takeRecentReports();
+  }
+
+  private scheduleTick() {
+    if (!this.started) return;
+    this.timer = setTimeout(() => {
+      this.tracker
+        .tick()
+        .catch(error => {
+          ConduitGrpcSdk.Logger.error(
+            `SD/health: monitor tick failed: ${describe(error)}`,
+          );
+        })
+        .finally(() => {
+          // watchers get the full list on every tick, as a heartbeat
+          this.moduleRegister.emit('serving-modules-update');
+          this.scheduleTick();
+        });
+    }, this.config.intervalMs);
+    // must not keep the process alive during shutdown
+    this.timer.unref();
   }
 
   /*
-   * Attempt to reconnect to a recently removed module service.
-   * Retries using linear backoff.
+   * One health check against the module's registered address. Having no client is
+   * never SERVING: the client is created from the registry address, and when that
+   * does not work the result is a failure.
    */
-  private reviveService(name: string, address: string) {
-    const onTry = (stop: () => void) => {
-      if (Object.keys(this.moduleHealth).includes(name)) {
-        stop();
-        ConduitGrpcSdk.Logger.log(`SD/health/revive: found healthy ${name} ${address}`);
-      } else {
-        this.healthCheckService(name, address)
-          .then(() => {
-            ConduitGrpcSdk.Logger.log(
-              `SD/health/revive: check completed ${name} ${address}`,
-            );
-          })
-          .catch(() => {
-            ConduitGrpcSdk.Logger.log(
-              `SD/health/revive: check failed ${name} ${address}`,
-            );
-          });
+  private async healthCheck(name: string, address: string, deadlineMs: number) {
+    try {
+      const existing = this.grpcSdk.getModule(name);
+      if (!existing || existing.closed) this.grpcSdk.createModuleClient(name, address);
+      const healthClient = this.grpcSdk.getHealthClient(name);
+      if (!healthClient) {
+        ConduitGrpcSdk.Logger.warn(`SD/health: no health client for ${name} ${address}`);
+        return false;
       }
-    };
-    const onFailure = () => {
-      // a check may have succeeded on the last attempt; don't close a healthy module
-      if (Object.keys(this.moduleHealth).includes(name)) return;
-      this.grpcSdk.getModule(name)?.closeConnection();
-      ConduitGrpcSdk.Logger.log(
-        `SD/health/revive: check connection closed  ${name} ${address}`,
+      const res: HealthCheckResponse = await healthClient.check(
+        {},
+        { signal: AbortSignal.timeout(deadlineMs) },
       );
-    };
-    linearBackoffTimeout(
-      onTry,
-      this.serviceReconnectionInitMs,
-      this.serviceReconnectionRetries,
-      onFailure,
-    );
+      return (res.status as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING;
+    } catch (error) {
+      ConduitGrpcSdk.Logger.log(
+        `SD/health: check failed for ${name} ${address}: ${describe(error)}`,
+      );
+      return false;
+    }
   }
 
-  private async monitorModules() {
-    for (const module of this._serviceRegistry.getRegisteredModules()) {
-      const registeredModule = this._serviceRegistry.getModule(module);
-      if (!registeredModule) continue;
-      try {
-        await this.healthCheckService(module, registeredModule.address);
-        this._consecutiveFailures.delete(module);
-      } catch {
-        const failures = (this._consecutiveFailures.get(module) ?? 0) + 1;
-        this._consecutiveFailures.set(module, failures);
-        ConduitGrpcSdk.Logger.warn(
-          `SD/health: check threw for ${module} (${failures}/${this.maxConsecutiveFailures})`,
+  /*
+   * The module has not been serving for SERVICE_PRUNE_AFTER_MS. Its Redis state
+   * entry goes with it (otherwise it would be recovered on the next core start). Its
+   * stored config (moduleConfigs.<name>) and admin routes are kept: see the report.
+   */
+  private prune(name: string, address: string, notServingForMs: number) {
+    ConduitGrpcSdk.Logger.warn(
+      `SD/health: pruning ${name} ${address}, not serving for ${Math.round(
+        notServingForMs / 1000,
+      )}s`,
+    );
+    this.grpcSdk.getModule(name)?.closeConnection();
+    this.grpcSdk.state
+      ?.modifyState(async state =>
+        // it may have registered again while waiting for the lock
+        this._serviceRegistry.getModule(name)
+          ? state
+          : removeModuleFromState(state, name),
+      )
+      .catch(error => {
+        ConduitGrpcSdk.Logger.error(
+          `SD: Failed to remove pruned ${name} from state: ${describe(error)}`,
         );
-        if (failures >= this.maxConsecutiveFailures) {
-          this._consecutiveFailures.delete(module);
-          if (this._serviceRegistry.getModule(module)) {
-            this.handleUnresponsiveModule(
-              module,
-              registeredModule.address,
-              HealthCheckStatus.SERVICE_UNKNOWN,
-            );
-          }
-        } else {
-          const existing = this._serviceRegistry.getModule(module);
-          if (existing) {
-            existing.serving = false;
-            this._serviceRegistry.updateModule(module, existing);
-            this.grpcSdk.updateModuleHealth(module, false);
-          }
-        }
-      }
-    }
+      });
     this.moduleRegister.emit('serving-modules-update');
   }
+}
+
+function describe(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }

@@ -35,7 +35,11 @@ to find out more about Conduit's internals.
 |     `GRPC_PORT`      | The port number the gRPC server will listen to                      |  False   |  `55190`           |
 |    `MASTER_KEY`     | Master Secret (generate with `openssl rand -hex 32`)       |   True   | `3f9c...e1a7` |
 |     `GRPC_KEY`      | Shared secret modules use to identify themselves over gRPC (**use across modules**). Modules cannot register without it; startup is refused without it when `NODE_ENV=production` |   True   | `someRandomSecret` |
-| `SERVICE_MONITOR_INTERVAL_MS` | Service discovery monitor interval in ms (default: 30000) |  False   | `5000` |
-| `SERVICE_RECONN_RETRIES` | Reconnection attempts before removal of offline services (default: 5) |  False   | `5` |
-| `SERVICE_RECONN_INIT_MS` | Initial delay for linear backoff reconnection to offline services in ms (default: 250) | False | `125` |
-| `DEBUG__DISABLE_SERVICE_REMOVAL` | Prevent removal of offline services           |  False   |    `true`   |
+| `SERVICE_MONITOR_INTERVAL_MS` | Service discovery monitor interval in ms. Modules are checked in parallel, each with a deadline of min(interval - 500, 3000)ms; the next tick starts this long after the previous one finished | False | `5000` |
+| `SERVICE_MONITOR_FAILURE_THRESHOLD` | Consecutive failed or non-SERVING checks that mark a serving module as not serving (one SERVING result marks it serving again). Also the number of quick confirmation checks run when a registration or health probe reports a serving module as not serving | False | `3` |
+| `SERVICE_RECONN_INIT_MS` | Delay before the first recheck of a module that is not serving; doubles per failed recheck. Rechecks run on monitor ticks, so delays below the interval act as the interval | False | `500` |
+| `SERVICE_RECONN_RETRIES` | Number of doublings of the recheck delay (the delay stops growing after this many failed rechecks). Offline modules are never given up on or disconnected | False | `10` |
+| `SERVICE_RECHECK_MAX_MS` | Upper bound of the delay between rechecks of a module that is not serving; it is rechecked at this cadence indefinitely | False | `60000` |
+| `SERVICE_PRUNE_AFTER_MS` | A module not seen serving for this long is removed from the registry and the persisted state (`0` disables pruning) | False | `86400000` |
+| `SERVICE_STATE_SYNC_INTERVAL_MS` | How often each core reconciles its module registry with the Redis state (adopts modules it lacks, repairs what Redis lost). `0` disables | False | `30000` |
+| `DEBUG__DISABLE_SERVICE_REMOVAL` | Disable the service monitor: modules are never marked as not serving or pruned | False | `true` |

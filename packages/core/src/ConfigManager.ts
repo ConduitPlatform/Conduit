@@ -14,18 +14,17 @@ import {
 import { grpcCallbackError } from '@conduitplatform/module-tools';
 import { errors } from './errors.js';
 import * as models from './models/index.js';
-import path from 'path';
 import { ServiceDiscovery } from './service-discovery/index.js';
 import { ConfigStorage } from './storage/index.js';
 import parseConfigSchema from './utils/index.js';
 import { IModuleConfig } from './interfaces/IModuleConfig.js';
 import convict from 'convict';
 import { merge } from 'lodash-es';
-import { GrpcServer } from '@conduitplatform/module-tools';
 import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
-import { fileURLToPath } from 'node:url';
 import { settleThenThrow } from './utils/settleThenThrow.js';
+import type { GrpcHandler } from './utils/gatedHandlers.js';
+import { upsertModuleInState } from './utils/moduleState.js';
 import { createModelsInitializer } from './utils/createModelsInitializer.js';
 
 const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications', 'sms']);
@@ -33,6 +32,7 @@ const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications',
 export default class ConfigManager {
   grpcSdk: ConduitGrpcSdk;
   private readonly serviceDiscovery: ServiceDiscovery;
+  private ready = false;
   private _configStorage: ConfigStorage;
   private adminModule: any;
   private readonly modelsInitializer = createModelsInitializer({
@@ -52,6 +52,8 @@ export default class ConfigManager {
 
   setAdminModule(adminModule: any) {
     this.adminModule = adminModule;
+    // other cores learn module admin routes from the bus; repair a lost message
+    this.serviceDiscovery.onStateSynced(state => adminModule.syncRoutesFromState(state));
   }
 
   getModuleUrlByName(moduleName: string): string | undefined {
@@ -70,29 +72,45 @@ export default class ConfigManager {
     callback(null, { moduleUrl: result });
   }
 
-  async initialize(server: GrpcServer) {
-    const __filename = fileURLToPath(import.meta.url);
-    const __dirname = path.dirname(__filename);
+  /**
+   * Whether core has finished bootstrap and registry recovery. Until then the Config
+   * RPCs answer UNAVAILABLE, which the SDK retries, instead of UNIMPLEMENTED (service
+   * not added yet) or a partial module list.
+   */
+  isReady() {
+    return this.ready;
+  }
 
-    await server.addService(
-      path.resolve(__dirname, './core.proto'),
-      'conduit.core.Config',
-      {
-        get: this.getGrpc.bind(this),
-        getServerConfig: this.getServerConfig.bind(this),
-        getRedisDetails: this.getRedisDetails.bind(this),
-        configure: this.configureModule.bind(this),
-        moduleExists: this.serviceDiscovery.moduleExists.bind(this.serviceDiscovery),
-        registerModule: this.serviceDiscovery.registerModule.bind(this.serviceDiscovery),
-        moduleList: this.serviceDiscovery.moduleList.bind(this.serviceDiscovery),
-        watchModules: this.serviceDiscovery.watchModules.bind(this.serviceDiscovery),
-        moduleHealthProbe: this.serviceDiscovery.moduleHealthProbe.bind(
-          this.serviceDiscovery,
-        ),
-        getModuleUrlByName: this.getModuleUrlByNameGrpc.bind(this.serviceDiscovery),
-        deleteConfig: this.deleteConfigGrpc.bind(this),
-      },
-    );
+  markReady() {
+    this.ready = true;
+  }
+
+  /** Resolves when module recovery is done or its bound has passed. */
+  recovered() {
+    return this.serviceDiscovery.recovered;
+  }
+
+  /** The real Config RPC handlers; GrpcServer serves them through createGatedHandlers. */
+  configHandlers(): Record<string, GrpcHandler> {
+    return {
+      get: this.getGrpc.bind(this),
+      getServerConfig: this.getServerConfig.bind(this),
+      getRedisDetails: this.getRedisDetails.bind(this),
+      configure: this.configureModule.bind(this),
+      moduleExists: this.serviceDiscovery.moduleExists.bind(this.serviceDiscovery),
+      registerModule: this.serviceDiscovery.registerModule.bind(this.serviceDiscovery),
+      moduleList: this.serviceDiscovery.moduleList.bind(this.serviceDiscovery),
+      watchModules: this.serviceDiscovery.watchModules.bind(this.serviceDiscovery),
+      moduleHealthProbe: this.serviceDiscovery.moduleHealthProbe.bind(
+        this.serviceDiscovery,
+      ),
+      getModuleUrlByName: this.getModuleUrlByNameGrpc.bind(this.serviceDiscovery),
+      deleteConfig: this.deleteConfigGrpc.bind(this),
+    };
+  }
+
+  /** The Config service itself is added by GrpcServer, as soon as the port is bound. */
+  async initialize() {
     this.serviceDiscovery.beginMonitors();
   }
 
@@ -331,23 +349,19 @@ export default class ConfigManager {
   }
 
   private updateState(name: string, configSchema: convict.Config<any>) {
+    // The module's registration writes its own state entry without awaiting it, so this
+    // may run first: add the entry instead of failing and losing the schema.
+    const registeredUrl = ServiceRegistry.getInstance().getModule(name)?.address;
     this.grpcSdk
       .state!.modifyState(async (existingState: Indexable) => {
-        const state = existingState ?? {};
-        const module = state.modules.find((module: IModuleConfig) => {
-          return module.name === name;
-        });
-        if (!module) {
-          throw new Error(`Config-manager: ${name} not found in state`);
+        const existing = (existingState?.modules as IModuleConfig[] | undefined)?.find(
+          module => module.name === name,
+        );
+        const url = existing?.url ?? registeredUrl;
+        if (!url) {
+          throw new Error(`Config-manager: ${name} is not registered`);
         }
-        state.modules = [
-          ...state.modules.filter((module: IModuleConfig) => module.name !== name),
-          {
-            ...module,
-            configSchema,
-          },
-        ];
-        return state;
+        return upsertModuleInState(existingState, { name, url, configSchema });
       })
       .then(() => {
         ConduitGrpcSdk.Logger.log(`Config-manager: Updated state for ${name}`);

@@ -5,7 +5,7 @@ export type ConfigBusMessage =
   | { kind: 'invalid'; reason: string }
   | { kind: 'reconcile'; state: ConfigReconcileState }
   | { kind: 'module-health'; name: string; url: string; status: number }
-  | { kind: 'serving-modules-update'; name: string; url: string }
+  | { kind: 'serving-modules-update'; name: string; url: string; status?: number }
   | { kind: 'ignore' };
 
 /**
@@ -46,7 +46,15 @@ export function parseConfigBusMessage(message: string): ConfigBusMessage {
     if (typeof record.name !== 'string' || typeof record.url !== 'string') {
       return { kind: 'invalid', reason: 'serving-modules-update requires name, url' };
     }
-    return { kind: 'serving-modules-update', name: record.name, url: record.url };
+    // status is optional: an older core's message may not carry one
+    return typeof record.status === 'number'
+      ? {
+          kind: 'serving-modules-update',
+          name: record.name,
+          url: record.url,
+          status: record.status,
+        }
+      : { kind: 'serving-modules-update', name: record.name, url: record.url };
   }
   return { kind: 'ignore' };
 }

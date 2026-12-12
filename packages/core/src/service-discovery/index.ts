@@ -17,19 +17,43 @@ import { ServiceMonitor } from './ServiceMonitor.js';
 import { isEmpty } from 'lodash-es';
 import { parseConfigBusMessage } from '../configBus.js';
 import { callerOwnsModule, isValidHealthStatus } from './registrationChecks.js';
+import { retryUntilSuccess } from '../utils/retryUntilSuccess.js';
+import { upsertModuleInState } from '../utils/moduleState.js';
+import { withTimeout } from '../utils/withTimeout.js';
+import { applySyncWrites, reconcileActions } from '../utils/stateReconcile.js';
+import { readMonitorConfig } from '../utils/moduleHealthState.js';
 
 /*
  * - Multi-instance services are not handled individually (LoadBalancer)
  * - Online Services are recovered on startup
- * - Unresponsive services are instantly removed from the list of exposed services
- * - Reconnection to recently removed services is attempted using linear backoff
- * - Services that do not provide a gRPC health check service are considered as healthy
+ * - A service is lowered to not serving after SERVICE_MONITOR_FAILURE_THRESHOLD failed
+ *   checks in a row, and raised again by one SERVING result; registrations and health
+ *   probes never lower a serving service without a confirmation (see ServiceMonitor)
+ * - Unreachable services stay registered as not serving, with their client open, and
+ *   are rechecked with backoff until they are pruned (SERVICE_PRUNE_AFTER_MS)
+ * - A service without a usable health client is never considered serving
  */
+const STATE_TIMEOUT_MS = 5000;
+const RECOVERY_BOUND_MS = 10_000;
+
+function describe(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export class ServiceDiscovery {
   private readonly moduleRegister: EventEmitter;
 
   private readonly _serviceRegistry: ServiceRegistry;
   private readonly _serviceMonitor: ServiceMonitor;
+  private busSubscribed = false;
+  private stateSyncTimer?: NodeJS.Timeout;
+  private stateSyncFailing = false;
+  private readonly stateListeners: ((state: Indexable) => void)[] = [];
+  private resolveRecovered!: () => void;
+  /** Settles when recovery is done or its bound has passed; never rejects. */
+  readonly recovered: Promise<void> = new Promise(resolve => {
+    this.resolveRecovered = resolve;
+  });
 
   constructor(private readonly grpcSdk: ConduitGrpcSdk) {
     this.moduleRegister = new EventEmitter();
@@ -42,20 +66,79 @@ export class ServiceDiscovery {
     return this._serviceRegistry.getModule(name)?.address;
   }
 
+  /**
+   * Starts recovery from the persisted state and, once it is done (or its bound has
+   * passed), the monitor and the state sync. `recovered` settles at that point.
+   */
   beginMonitors() {
-    this.highAvailability().then(() => this._serviceMonitor.beginMonitors());
+    // Subscribe first: a registration published while the state is being read is not lost.
+    this.subscribeToBus();
+    // Running without monitors would leave dead modules marked serving forever, so
+    // a failed state read (e.g. Redis unavailable) is retried instead of skipped.
+    retryUntilSuccess(() => this.recoverFromState(), {
+      onRetry: (attempt, error, delayMs) =>
+        ConduitGrpcSdk.Logger.error(
+          `SD: state recovery failed (attempt ${attempt}, retrying in ${delayMs}ms): ${describe(error)}`,
+        ),
+    })
+      .then(() => {
+        this._serviceMonitor.beginMonitors();
+        this.beginStateSync();
+      })
+      .catch(error => {
+        ConduitGrpcSdk.Logger.error(error as Error);
+      })
+      .finally(() => this.resolveRecovered());
   }
 
-  async highAvailability() {
-    const state = await this.grpcSdk.state?.getState();
-    if (state && !isEmpty(state)) {
-      const parsedState = JSON.parse(state) as { modules: IModuleConfig[] };
-      if (parsedState.modules) {
-        for (const module of parsedState.modules) {
-          await this._recoverModule(module.name, module.url);
-        }
+  /** Module recovery is bounded: whatever is still unchecked is left to the monitor. */
+  private async recoverFromState() {
+    const raw = await withTimeout(
+      'reading state',
+      async () => this.grpcSdk.state?.getState(),
+      STATE_TIMEOUT_MS,
+    );
+    let modules: IModuleConfig[] = [];
+    if (raw && !isEmpty(raw)) {
+      try {
+        const parsed = JSON.parse(raw) as { modules?: IModuleConfig[] };
+        modules = Array.isArray(parsed.modules) ? parsed.modules : [];
+      } catch (error) {
+        // retrying cannot fix it: carry on with an empty registry
+        ConduitGrpcSdk.Logger.error(
+          `SD: persisted state is not valid JSON, not recovering modules: ${describe(error)}`,
+        );
       }
     }
+    // Entries are adopted as "not serving" first, so whatever the bound cuts off is
+    // already in the registry and gets checked by the monitor. An entry registered
+    // (RPC or bus) since this process started is never touched: adopt() skips it, and
+    // a late check result is dropped if the module was re-registered meanwhile.
+    const checks: Promise<unknown>[] = [];
+    for (const module of modules) {
+      if (typeof module?.name !== 'string' || typeof module?.url !== 'string') continue;
+      if (!module.name || !module.url) continue;
+      if (!this._serviceMonitor.adoptModule(module.name, module.url)) continue;
+      ConduitGrpcSdk.Logger.log(`SD: recovering: ${module.name} ${module.url}`);
+      checks.push(this._serviceMonitor.checkModuleNow(module.name).catch(() => {}));
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const bound = new Promise<'bound'>(resolve => {
+      timer = setTimeout(() => resolve('bound'), RECOVERY_BOUND_MS);
+      timer.unref();
+    });
+    const outcome = await Promise.race([Promise.allSettled(checks), bound]);
+    clearTimeout(timer);
+    if (outcome === 'bound') {
+      ConduitGrpcSdk.Logger.warn(
+        `SD: recovery bound (${RECOVERY_BOUND_MS}ms) reached, remaining modules are left to the monitor`,
+      );
+    }
+  }
+
+  private subscribeToBus() {
+    if (this.busSubscribed) return;
+    this.busSubscribed = true;
     this.grpcSdk.bus!.subscribe('config', (message: string) => {
       const parsed = parseConfigBusMessage(message);
       switch (parsed.kind) {
@@ -68,17 +151,22 @@ export class ServiceDiscovery {
           );
           return;
         case 'module-health':
-          this._serviceMonitor.updateModuleHealth(
+          this._serviceMonitor.reportModule(
+            'probe',
             parsed.name,
             parsed.url,
             parsed.status as HealthCheckStatus,
           );
           return;
         case 'serving-modules-update':
-          this._serviceRegistry.updateModule(parsed.name, {
-            address: parsed.url,
-            serving: true,
-          });
+          // another core's registration: its status is a report like a probe's; one
+          // without a status (older core) is only adopted and then checked
+          this._serviceMonitor.reportModule(
+            'probe',
+            parsed.name,
+            parsed.url,
+            parsed.status as HealthCheckStatus | undefined,
+          );
           return;
         case 'reconcile':
         case 'ignore':
@@ -89,6 +177,96 @@ export class ServiceDiscovery {
         }
       }
     });
+  }
+
+  /*
+   * Anti-entropy: bus messages and state writes are optimisations that can be lost
+   * (Redis flush, failover gap, a core that was down). Periodically reconcile this
+   * core's registry with Redis. One run at a time; the next is armed after it ends.
+   */
+  private beginStateSync() {
+    const intervalMs = readMonitorConfig(process.env).stateSyncIntervalMs;
+    if (intervalMs <= 0 || this.stateSyncTimer) return;
+    const arm = () => {
+      this.stateSyncTimer = setTimeout(() => {
+        this.syncState()
+          .then(() => {
+            if (this.stateSyncFailing) {
+              ConduitGrpcSdk.Logger.info('SD: state sync recovered');
+              this.stateSyncFailing = false;
+            }
+          })
+          .catch(error => {
+            // once per outage, not every interval
+            if (!this.stateSyncFailing) {
+              this.stateSyncFailing = true;
+              ConduitGrpcSdk.Logger.error(`SD: state sync failed: ${describe(error)}`);
+            }
+          })
+          .finally(arm);
+      }, intervalMs);
+      this.stateSyncTimer.unref();
+    };
+    arm();
+  }
+
+  /** Called with the parsed Redis state after every successful sync. */
+  onStateSynced(listener: (state: Indexable) => void) {
+    this.stateListeners.push(listener);
+  }
+
+  async syncState() {
+    const raw = await withTimeout(
+      'reading state',
+      async () => this.grpcSdk.state!.getState(),
+      STATE_TIMEOUT_MS,
+    );
+    let state: Indexable = {};
+    if (raw && !isEmpty(raw)) {
+      try {
+        state = JSON.parse(raw);
+      } catch (error) {
+        throw new Error(`persisted state is not valid JSON: ${describe(error)}`);
+      }
+    }
+    const actions = reconcileActions({
+      registry: this._serviceRegistry
+        .getModuleDetailsList()
+        .map(m => ({ name: m.moduleName, address: m.url, serving: m.serving })),
+      redis: Array.isArray(state.modules) ? state.modules : [],
+      recentlyReported: this._serviceMonitor.takeRecentReports(),
+    });
+    for (const action of actions) {
+      if (action.type === 'adopt') {
+        if (this._serviceMonitor.adoptModule(action.name, action.url)) {
+          ConduitGrpcSdk.Logger.info(`SD: sync adopted ${action.name} ${action.url}`);
+        }
+      } else if (action.type === 'adopt-address') {
+        ConduitGrpcSdk.Logger.info(`SD: sync moved ${action.name} to ${action.url}`);
+        this._serviceMonitor.moveModule(action.name, action.url);
+      }
+    }
+    const writes = actions.filter(a => a.type === 'write' || a.type === 'write-address');
+    if (writes.length > 0) {
+      await withTimeout(
+        'writing state',
+        () =>
+          this.grpcSdk.state!.modifyState(async existing =>
+            applySyncWrites(existing, writes),
+          ),
+        STATE_TIMEOUT_MS * 2,
+      );
+      ConduitGrpcSdk.Logger.info(
+        `SD: sync repaired state for ${writes.map(w => w.name).join(', ')}`,
+      );
+    }
+    for (const listener of this.stateListeners) {
+      try {
+        listener(state);
+      } catch (error) {
+        ConduitGrpcSdk.Logger.error(`SD: state listener failed: ${describe(error)}`);
+      }
+    }
   }
 
   /*
@@ -104,10 +282,17 @@ export class ServiceDiscovery {
       callback(grpcCallbackError(errors.INVALID_MODULE_HEALTH_STATUS));
       return;
     }
+    if (!this._serviceRegistry.getModule(call.request.moduleName)) {
+      // "I do not know you": the SDK answers by registering again. Creating an entry
+      // from a probe would give a module with no verified address or client.
+      callback(grpcCallbackError(errors.MODULE_NOT_REGISTERED));
+      return;
+    }
     ConduitGrpcSdk.Logger.log(
       `SD: received: ${call.request.moduleName} ${call.request.url} ${call.request.status}`,
     );
-    this._serviceMonitor.updateModuleHealth(
+    this._serviceMonitor.reportModule(
+      'probe',
       call.request.moduleName,
       call.request.url,
       call.request.status as HealthCheckStatus,
@@ -144,37 +329,6 @@ export class ServiceDiscovery {
     call.on('error', detach);
   }
 
-  async _recoverModule(moduleName: string, moduleUrl: string) {
-    let healthStatus: HealthCheckStatus = HealthCheckStatus.NOT_SERVING;
-
-    try {
-      const rawStatus = await this.grpcSdk.isModuleUp(moduleName, moduleUrl);
-      healthStatus = rawStatus as unknown as HealthCheckStatus;
-    } catch {
-      ConduitGrpcSdk.Logger.warn(
-        `SD: health check failed during recovery for ${moduleName} ${moduleUrl}, registering as NOT_SERVING`,
-      );
-    }
-
-    if (!this.grpcSdk.getModule(moduleName)) {
-      this.grpcSdk.createModuleClient(moduleName, moduleUrl);
-    }
-
-    ConduitGrpcSdk.Logger.log(
-      `SD: registering: ${moduleName} ${moduleUrl} ${healthStatus}`,
-    );
-    this._serviceRegistry.updateModule(moduleName, {
-      address: moduleUrl,
-      serving: healthStatus === HealthCheckStatus.SERVING,
-    });
-
-    if (!this.grpcSdk.isAvailable(moduleName)) {
-      this.grpcSdk.createModuleClient(moduleName, moduleUrl);
-    }
-
-    this._serviceMonitor.updateModuleHealth(moduleName, moduleUrl, healthStatus);
-  }
-
   async _registerModule(
     moduleName: string,
     moduleUrl: string,
@@ -186,16 +340,7 @@ export class ServiceDiscovery {
     ConduitGrpcSdk.Logger.log(
       `SD: registering: ${moduleName} ${moduleUrl} ${healthStatus}`,
     );
-    this._serviceRegistry.updateModule(moduleName, {
-      address: moduleUrl,
-      serving: healthStatus === HealthCheckStatus.SERVING,
-    });
-
-    if (!this.grpcSdk.isAvailable(moduleName)) {
-      this.grpcSdk.createModuleClient(moduleName, moduleUrl);
-    }
-
-    this._serviceMonitor.updateModuleHealth(moduleName, moduleUrl, healthStatus!);
+    this._serviceMonitor.reportModule('register', moduleName, moduleUrl, healthStatus);
   }
 
   async registerModule(call: any, callback: GrpcResponse<{ result: boolean }>) {
@@ -253,28 +398,15 @@ export class ServiceDiscovery {
 
   private updateState(name: string, url: string) {
     this.grpcSdk
-      .state!.modifyState(async (existingState: Indexable) => {
-        const state = existingState ?? {};
-        if (!state.modules) state.modules = [];
-        const module = state.modules.find((module: IModuleConfig) => {
-          return module.url === url;
-        });
-
-        state.modules = [
-          ...state.modules.filter((module: IModuleConfig) => module.name !== name),
-          {
-            ...module, //persist the module config schema
-            name,
-            url,
-          },
-        ];
-        return state;
-      })
+      .state!.modifyState(async (existingState: Indexable) =>
+        upsertModuleInState(existingState, { name, url }),
+      )
       .then(() => {
         ConduitGrpcSdk.Logger.log(`SD: Updated state for ${name} ${url}`);
       })
-      .catch(() => {
+      .catch(error => {
         ConduitGrpcSdk.Logger.error(`SD: Failed to update state ${name} ${url}`);
+        ConduitGrpcSdk.Logger.error(error as Error);
       });
   }
 }

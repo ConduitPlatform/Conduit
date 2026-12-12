@@ -5,12 +5,17 @@ import { ServiceDiscovery } from '../service-discovery/index.js';
 import { clearInterval } from 'timers';
 import { ServiceRegistry } from '../service-discovery/ServiceRegistry.js';
 import { parseConfigBusMessage } from '../configBus.js';
+import { isRemoteReconcileStale } from '../utils/reconcileFlag.js';
 
 export type ConfigVersionMeta = { version: number; explicit: boolean };
 
 export class ConfigStorage {
   toBeReconciled: string[] = [];
   reconciling: boolean = false;
+  // this core is running the reconcile itself (its own bus echo is not a remote one)
+  private localReconciling = false;
+  private remoteReconcilingSince?: number;
+  private warnedStaleReconcile = false;
   private reconcileInterval?: NodeJS.Timeout;
   private resolveDbSync!: () => void;
   /**
@@ -86,6 +91,10 @@ export class ConfigStorage {
       switch (parsed.kind) {
         case 'reconcile':
           this.reconciling = parsed.state === 'reconciling';
+          if (!this.localReconciling) {
+            this.remoteReconcilingSince = this.reconciling ? Date.now() : undefined;
+            if (!this.reconciling) this.warnedStaleReconcile = false;
+          }
           return;
         case 'module-health':
         case 'serving-modules-update':
@@ -103,6 +112,8 @@ export class ConfigStorage {
 
   changeState(reconciling: boolean) {
     this.reconciling = reconciling;
+    this.localReconciling = reconciling;
+    this.remoteReconcilingSince = undefined;
     this.grpcSdk.bus!.publish('config', reconciling ? 'reconciling' : 'reconcile-done');
   }
 
@@ -258,6 +269,24 @@ export class ConfigStorage {
 
   async waitForReconcile() {
     while (this.reconciling) {
+      if (
+        isRemoteReconcileStale({
+          localReconciling: this.localReconciling,
+          remoteSince: this.remoteReconcilingSince,
+          now: Date.now(),
+        })
+      ) {
+        // the matching reconcile-done was lost: do not block config access forever
+        if (!this.warnedStaleReconcile) {
+          this.warnedStaleReconcile = true;
+          ConduitGrpcSdk.Logger.warn(
+            'Ignoring a remote reconcile that has not finished for over 15s',
+          );
+        }
+        this.reconciling = false;
+        this.remoteReconcilingSince = undefined;
+        break;
+      }
       await new Promise(resolve => {
         setTimeout(resolve, 200);
       });
