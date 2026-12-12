@@ -25,6 +25,17 @@ describe('CoreInstanceTokens', () => {
     assert.equal(t.replayNeeded(''), true);
   });
 
+  it('an older core (no id) is not replayed to after a quiet recycle, a new one always', () => {
+    const t = new CoreInstanceTokens();
+    assert.equal(t.replayNeeded('', true), false);
+    assert.equal(t.replayNeeded(undefined, true), false);
+    assert.equal(t.replayNeeded('', false), true);
+    // with an id the quiet recycle is irrelevant: the id decides alone
+    t.record('a');
+    assert.equal(t.replayNeeded('b', true), true);
+    assert.equal(t.replayNeeded('a', true), false);
+  });
+
   it('is bounded: the oldest ids are forgotten', () => {
     const t = new CoreInstanceTokens(3);
     for (const id of ['a', 'b', 'c', 'd']) t.record(id);

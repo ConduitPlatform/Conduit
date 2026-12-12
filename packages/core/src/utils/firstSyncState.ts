@@ -15,6 +15,9 @@ import { shouldWaitForDbSync } from './dbSyncWait.js';
 export function createFirstSyncState() {
   let done = false;
   const provisional = new Set<string>();
+  // seeded after the first sync, when the database could not tell the version of what is
+  // written: reconcile adopts a newer database document instead of overwriting it
+  const unverified = new Set<string>();
   return {
     get firstSyncDone() {
       return done;
@@ -26,6 +29,22 @@ export function createFirstSyncState() {
     /** The config was seeded from defaults; the database copy, if any, wins in the sync. */
     markProvisional(name: string) {
       if (!done) provisional.add(name);
+      else unverified.add(name);
+    },
+    isUnverified(name: string) {
+      return unverified.has(name);
+    },
+    /** Reconcile dealt with the write. */
+    clearUnverified(name: string) {
+      unverified.delete(name);
+    },
+    /**
+     * An admin (or an override) wrote this config on purpose: neither the first sync nor
+     * a reconcile may adopt the database copy over it.
+     */
+    markExplicit(name: string) {
+      provisional.delete(name);
+      unverified.delete(name);
     },
     /** The names provisional now; pass them to `settle` when the sync used them. */
     snapshot(): ReadonlySet<string> {

@@ -43,6 +43,11 @@ const TRANSIENT_CODES = new Set<number>([
 export type CoreStatusDetail = { quiet: boolean; onSlow: () => void };
 
 /** Emitted on the module watcher each time core accepted a repeated registration. */
+// An older core (it sends no instance id) cannot tell a recycled connection from a
+// restart. A re-registration this soon after an expected stream recycle is taken as the
+// former: a restarting core needs longer, and recovers what it knew from Redis.
+const QUIET_RECYCLE_WINDOW_MS = 10_000;
+
 export const RE_REGISTERED_EVENT = 'module-re-registered';
 
 export type ReRegisteredInfo = {
@@ -74,6 +79,8 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
   private shuttingDown = false;
   // the last stream ended in an expected recycle and has not been replaced yet
   private recycled = false;
+  // when the last stream ended in an expected recycle (see QUIET_RECYCLE_WINDOW_MS)
+  private lastQuietRecycleAt = Number.NEGATIVE_INFINITY;
   private newRegistrationBackoff = () => new Backoff(250, 5000);
 
   constructor(
@@ -245,7 +252,10 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
         healthStatus,
       });
       this.coreLive = true;
-      return { replayNeeded: this.coreInstances.replayNeeded(res?.coreInstanceId) };
+      const quietRecycle = Date.now() - this.lastQuietRecycleAt < QUIET_RECYCLE_WINDOW_MS;
+      return {
+        replayNeeded: this.coreInstances.replayNeeded(res?.coreInstanceId, quietRecycle),
+      };
     } catch (err) {
       if (isPermanentRegistrationError(err)) {
         getLogger().error(
@@ -366,6 +376,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
       // servers close connections periodically (max connection age): expected
       getLogger().info(`Stream to core recycled, reconnecting (${reason})`);
       this.recycled = true;
+      this.lastQuietRecycleAt = Date.now();
       detail = {
         quiet: true,
         onSlow: () => {

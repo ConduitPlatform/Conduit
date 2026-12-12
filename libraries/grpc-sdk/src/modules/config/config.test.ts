@@ -166,6 +166,27 @@ describe('Config re-registered event', () => {
     config.closeConnection();
   });
 
+  it('suppresses the replay after a quiet recycle only for an older core (no id)', async () => {
+    const { config, fake } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    const seen: boolean[] = [];
+    config
+      .getModuleWatcher()
+      .on(RE_REGISTERED_EVENT, (info: { replayNeeded: boolean }) =>
+        seen.push(info.replayNeeded),
+      );
+    (config as any).lastQuietRecycleAt = Date.now();
+    fake.coreInstanceId = '';
+    await config.reRegister(); // older core, just recycled: the same process
+    fake.coreInstanceId = 'core-9';
+    await config.reRegister(); // a new id replays whatever the recycle says
+    (config as any).lastQuietRecycleAt = Date.now() - 60_000;
+    fake.coreInstanceId = '';
+    await config.reRegister(); // older core, long after the recycle: replay
+    assert.deepEqual(seen, [false, true, true]);
+    config.closeConnection();
+  });
+
   it('is emitted once a background retry succeeded, not for the failures', async () => {
     const { config, fake } = createConfig();
     await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);

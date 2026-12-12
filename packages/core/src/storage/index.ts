@@ -16,6 +16,7 @@ import {
   createLastKnownConfigs,
   decideReconcileWrite,
   parseVersionKey,
+  isClusterClient,
   readConfigWithVersion,
   RAISE_VERSION_SCRIPT,
   runConfigRepair,
@@ -50,9 +51,6 @@ export class ConfigStorage {
   private dbSyncDeadline?: NodeJS.Timeout;
   // the wait for the first sync timed out: the database did not become usable in time
   private dbSyncDeadlinePassed = false;
-  // configs written while the first sync was done but the database could not tell their
-  // version (key lost, database unavailable): the database document wins in reconcile
-  private readonly unverifiedWrites = new Set<string>();
   // names seeded with module defaults before the first database sync (the database
   // copy wins over them, see markProvisional), and whether that sync really ran
   private readonly firstSyncState = createFirstSyncState();
@@ -375,7 +373,7 @@ export class ConfigStorage {
           name: moduleName,
         });
         const decision = decideReconcileWrite({
-          provisional: this.unverifiedWrites.has(moduleName),
+          provisional: this.firstSyncState.isUnverified(moduleName),
           version,
           dbVersion: moduleConfig ? (moduleConfig.version ?? 0) : undefined,
         });
@@ -393,7 +391,7 @@ export class ConfigStorage {
             version,
           });
         }
-        this.unverifiedWrites.delete(moduleName);
+        this.firstSyncState.clearUnverified(moduleName);
       });
     });
     Promise.all(promises)
@@ -559,9 +557,11 @@ export class ConfigStorage {
       readRedis: name =>
         readConfigWithVersion(
           {
-            mget: this.repairClient
-              ? (...keys) => this.repairClient!.mget(...keys)
-              : undefined,
+            // CROSSSLOT on Redis Cluster: the two keys live in different slots
+            mget:
+              this.repairClient && !isClusterClient(this.repairClient)
+                ? (...keys) => this.repairClient!.mget(...keys)
+                : undefined,
             getKey: key => state.getKey(key),
           },
           `moduleConfigs.${name}`,
@@ -710,7 +710,7 @@ export class ConfigStorage {
     this.firstSyncState.markProvisional(moduleName);
     // after the first sync the version of what is written next cannot be told from the
     // database when it is unavailable: reconcile must not overwrite a newer document
-    if (this.firstSyncState.firstSyncDone) this.unverifiedWrites.add(moduleName);
+    // (the first sync state keeps that mark)
   }
 
   async setConfigAtVersion(
@@ -727,7 +727,16 @@ export class ConfigStorage {
     this.lastKnown.remember(moduleName, config, version);
   }
 
-  async setConfig(moduleName: string, config: string, waitReconcile: boolean = true) {
+  /**
+   * `explicit`: an admin or override write. It is the newest word, so the database copy
+   * must not be adopted over it by the first sync or a reconcile.
+   */
+  async setConfig(
+    moduleName: string,
+    config: string,
+    waitReconcile: boolean = true,
+    explicit: boolean = false,
+  ) {
     if (waitReconcile) {
       await this.waitForReconcile();
     }
@@ -749,6 +758,7 @@ export class ConfigStorage {
     await this.grpcSdk.state!.setKey(`moduleConfigs.${moduleName}`, config);
     await this.grpcSdk.state!.setKey(this.versionKey(moduleName), String(newVersion));
     this.lastKnown.remember(moduleName, config, newVersion);
+    if (explicit) this.firstSyncState.markExplicit(moduleName);
     if (!this.toBeReconciled.includes(moduleName) && waitReconcile) {
       this.toBeReconciled.push(moduleName);
     }

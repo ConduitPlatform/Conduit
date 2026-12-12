@@ -17,9 +17,16 @@ export class CoreInstanceTokens {
     this.touch(token);
   }
 
-  /** @returns whether the module has to announce its config schema and routes again */
-  replayNeeded(token: string | undefined | null): boolean {
-    if (!token) return true;
+  /**
+   * @param quietRecycle the connection to core came back right after the module-list
+   *   stream ended in an expected recycle (server max connection age). Only an older
+   *   core, one that sends no id, is judged by that: it cannot tell us whether it is the
+   *   same process, and replaying after every recycle (minutes apart, all replicas)
+   *   would be a constant load. With an id the id alone decides.
+   * @returns whether the module has to announce its config schema and routes again
+   */
+  replayNeeded(token: string | undefined | null, quietRecycle = false): boolean {
+    if (!token) return !quietRecycle;
     const known = this.seen.includes(token);
     this.touch(token);
     return !known;

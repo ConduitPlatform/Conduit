@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   createLastKnownConfigs,
   decideReconcileWrite,
+  isClusterClient,
   readConfigWithVersion,
   parseVersionKey,
   pickRepairSource,
@@ -536,6 +537,15 @@ describe('readConfigWithVersion', () => {
       await readConfigWithVersion({ getKey: async key => store[key] ?? null }, 'c', 'v'),
       { config: 'x', version: '2' },
     );
+  });
+});
+
+describe('isClusterClient', () => {
+  it('recognises the ioredis Cluster marker only', () => {
+    assert.equal(isClusterClient({ isCluster: true }), true);
+    assert.equal(isClusterClient({ isCluster: false }), false);
+    assert.equal(isClusterClient({}), false);
+    assert.equal(isClusterClient(undefined), false);
   });
 });
 

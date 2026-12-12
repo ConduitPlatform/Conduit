@@ -257,10 +257,18 @@ export async function runConfigRepair(deps: ConfigRepairDeps): Promise<string[]>
   return repaired;
 }
 
+/** ioredis marks its Cluster client with `isCluster`; a plain or Sentinel client has none. */
+export function isClusterClient(client: unknown): boolean {
+  return !!client && (client as { isCluster?: unknown }).isCluster === true;
+}
+
 /**
  * The config and its version key in one round trip (MGET), so the content is never
  * paired with a version written by someone else in between. Without a dedicated client
- * the two keys are read separately.
+ * the two keys are read separately, which is also what Redis Cluster needs: the two
+ * keys hash to different slots (CROSSSLOT). There a write landing between the two reads
+ * can pair a config with a newer version; repair then only sees a version that is too
+ * high, which it tolerates (it never lowers anything and rereads on the next run).
  */
 export async function readConfigWithVersion(
   deps: {

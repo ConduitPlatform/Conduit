@@ -33,6 +33,27 @@ describe('createFirstSyncState', () => {
     assert.deepEqual([...state.snapshot()], ['b']);
   });
 
+  it('keeps writes seeded after the first sync unverified until reconcile dealt with them', () => {
+    const state = createFirstSyncState();
+    state.completeFirstSync();
+    state.markProvisional('chat');
+    assert.equal(state.isUnverified('chat'), true);
+    assert.equal(state.snapshot().size, 0);
+    state.clearUnverified('chat');
+    assert.equal(state.isUnverified('chat'), false);
+  });
+
+  it('an explicit write clears both marks, so no database copy is adopted over it', () => {
+    const state = createFirstSyncState();
+    state.markProvisional('a');
+    state.markExplicit('a');
+    assert.equal(state.snapshot().size, 0);
+    state.completeFirstSync();
+    state.markProvisional('b');
+    state.markExplicit('b');
+    assert.equal(state.isUnverified('b'), false);
+  });
+
   it('gates repair on the first sync only when a database is registered', () => {
     const state = createFirstSyncState();
     assert.equal(state.repairAllowed(false), true);

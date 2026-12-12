@@ -19,7 +19,10 @@ import { ConfigStorage } from './storage/index.js';
 import parseConfigSchema from './utils/index.js';
 import { IModuleConfig } from './interfaces/IModuleConfig.js';
 import convict from 'convict';
-import { mergeWithStoredConfig } from './utils/configMerge.js';
+import {
+  mergeWithStoredConfig,
+  needsConfigRouteRegistration,
+} from './utils/configMerge.js';
 import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
 import { settleThenThrow } from './utils/settleThenThrow.js';
@@ -43,6 +46,8 @@ export default class ConfigManager {
   // (which the config routes are recovered from) after Redis lost it
   private readonly configSchemas = new Map<string, convict.Config<unknown>>();
   private readonly schemaRepairs = new Set<string>();
+  // modules whose config routes were registered with the admin module
+  private readonly configRoutesRegistered = new Set<string>();
   private readonly modelsInitializer = createModelsInitializer({
     register: () => this.registerModels(),
     sync: () => this._configStorage.onDatabaseAvailable(),
@@ -284,9 +289,18 @@ export default class ConfigManager {
     return this._configStorage.getConfigForRequest(moduleName);
   }
 
-  async set(moduleName: string, moduleConfig: any) {
+  /**
+   * `seed`: the write stores defaults the module runs with (see markProvisional); every
+   * other write is an admin, import or override write that no database copy may replace.
+   */
+  async set(moduleName: string, moduleConfig: any, seed = false) {
     try {
-      await this._configStorage.setConfig(moduleName, JSON.stringify(moduleConfig));
+      await this._configStorage.setConfig(
+        moduleName,
+        JSON.stringify(moduleConfig),
+        true,
+        !seed,
+      );
       if (moduleName === 'admin') {
         this.grpcSdk.bus!.publish('admin:config:update', JSON.stringify(moduleConfig));
         // Note: Admin module will handle config updates through its own subscription
@@ -325,6 +339,7 @@ export default class ConfigManager {
     const moduleName = call.metadata!.get('module-name')![0] as string;
     try {
       let config = JSON.parse(call.request.config);
+      let configChanged = true;
       const configSchema = JSON.parse(call.request.schema);
       parseConfigSchema(configSchema);
       await this._configStorage.waitForDbSync();
@@ -333,26 +348,41 @@ export default class ConfigManager {
       } else {
         let existingConfig = await this.get(moduleName);
         existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
-        if (
-          !existingConfig &&
-          (await this._configStorage.restoreMissingConfig(moduleName))
-        ) {
-          // Redis lost the key: core's last known or the database copy is back (and
-          // announced) and wins over what the module runs with
+        if (!existingConfig) {
+          // Redis lost the key: core's last known or the database copy comes back (and
+          // is announced) and wins over what the module runs with. Read again whatever
+          // the answer was: the periodic repair or another configure may have restored
+          // it meanwhile, and the module's live config must not overwrite that.
+          await this._configStorage.restoreMissingConfig(moduleName);
           existingConfig = await this.get(moduleName);
         }
         if (!existingConfig) {
           // the database may just not be registered yet: its copy must win later
           this._configStorage.markProvisional(moduleName);
-          await this.set(moduleName, config);
+          await this.set(moduleName, config, true);
         }
-        config = await this.addFieldsToModule(moduleName, config);
+        ({ merged: config, changed: configChanged } = await this.mergeIntoStoredConfig(
+          moduleName,
+          config,
+        ));
       }
-      // every call, not only the first: a repeated configure (module re-registering after
-      // Redis lost its state) re-creates the module's config routes and state entry
+      // a repeated configure (module re-registering after Redis lost its state)
+      // re-creates the module's config routes and state entry, unless nothing changed
+      const reregister = needsConfigRouteRegistration({
+        override: !!call.request.override,
+        configChanged,
+        routesRegistered: this.configRoutesRegistered.has(moduleName),
+        previousSchema: this.configSchemas.get(moduleName),
+        schema: configSchema,
+      });
       this.configSchemas.set(moduleName, configSchema);
-      this.registerConfigRoutes(moduleName, configSchema);
-      this.updateState(moduleName, configSchema).catch(() => {});
+      if (reregister) {
+        this.registerConfigRoutes(moduleName, configSchema);
+        this.updateState(moduleName, configSchema).catch(() => {});
+      } else {
+        // the state entry may still be missing (Redis lost it): put it back, only then
+        this.updateState(moduleName, configSchema, true).catch(() => {});
+      }
       return callback(null, { result: JSON.stringify(config) });
     } catch (e) {
       return callback(grpcCallbackError(e, errors.CONFIG_UPDATE_FAILED));
@@ -364,7 +394,7 @@ export default class ConfigManager {
     existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
     if (!existingConfig) {
       this._configStorage.markProvisional(moduleName);
-      await this.set(moduleName, config);
+      await this.set(moduleName, config, true);
     }
     parseConfigSchema(schema);
     this.registerConfigRoutes(moduleName, schema);
@@ -372,6 +402,10 @@ export default class ConfigManager {
   }
 
   async addFieldsToModule(moduleName: string, moduleConfig: any) {
+    return (await this.mergeIntoStoredConfig(moduleName, moduleConfig)).merged;
+  }
+
+  private async mergeIntoStoredConfig(moduleName: string, moduleConfig: any) {
     const existingConfig = await this._configStorage.getConfig(moduleName);
     const { merged, changed } = mergeWithStoredConfig(moduleConfig, existingConfig);
     // modules replay `configure` after every core rollout: an unchanged config is not
@@ -379,7 +413,7 @@ export default class ConfigManager {
     if (changed) {
       await this._configStorage.setConfig(moduleName, JSON.stringify(merged));
     }
-    return merged;
+    return { merged, changed };
   }
 
   async isModuleUp(moduleName: string) {
@@ -435,6 +469,7 @@ export default class ConfigManager {
   ) {
     if (this.adminModule) {
       this.adminModule.registerConfigRoutes(moduleName, configSchema);
+      this.configRoutesRegistered.add(moduleName);
     }
   }
 
