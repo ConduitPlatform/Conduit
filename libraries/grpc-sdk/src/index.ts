@@ -657,6 +657,12 @@ class ConduitGrpcSdk {
   createModuleClient(moduleName: string, moduleUrl: string) {
     moduleUrl = this.resolveModuleUrl(moduleUrl);
     if (this._modules[moduleName]) {
+      if (this._modules[moduleName].closed) {
+        // the connection was closed (e.g. service monitor gave up reviving it);
+        // reopen it, pointing at the (possibly new) address
+        ConduitGrpcSdk.Logger.info(`Reopening gRPC client for ${moduleName}`);
+        this._modules[moduleName].openConnection(moduleUrl);
+      }
       if (moduleName === 'communications') {
         this.createCommunicationsLegacyClients(moduleUrl);
       }

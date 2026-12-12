@@ -8,6 +8,8 @@
     "types": ["node"]
   },
   "include": [
+    "src/classes/ConduitModule.ts",
+    "src/classes/ConduitModule.test.ts",
     "src/utilities/RedisManager.ts",
     "src/utilities/RedisManager.test.ts",
     "src/utilities/EventBus.ts",
