@@ -65,6 +65,7 @@ import { adminSocketNamespace } from './realtime/namespace.js';
 import {
   adminRouteFromBusMessage,
   adminRoutesFromState,
+  adminRoutesToAdd,
   upsertAdminRoute,
 } from './adminRouteRecovery.js';
 
@@ -451,32 +452,33 @@ export default class AdminModule {
 
   /**
    * Anti-entropy for admin routes: the `admin` bus message that carries a module's
-   * routes to the other cores can be lost. Applies the routes stored in Redis when they
-   * changed since the last sync. Applying is idempotent (it is what a bus message does)
-   * and only ever adds or replaces: missing or empty state never removes routes of
-   * modules that are serving.
+   * routes to the other cores can be lost. Adds the routes stored in Redis for modules
+   * and urls this core has none of, when the stored routes changed since the last
+   * fully applied sync. It only adds: it never replaces, moves or removes anything
+   * (see adminRoutesToAdd).
    */
   syncRoutesFromState(state: unknown) {
     const stored = (state as { routes?: unknown } | undefined)?.routes;
     if (!Array.isArray(stored) || stored.length === 0) return;
     const serialized = JSON.stringify(stored);
     if (serialized === this.lastStateRoutes) return;
-    for (const entry of adminRoutesFromState<RegisterAdminRouteRequest_PathDefinition>(
+    let applied = true;
+    for (const entry of adminRoutesToAdd<RegisterAdminRouteRequest_PathDefinition>(
       state,
+      {
+        hasUrl: url => this._grpcRoutes[url] !== undefined,
+        hasModule: moduleName => this._moduleUrls.has(moduleName),
+      },
     )) {
-      if (
-        JSON.stringify(this._grpcRoutes[entry.url]) === JSON.stringify(entry.routes) &&
-        (!entry.moduleName || this._moduleUrls.get(entry.moduleName) === entry.url)
-      ) {
-        continue;
-      }
       try {
         this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName);
       } catch (err) {
+        applied = false;
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
-    this.lastStateRoutes = serialized;
+    // a failed entry is retried by the next sync
+    if (applied) this.lastStateRoutes = serialized;
   }
 
   private async highAvailability() {

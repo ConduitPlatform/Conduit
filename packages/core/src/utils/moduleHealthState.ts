@@ -15,16 +15,25 @@ export type MonitorConfig = {
   recheckRetries: number;
   /** Upper bound of the delay between checks of a module that is down. */
   recheckMaxMs: number;
-  /** A module not seen serving for this long is pruned. 0 disables pruning. */
+  /** A module that has not answered a health check, registered or reported for this long is pruned. 0 disables pruning. */
   pruneAfterMs: number;
   /** Time between reconciliations of the registry with Redis state. 0 disables. */
   stateSyncIntervalMs: number;
-  /** DEBUG__DISABLE_SERVICE_REMOVAL: modules are never lowered or pruned. */
+  /** DEBUG__DISABLE_SERVICE_REMOVAL: modules are never lowered or pruned (checks still run). */
   disableRemoval: boolean;
 };
 
 export const CONFIRMATION_DELAY_MS = 250;
 export const CONFIRMATION_DEADLINE_MS = 1000;
+/** Added to a check's own deadline before the tracker stops waiting for the check. */
+export const CHECK_GUARD_MARGIN_MS = 250;
+
+/**
+ * What one health check found. A module that answers NOT_SERVING (e.g. deactivated by
+ * its config) is alive and must stay reachable for core's `setConfig` calls; only a
+ * module that does not answer at all is a candidate for removal.
+ */
+export type CheckOutcome = 'serving' | 'not-serving' | 'no-answer';
 
 type Env = Record<string, string | undefined>;
 
@@ -74,17 +83,6 @@ export function applyCheckResult(
   };
 }
 
-/** Outcome of a confirmation in which every quick check failed. */
-export function applyConfirmedDown(
-  prev: ServingState,
-  threshold: number,
-): { next: ServingState; transition: Transition } {
-  return {
-    next: { serving: false, failures: Math.max(prev.failures, threshold) },
-    transition: prev.serving ? 'down' : null,
-  };
-}
-
 export type ReportDecision = 'raise' | 'confirm' | 'record-not-serving';
 
 /**
@@ -102,25 +100,28 @@ export function decideReport(
 
 /**
  * Runs up to `attempts` quick checks, stopping at the first SERVING.
- * @returns true when every check was non-serving (the module may be lowered)
+ * @returns `allDown` when every check was non-serving (the module may be lowered);
+ * `answered` when at least one check got an answer, SERVING or not (the module is alive)
  */
 export async function confirmNotServing(options: {
   attempts: number;
   delayMs: number;
-  check: () => Promise<boolean>;
+  check: () => Promise<CheckOutcome>;
   sleep: (ms: number) => Promise<void>;
-}): Promise<boolean> {
+}): Promise<{ allDown: boolean; answered: boolean }> {
+  let answered = false;
   for (let attempt = 0; attempt < options.attempts; attempt++) {
     if (attempt > 0) await options.sleep(options.delayMs);
-    let serving = false;
+    let outcome: CheckOutcome = 'no-answer';
     try {
-      serving = await options.check();
+      outcome = await options.check();
     } catch {
       // a failed check is a non-serving result
     }
-    if (serving) return false;
+    if (outcome !== 'no-answer') answered = true;
+    if (outcome === 'serving') return { allDown: false, answered };
   }
-  return true;
+  return { allDown: true, answered };
 }
 
 /**
@@ -140,15 +141,16 @@ export function recheckDelayMs(
   return Math.min(config.recheckInitMs * 2 ** doublings, config.recheckMaxMs);
 }
 
+/** Only a module that gave no sign of life for the whole period is pruned. */
 export function shouldPrune(options: {
   serving: boolean;
-  lastSeenServing: number;
+  lastSeenAlive: number;
   now: number;
   pruneAfterMs: number;
 }) {
   return (
     options.pruneAfterMs > 0 &&
     !options.serving &&
-    options.now - options.lastSeenServing >= options.pruneAfterMs
+    options.now - options.lastSeenAlive >= options.pruneAfterMs
   );
 }

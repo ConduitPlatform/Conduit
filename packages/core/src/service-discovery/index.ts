@@ -20,21 +20,27 @@ import { callerOwnsModule, isValidHealthStatus } from './registrationChecks.js';
 import { retryUntilSuccess } from '../utils/retryUntilSuccess.js';
 import { upsertModuleInState } from '../utils/moduleState.js';
 import { withTimeout } from '../utils/withTimeout.js';
+import { subscribeBounded } from '../utils/boundedSubscribe.js';
 import { applySyncWrites, reconcileActions } from '../utils/stateReconcile.js';
 import { readMonitorConfig } from '../utils/moduleHealthState.js';
 
 /*
  * - Multi-instance services are not handled individually (LoadBalancer)
  * - Online Services are recovered on startup
- * - A service is lowered to not serving after SERVICE_MONITOR_FAILURE_THRESHOLD failed
- *   checks in a row, and raised again by one SERVING result; registrations and health
- *   probes never lower a serving service without a confirmation (see ServiceMonitor)
+ * - A service is lowered to not serving after SERVICE_MONITOR_FAILURE_THRESHOLD ticks in
+ *   a row whose (confirmed) check failed, and raised again by one SERVING result;
+ *   registrations and health probes never lower a serving service without a confirmation
+ *   (see ModuleHealthTracker), and a probe never moves a known service
  * - Unreachable services stay registered as not serving, with their client open, and
- *   are rechecked with backoff until they are pruned (SERVICE_PRUNE_AFTER_MS)
+ *   are rechecked with backoff until they are pruned (SERVICE_PRUNE_AFTER_MS of silence).
+ *   A service that answers NOT_SERVING is alive: never pruned, never backed off
  * - A service without a usable health client is never considered serving
  */
 const STATE_TIMEOUT_MS = 5000;
 const RECOVERY_BOUND_MS = 10_000;
+const BUS_SUBSCRIBE_TIMEOUT_MS = 5000;
+// readiness must not lag long behind Redis coming back
+const RECOVERY_MAX_RETRY_DELAY_MS = 5000;
 
 function describe(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -71,11 +77,10 @@ export class ServiceDiscovery {
    * passed), the monitor and the state sync. `recovered` settles at that point.
    */
   beginMonitors() {
-    // Subscribe first: a registration published while the state is being read is not lost.
-    this.subscribeToBus();
     // Running without monitors would leave dead modules marked serving forever, so
     // a failed state read (e.g. Redis unavailable) is retried instead of skipped.
     retryUntilSuccess(() => this.recoverFromState(), {
+      maxDelayMs: RECOVERY_MAX_RETRY_DELAY_MS,
       onRetry: (attempt, error, delayMs) =>
         ConduitGrpcSdk.Logger.error(
           `SD: state recovery failed (attempt ${attempt}, retrying in ${delayMs}ms): ${describe(error)}`,
@@ -93,6 +98,9 @@ export class ServiceDiscovery {
 
   /** Module recovery is bounded: whatever is still unchecked is left to the monitor. */
   private async recoverFromState() {
+    // Subscribe first (and wait for the acknowledgement, bounded): a registration
+    // published while the state is being read is not lost. No-op once subscribed.
+    await this.subscribeToBus();
     const raw = await withTimeout(
       'reading state',
       async () => this.grpcSdk.state?.getState(),
@@ -136,48 +144,61 @@ export class ServiceDiscovery {
     }
   }
 
-  private subscribeToBus() {
+  private async subscribeToBus() {
     if (this.busSubscribed) return;
-    this.busSubscribed = true;
-    this.grpcSdk.bus!.subscribe('config', (message: string) => {
-      const parsed = parseConfigBusMessage(message);
-      switch (parsed.kind) {
-        case 'unknown':
-          ConduitGrpcSdk.Logger.log(`SD: ignoring non-JSON config bus message`);
-          return;
-        case 'invalid':
-          ConduitGrpcSdk.Logger.warn(
-            `SD: dropping invalid config bus message: ${parsed.reason}`,
-          );
-          return;
-        case 'module-health':
-          this._serviceMonitor.reportModule(
-            'probe',
-            parsed.name,
-            parsed.url,
-            parsed.status as HealthCheckStatus,
-          );
-          return;
-        case 'serving-modules-update':
-          // another core's registration: its status is a report like a probe's; one
-          // without a status (older core) is only adopted and then checked
-          this._serviceMonitor.reportModule(
-            'probe',
-            parsed.name,
-            parsed.url,
-            parsed.status as HealthCheckStatus | undefined,
-          );
-          return;
-        case 'reconcile':
-        case 'ignore':
-          return;
-        default: {
-          const _exhaustive: never = parsed;
-          return _exhaustive;
-        }
-      }
+    // a fixed subscriber id: a retry after a timeout replaces the handler instead of
+    // adding a second one
+    const acknowledged = await subscribeBounded({
+      subscribe: () =>
+        this.grpcSdk.bus!.subscribeAck('config', this.onBusMessage, 'service-discovery'),
+      timeoutMs: BUS_SUBSCRIBE_TIMEOUT_MS,
+      onFailure: error =>
+        ConduitGrpcSdk.Logger.warn(
+          `SD: bus subscription not acknowledged, recovering anyway: ${describe(error)}`,
+        ),
     });
+    this.busSubscribed = acknowledged;
   }
+
+  private readonly onBusMessage = (message: string) => {
+    const parsed = parseConfigBusMessage(message);
+    switch (parsed.kind) {
+      case 'unknown':
+        ConduitGrpcSdk.Logger.log(`SD: ignoring non-JSON config bus message`);
+        return;
+      case 'invalid':
+        ConduitGrpcSdk.Logger.warn(
+          `SD: dropping invalid config bus message: ${parsed.reason}`,
+        );
+        return;
+      case 'module-health':
+        this._serviceMonitor.reportModule(
+          'probe',
+          parsed.name,
+          parsed.url,
+          parsed.status as HealthCheckStatus,
+        );
+        return;
+      case 'serving-modules-update':
+        // another core's registration (a probe has its own type, 'module-health'),
+        // so it may move the module like a registration here; one without a status
+        // (older core) is only adopted and then checked
+        this._serviceMonitor.reportModule(
+          'register',
+          parsed.name,
+          parsed.url,
+          parsed.status as HealthCheckStatus | undefined,
+        );
+        return;
+      case 'reconcile':
+      case 'ignore':
+        return;
+      default: {
+        const _exhaustive: never = parsed;
+        return _exhaustive;
+      }
+    }
+  };
 
   /*
    * Anti-entropy: bus messages and state writes are optimisations that can be lost
@@ -229,12 +250,15 @@ export class ServiceDiscovery {
         throw new Error(`persisted state is not valid JSON: ${describe(error)}`);
       }
     }
+    // a snapshot, forgotten only once this sync is through: a failed write must not
+    // cost the next sync the knowledge of which registrations are fresher than Redis
+    const reports = this._serviceMonitor.recentReportsSnapshot();
     const actions = reconcileActions({
       registry: this._serviceRegistry
         .getModuleDetailsList()
         .map(m => ({ name: m.moduleName, address: m.url, serving: m.serving })),
       redis: Array.isArray(state.modules) ? state.modules : [],
-      recentlyReported: this._serviceMonitor.takeRecentReports(),
+      recentlyReported: new Set(reports.keys()),
     });
     for (const action of actions) {
       if (action.type === 'adopt') {
@@ -260,6 +284,7 @@ export class ServiceDiscovery {
         `SD: sync repaired state for ${writes.map(w => w.name).join(', ')}`,
       );
     }
+    this._serviceMonitor.forgetRecentReports(reports);
     for (const listener of this.stateListeners) {
       try {
         listener(state);
@@ -283,8 +308,18 @@ export class ServiceDiscovery {
       return;
     }
     if (!this._serviceRegistry.getModule(call.request.moduleName)) {
-      // "I do not know you": the SDK answers by registering again. Creating an entry
-      // from a probe would give a module with no verified address or client.
+      // "I do not know you": the SDK answers by registering again (an older SDK does
+      // not; the health check below heals it). The caller's identity was verified
+      // above. The module is only adopted as not serving: a probe is not a registration,
+      // and a health check on the next tick decides.
+      const url = call.request.url;
+      if (typeof url === 'string' && url !== '') {
+        if (this._serviceMonitor.adoptModule(call.request.moduleName, url)) {
+          ConduitGrpcSdk.Logger.info(
+            `SD: adopted ${call.request.moduleName} ${url} from its health probe`,
+          );
+        }
+      }
       callback(grpcCallbackError(errors.MODULE_NOT_REGISTERED));
       return;
     }

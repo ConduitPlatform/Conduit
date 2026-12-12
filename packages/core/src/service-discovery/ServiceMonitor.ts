@@ -7,7 +7,7 @@ import { ServiceRegistry } from './ServiceRegistry.js';
 import { EventEmitter } from 'events';
 import { removeModuleFromState } from '../utils/moduleState.js';
 import { ModuleHealthTracker } from '../utils/moduleHealthTracker.js';
-import { readMonitorConfig } from '../utils/moduleHealthState.js';
+import { type CheckOutcome, readMonitorConfig } from '../utils/moduleHealthState.js';
 
 /*
  * Wires the health tracker (utils/moduleHealthTracker) to the gRPC SDK, the service
@@ -21,7 +21,6 @@ export class ServiceMonitor {
   private readonly _serviceRegistry = ServiceRegistry.getInstance();
   private readonly config = readMonitorConfig(process.env);
   private readonly tracker: ModuleHealthTracker;
-  private timer?: NodeJS.Timeout;
   private started = false;
 
   private constructor(
@@ -52,8 +51,7 @@ export class ServiceMonitor {
         }
         this.moduleRegister.emit('serving-modules-update');
       },
-      onPrune: (name, address, notServingForMs) =>
-        this.prune(name, address, notServingForMs),
+      onPrune: (name, address, silentForMs) => this.prune(name, address, silentForMs),
       onError: (message, error) =>
         ConduitGrpcSdk.Logger.error(`SD/health: ${message}: ${describe(error)}`),
       now: () => Date.now(),
@@ -76,10 +74,11 @@ export class ServiceMonitor {
 
   beginMonitors() {
     if (this.config.disableRemoval) {
+      // the checks still run (an adopted module must be able to turn serving); only
+      // lowering and pruning are switched off, in the tracker
       ConduitGrpcSdk.Logger.warn(
         'Service discovery module removal disabled for Debugging!',
       );
-      return;
     }
     if (this.started) return;
     this.started = true;
@@ -89,15 +88,9 @@ export class ServiceMonitor {
     this.scheduleTick();
   }
 
-  stopMonitors() {
-    this.started = false;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-  }
-
   /**
    * A registration, recovery or health probe for a module. It never lowers a serving
-   * module directly (see ModuleHealthTracker.report).
+   * module directly, and a probe never moves a known module (see ModuleHealthTracker.report).
    */
   reportModule(
     kind: 'register' | 'probe',
@@ -145,13 +138,16 @@ export class ServiceMonitor {
     return this.tracker.checkNow(moduleName);
   }
 
-  takeRecentReports() {
-    return this.tracker.takeRecentReports();
+  recentReportsSnapshot() {
+    return this.tracker.recentReportsSnapshot();
+  }
+
+  forgetRecentReports(snapshot: ReadonlyMap<string, number>) {
+    this.tracker.forgetRecentReports(snapshot);
   }
 
   private scheduleTick() {
-    if (!this.started) return;
-    this.timer = setTimeout(() => {
+    const timer = setTimeout(() => {
       this.tracker
         .tick()
         .catch(error => {
@@ -166,45 +162,53 @@ export class ServiceMonitor {
         });
     }, this.config.intervalMs);
     // must not keep the process alive during shutdown
-    this.timer.unref();
+    timer.unref();
   }
 
   /*
    * One health check against the module's registered address. Having no client is
    * never SERVING: the client is created from the registry address, and when that
-   * does not work the result is a failure.
+   * does not work the module did not answer. A module that answers NOT_SERVING (or
+   * anything but SERVING) is alive: the caller must not treat it as gone.
    */
-  private async healthCheck(name: string, address: string, deadlineMs: number) {
+  private async healthCheck(
+    name: string,
+    address: string,
+    deadlineMs: number,
+  ): Promise<CheckOutcome> {
     try {
-      const existing = this.grpcSdk.getModule(name);
-      if (!existing || existing.closed) this.grpcSdk.createModuleClient(name, address);
+      // idempotent for an unchanged address (a no-op unless the client is closed or
+      // points elsewhere), so the client always follows the registry
+      this.grpcSdk.createModuleClient(name, address);
       const healthClient = this.grpcSdk.getHealthClient(name);
       if (!healthClient) {
         ConduitGrpcSdk.Logger.warn(`SD/health: no health client for ${name} ${address}`);
-        return false;
+        return 'no-answer';
       }
       const res: HealthCheckResponse = await healthClient.check(
         {},
         { signal: AbortSignal.timeout(deadlineMs) },
       );
-      return (res.status as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING;
+      return (res.status as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING
+        ? 'serving'
+        : 'not-serving';
     } catch (error) {
       ConduitGrpcSdk.Logger.log(
         `SD/health: check failed for ${name} ${address}: ${describe(error)}`,
       );
-      return false;
+      return 'no-answer';
     }
   }
 
   /*
-   * The module has not been serving for SERVICE_PRUNE_AFTER_MS. Its Redis state
+   * The module has not answered for SERVICE_PRUNE_AFTER_MS. Its Redis state
    * entry goes with it (otherwise it would be recovered on the next core start). Its
    * stored config (moduleConfigs.<name>) and admin routes are kept: see the report.
    */
-  private prune(name: string, address: string, notServingForMs: number) {
+  private prune(name: string, address: string, silentForMs: number) {
     ConduitGrpcSdk.Logger.warn(
-      `SD/health: pruning ${name} ${address}, not serving for ${Math.round(
-        notServingForMs / 1000,
+      `SD/health: pruning ${name} ${address}, no answer for ${Math.round(
+        silentForMs / 1000,
       )}s`,
     );
     this.grpcSdk.getModule(name)?.closeConnection();

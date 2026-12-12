@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   adminRouteFromBusMessage,
   adminRoutesFromState,
+  adminRoutesToAdd,
   upsertAdminRoute,
   type PersistedAdminRoutes,
 } from '../src/admin/adminRouteRecovery.ts';
@@ -139,5 +140,70 @@ describe('admin routes after a core restart', () => {
     assert.equal(parsed.ok, false);
     if (parsed.ok) return;
     assert.match(parsed.error, /reconciling/);
+  });
+});
+
+describe('admin route sync from state only adds', () => {
+  const state = (...entries: PersistedAdminRoutes<Route>[]) => ({ routes: entries });
+  const memory = (urls: string[], modules: string[]) => ({
+    hasUrl: (url: string) => urls.includes(url),
+    hasModule: (name: string) => modules.includes(name),
+  });
+
+  it('adds an entry this core knows nothing about', () => {
+    const added = adminRoutesToAdd<Route>(
+      state(entry(storageUrl, 'storage', ['/storage/files'])),
+      memory([authenticationUrl], ['authentication']),
+    );
+    assert.deepEqual(
+      added.map(e => e.url),
+      [storageUrl],
+    );
+  });
+
+  it('never touches a url that has routes in memory, even if Redis differs', () => {
+    assert.deepEqual(
+      adminRoutesToAdd<Route>(
+        state(entry(storageUrl, 'storage', ['/storage/new'])),
+        memory([storageUrl], ['storage']),
+      ),
+      [],
+    );
+  });
+
+  it('never moves a module that already has a url here', () => {
+    // Redis names another url for storage (e.g. a stale or lost write)
+    assert.deepEqual(
+      adminRoutesToAdd<Route>(
+        state(entry('conduit-storage-old:5000', 'storage', ['/storage/files'])),
+        memory([storageUrl], ['storage']),
+      ),
+      [],
+    );
+  });
+
+  it('a module with a url here but no routes for it is still not touched', () => {
+    assert.deepEqual(
+      adminRoutesToAdd<Route>(
+        state(entry(storageUrl, 'storage', ['/storage/files'])),
+        memory([], ['storage']),
+      ),
+      [],
+    );
+  });
+
+  it('entries without a module name are judged by url alone', () => {
+    const anonymous = { url: 'x:1', routes: [] } as PersistedAdminRoutes<Route>;
+    assert.equal(adminRoutesToAdd<Route>(state(anonymous), memory([], ['x'])).length, 1);
+    assert.equal(
+      adminRoutesToAdd<Route>(state(anonymous), memory(['x:1'], [])).length,
+      0,
+    );
+  });
+
+  it('empty or missing state adds nothing', () => {
+    assert.deepEqual(adminRoutesToAdd(undefined, memory([], [])), []);
+    assert.deepEqual(adminRoutesToAdd({}, memory([], [])), []);
+    assert.deepEqual(adminRoutesToAdd({ routes: [] }, memory([], [])), []);
   });
 });

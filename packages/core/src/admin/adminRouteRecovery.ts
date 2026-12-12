@@ -112,3 +112,21 @@ export function upsertAdminRoute<T>(
   next.routes = existing;
   return next;
 }
+
+/**
+ * The persisted routes the periodic sync may add: only entries this core knows nothing
+ * about. A url with routes in memory, or a module that already has a url here, is left
+ * alone even if Redis disagrees: memory holds what the module registered with this
+ * core or what the bus delivered, and a stale or lost-write Redis must never replace,
+ * move or remove it.
+ */
+export function adminRoutesToAdd<T = unknown>(
+  state: unknown,
+  memory: { hasUrl(url: string): boolean; hasModule(moduleName: string): boolean },
+): PersistedAdminRoutes<T>[] {
+  return adminRoutesFromState<T>(state).filter(
+    entry =>
+      !memory.hasUrl(entry.url) &&
+      !(entry.moduleName !== undefined && memory.hasModule(entry.moduleName)),
+  );
+}

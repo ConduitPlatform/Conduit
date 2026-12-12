@@ -1,6 +1,6 @@
 export interface RegisteredModule {
   address: string;
   serving: boolean;
-  /** When the module was last observed serving (or registered); drives pruning. */
-  lastSeenServing?: number;
+  /** When the module last answered a health check, registered or reported; drives pruning. */
+  lastSeenAlive?: number;
 }

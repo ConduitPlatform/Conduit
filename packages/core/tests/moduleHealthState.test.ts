@@ -4,7 +4,6 @@ import './resolveTsSources.ts';
 
 const {
   applyCheckResult,
-  applyConfirmedDown,
   checkDeadlineMs,
   confirmNotServing,
   decideReport,
@@ -103,12 +102,20 @@ describe('applyCheckResult', () => {
     assert.deepEqual(out, { next: { serving: false, failures: 3 }, transition: 'down' });
   });
 
-  it('does not flap with one failing replica out of several', () => {
-    // serving, failing, serving, failing ... never reaches 3 in a row
+  it('does not lower on failed results that never reach the threshold in a row', () => {
+    // runs of up to 2 failures between SERVING results, in a seeded random order
+    let seed = 12345;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
     let state = { serving: true, failures: 0 };
     const transitions: unknown[] = [];
-    for (let i = 0; i < 20; i++) {
-      const out = applyCheckResult(state, i % 2 === 0, 3);
+    for (let i = 0; i < 2000; i++) {
+      const failedRun = Math.floor(random() * 3);
+      for (let f = 0; f < failedRun; f++) {
+        const failed = applyCheckResult(state, false, 3);
+        transitions.push(failed.transition);
+        state = failed.next;
+      }
+      const out = applyCheckResult(state, true, 3);
       transitions.push(out.transition);
       state = out.next;
     }
@@ -134,22 +141,6 @@ describe('applyCheckResult', () => {
   });
 });
 
-describe('applyConfirmedDown', () => {
-  it('lowers a serving module', () => {
-    assert.deepEqual(applyConfirmedDown({ serving: true, failures: 0 }, 3), {
-      next: { serving: false, failures: 3 },
-      transition: 'down',
-    });
-  });
-
-  it('is a no-op transition for a module that is already down', () => {
-    assert.deepEqual(applyConfirmedDown({ serving: false, failures: 9 }, 3), {
-      next: { serving: false, failures: 9 },
-      transition: null,
-    });
-  });
-});
-
 describe('decideReport', () => {
   it('SERVING always raises', () => {
     for (const prev of [undefined, true, false]) {
@@ -167,8 +158,10 @@ describe('decideReport', () => {
   });
 });
 
+type Outcome = 'serving' | 'not-serving' | 'no-answer';
+
 describe('confirmNotServing', () => {
-  const run = (results: (boolean | Error)[], attempts = 3) => {
+  const run = (results: (Outcome | Error)[], attempts = 3) => {
     const calls: string[] = [];
     let i = 0;
     return confirmNotServing({
@@ -187,19 +180,28 @@ describe('confirmNotServing', () => {
   };
 
   it('stops at the first SERVING', async () => {
-    const { result, calls } = await run([false, true, false]);
-    assert.equal(result, false);
+    const { result, calls } = await run(['not-serving', 'serving', 'not-serving']);
+    assert.deepEqual(result, { allDown: false, answered: true });
     assert.deepEqual(calls, ['check', 'sleep 250', 'check']);
   });
 
-  it('is true only when all K checks are non-serving, failures included', async () => {
-    const { result, calls } = await run([false, new Error('deadline'), false]);
-    assert.equal(result, true);
+  it('is allDown only when all K checks are non-serving, failures included', async () => {
+    const { result, calls } = await run([
+      'no-answer',
+      new Error('deadline'),
+      'no-answer',
+    ]);
+    assert.deepEqual(result, { allDown: true, answered: false });
     assert.deepEqual(calls, ['check', 'sleep 250', 'check', 'sleep 250', 'check']);
   });
 
+  it('reports a module that answered NOT_SERVING as alive', async () => {
+    const { result } = await run(['no-answer', 'not-serving', new Error('deadline')]);
+    assert.deepEqual(result, { allDown: true, answered: true });
+  });
+
   it('does not sleep before the first check', async () => {
-    const { calls } = await run([true]);
+    const { calls } = await run(['serving']);
     assert.deepEqual(calls, ['check']);
   });
 });
@@ -238,12 +240,12 @@ describe('recheckDelayMs', () => {
 describe('shouldPrune', () => {
   const base = {
     serving: false,
-    lastSeenServing: 1000,
+    lastSeenAlive: 1000,
     now: 1000 + 100,
     pruneAfterMs: 100,
   };
 
-  it('prunes a module not serving for the whole period', () => {
+  it('prunes a module that gave no sign of life for the whole period', () => {
     assert.equal(shouldPrune(base), true);
     assert.equal(shouldPrune({ ...base, now: 1099 }), false);
   });

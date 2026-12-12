@@ -26,7 +26,10 @@ import { settleThenThrow } from './utils/settleThenThrow.js';
 import type { GrpcHandler } from './utils/gatedHandlers.js';
 import { upsertModuleInState } from './utils/moduleState.js';
 import { createModelsInitializer } from './utils/createModelsInitializer.js';
+import { retryBounded } from './utils/retryBounded.js';
 
+const UPDATE_STATE_ATTEMPTS = 5;
+const UPDATE_STATE_RETRY_MS = 1000;
 const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications', 'sms']);
 
 export default class ConfigManager {
@@ -349,20 +352,34 @@ export default class ConfigManager {
   }
 
   private updateState(name: string, configSchema: convict.Config<any>) {
-    // The module's registration writes its own state entry without awaiting it, so this
-    // may run first: add the entry instead of failing and losing the schema.
-    const registeredUrl = ServiceRegistry.getInstance().getModule(name)?.address;
-    this.grpcSdk
-      .state!.modifyState(async (existingState: Indexable) => {
-        const existing = (existingState?.modules as IModuleConfig[] | undefined)?.find(
-          module => module.name === name,
-        );
-        const url = existing?.url ?? registeredUrl;
-        if (!url) {
-          throw new Error(`Config-manager: ${name} is not registered`);
-        }
-        return upsertModuleInState(existingState, { name, url, configSchema });
-      })
+    // The module's registration writes its own state entry without awaiting it, and with
+    // several cores `configure` can reach one that has not seen the registration yet
+    // (its bus message or state sync is still on the way): retry for a few seconds
+    // before giving up, so the config schema is not silently lost. Fire and forget.
+    retryBounded(
+      () =>
+        this.grpcSdk.state!.modifyState(async (existingState: Indexable) => {
+          const existing = (existingState?.modules as IModuleConfig[] | undefined)?.find(
+            module => module.name === name,
+          );
+          const url =
+            existing?.url ?? ServiceRegistry.getInstance().getModule(name)?.address;
+          if (!url) {
+            throw new Error(`Config-manager: ${name} is not registered`);
+          }
+          return upsertModuleInState(existingState, { name, url, configSchema });
+        }),
+      {
+        attempts: UPDATE_STATE_ATTEMPTS,
+        delayMs: UPDATE_STATE_RETRY_MS,
+        onRetry: (attempt, error) =>
+          ConduitGrpcSdk.Logger.warn(
+            `Config-manager: updating ${name} state failed (attempt ${attempt}/${UPDATE_STATE_ATTEMPTS}), retrying: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          ),
+      },
+    )
       .then(() => {
         ConduitGrpcSdk.Logger.log(`Config-manager: Updated state for ${name}`);
       })

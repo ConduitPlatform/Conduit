@@ -67,14 +67,25 @@ describe('reconcileActions', () => {
         redis: [{ name: 'a', url: 'old:1' }],
         recentlyReported: new Set(['a']),
       }),
-      [{ type: 'write-address', name: 'a', url: 'new:1' }],
+      [{ type: 'write-address', name: 'a', url: 'new:1', previousUrl: 'old:1' }],
     );
   });
 
-  it('Redis address wins when nothing was registered recently', () => {
+  it('the registry wins for a module that is serving here, even if not reported lately', () => {
     assert.deepEqual(
       reconcileActions({
-        registry: [reg('a', 'old:1', true)],
+        registry: [reg('a', 'here:1', true)],
+        redis: [{ name: 'a', url: 'other:1' }],
+        recentlyReported: new Set(['other']),
+      }),
+      [{ type: 'write-address', name: 'a', url: 'here:1', previousUrl: 'other:1' }],
+    );
+  });
+
+  it('Redis address wins when nothing was registered recently and the module is not serving here', () => {
+    assert.deepEqual(
+      reconcileActions({
+        registry: [reg('a', 'old:1', false)],
         redis: [{ name: 'a', url: 'new:1' }],
         recentlyReported: new Set(['other']),
       }),
@@ -102,7 +113,7 @@ describe('reconcileActions', () => {
 
   it('mixes actions for several modules', () => {
     const actions = reconcileActions({
-      registry: [reg('s', 's:1', true), reg('d', 'd:1', false), reg('m', 'm:2', true)],
+      registry: [reg('s', 's:1', true), reg('d', 'd:1', false), reg('m', 'm:2', false)],
       redis: [
         { name: 'm', url: 'm:1' },
         { name: 'r', url: 'r:1' },
@@ -132,15 +143,22 @@ describe('applySyncWrites', () => {
     assert.deepEqual(state.modules, [{ name: 'a', url: 'newer:1' }]);
   });
 
-  it('write-address replaces the url and keeps stored fields', () => {
+  it('write-address replaces the url it read and keeps stored fields', () => {
     const state = applySyncWrites(
       { routes: [1], modules: [{ name: 'a', url: 'old:1', configSchema: 's' }] },
-      [{ type: 'write-address', name: 'a', url: 'new:1' }],
+      [{ type: 'write-address', name: 'a', url: 'new:1', previousUrl: 'old:1' }],
     );
     assert.deepEqual(state, {
       routes: [1],
       modules: [{ name: 'a', url: 'new:1', configSchema: 's' }],
     });
+  });
+
+  it('write-address skips an entry another core or registration changed since the read', () => {
+    const state = applySyncWrites({ modules: [{ name: 'a', url: 'third:1' }] }, [
+      { type: 'write-address', name: 'a', url: 'new:1', previousUrl: 'old:1' },
+    ]);
+    assert.deepEqual(state.modules, [{ name: 'a', url: 'third:1' }]);
   });
 
   it('ignores adopt actions', () => {

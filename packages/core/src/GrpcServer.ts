@@ -20,23 +20,10 @@ import { initializeDatabaseModels } from './utils/initializeDatabaseModels.js';
 import { createServingEdgeWakeUp } from './utils/servingEdge.js';
 import convict from 'convict';
 import { fileURLToPath } from 'node:url';
-import { createGatedHandlers } from './utils/gatedHandlers.js';
+import { assertSameRpcNames, createGatedHandlers } from './utils/gatedHandlers.js';
+import { CONFIG_RPCS } from './utils/rpcNames.js';
 import { coreHealthStatus } from './utils/coreHealth.js';
 
-// every RPC of the Config service (core.proto), see createGatedHandlers
-const CONFIG_RPCS = [
-  'get',
-  'getServerConfig',
-  'getRedisDetails',
-  'configure',
-  'moduleExists',
-  'registerModule',
-  'moduleList',
-  'watchModules',
-  'moduleHealthProbe',
-  'getModuleUrlByName',
-  'deleteConfig',
-] as const;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -76,6 +63,8 @@ export class GrpcServer {
         await this._grpcSdk.initializeEventBus();
         this.configManager = new ConfigManager(this._grpcSdk, this.core);
         this.core.setConfigManager(this.configManager);
+        // drift would leave an RPC unreachable (or UNAVAILABLE forever): fail the start
+        assertSameRpcNames(CONFIG_RPCS, this.configManager.configHandlers());
         await this.configManager.initialize();
         await this.bootstrapSdkComponents();
         this.server.start();

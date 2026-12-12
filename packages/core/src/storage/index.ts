@@ -6,6 +6,7 @@ import { clearInterval } from 'timers';
 import { ServiceRegistry } from '../service-discovery/ServiceRegistry.js';
 import { parseConfigBusMessage } from '../configBus.js';
 import { isRemoteReconcileStale } from '../utils/reconcileFlag.js';
+import { shouldWaitForDbSync } from '../utils/dbSyncWait.js';
 
 export type ConfigVersionMeta = { version: number; explicit: boolean };
 
@@ -18,6 +19,7 @@ export class ConfigStorage {
   private warnedStaleReconcile = false;
   private reconcileInterval?: NodeJS.Timeout;
   private resolveDbSync!: () => void;
+  private dbSyncDeadline?: NodeJS.Timeout;
   /**
    * Resolves once the first database -> Redis config sync has succeeded, or when the
    * deadline started by startDbSyncDeadline passes, whichever comes first. The
@@ -63,18 +65,32 @@ export class ConfigStorage {
    * that is merely slow to come up is normally synced within seconds.
    */
   startDbSyncDeadline(deadlineMs = 30_000) {
+    // replaces a deadline that a waiting read started early (see waitForDbSync)
+    clearTimeout(this.dbSyncDeadline);
     // unref: must not keep the process alive during shutdown.
-    setTimeout(() => this.resolveDbSync(), deadlineMs).unref();
+    this.dbSyncDeadline = setTimeout(() => this.resolveDbSync(), deadlineMs);
+    this.dbSyncDeadline.unref();
   }
 
   /**
    * Once the database is registered, wait for `dbSynced` (at most `timeoutMs`), so
    * module config reads don't observe a Redis that has not been populated from the
-   * DB yet (e.g. a fresh/flushed Redis after an upgrade). Returns at once when the
-   * database is not registered.
+   * DB yet (e.g. a fresh/flushed Redis after an upgrade). Registered, not serving: the
+   * database registers as not serving and turns serving after its migrations. Returns
+   * at once when the database is not registered. A database that stays registered but
+   * never serves cannot hold reads up for long: the first wait also starts the shared
+   * deadline (replaced when the models initialization really starts), after which no
+   * read waits any more.
    */
   async waitForDbSync(timeoutMs = 30_000) {
-    if (!this.grpcSdk.isAvailable('database')) return;
+    if (
+      !shouldWaitForDbSync({
+        databaseRegistered: !!ServiceRegistry.getInstance().getModule('database'),
+      })
+    ) {
+      return;
+    }
+    if (!this.dbSyncDeadline) this.startDbSyncDeadline(timeoutMs);
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([
       this.dbSynced,
