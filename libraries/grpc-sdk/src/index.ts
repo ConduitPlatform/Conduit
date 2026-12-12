@@ -35,7 +35,8 @@ import {
 } from './utilities/GrpcSdkContext.js';
 import { checkModuleHealth, ConduitModule } from './classes/index.js';
 import { Client, CompatServiceDefinition } from 'nice-grpc';
-import type { CoreStatusDetail } from './modules/config/index.js';
+import { RE_REGISTERED_EVENT } from './modules/config/index.js';
+import type { CoreStatusDetail, ReRegisteredInfo } from './modules/config/index.js';
 import { status } from '@grpc/grpc-js';
 import {
   AwaitPeerOptions,
@@ -405,6 +406,36 @@ class ConduitGrpcSdk {
     if (this._shuttingDown) return;
     this._shuttingDown = true;
     this._config?.beginShutdown();
+  }
+
+  /** Set by `beginShutdown`: long-running retries of the module's own should stop. */
+  get shuttingDown() {
+    return this._shuttingDown;
+  }
+
+  /**
+   * `listener` runs each time core accepted a repeated registration of this module
+   * (after the connection to core was re-established, or core answered NOT_FOUND to a
+   * health probe), i.e. when core may have lost what the module announced at startup.
+   * `quietRecycle` marks the one that follows the periodic, expected recycle of the
+   * connection (about every 5 minutes): core did not restart, so replaying is optional.
+   * A throwing listener is logged.
+   * @returns a function that removes the listener
+   */
+  onReRegistered(listener: (info: ReRegisteredInfo) => void): () => void {
+    const emitter = this.config.getModuleWatcher();
+    const wrapped = (info: ReRegisteredInfo) => {
+      if (this._shuttingDown) return;
+      try {
+        listener(info);
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
+      }
+    };
+    emitter.on(RE_REGISTERED_EVENT, wrapped);
+    return () => {
+      emitter.off(RE_REGISTERED_EVENT, wrapped);
+    };
   }
 
   watchModules() {

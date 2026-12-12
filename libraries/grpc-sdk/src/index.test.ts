@@ -357,6 +357,42 @@ describe('connectToCore', () => {
   });
 });
 
+describe('onReRegistered', () => {
+  it('calls the listener on each re-registration until removed, never after shutdown began', () => {
+    const { sdk, emitter } = create();
+    let calls = 0;
+    const infos: boolean[] = [];
+    const off = sdk.onReRegistered(info => {
+      calls++;
+      infos.push(info.quietRecycle);
+    });
+    emitter.emit('module-re-registered', { quietRecycle: false });
+    emitter.emit('module-re-registered', { quietRecycle: true });
+    assert.equal(calls, 2);
+    assert.deepEqual(infos, [false, true]);
+    off();
+    emitter.emit('module-re-registered');
+    assert.equal(calls, 2);
+    sdk.onReRegistered(() => calls++);
+    (sdk as any)._config.beginShutdown = () => {};
+    sdk.beginShutdown();
+    assert.equal(sdk.shuttingDown, true);
+    emitter.emit('module-re-registered');
+    assert.equal(calls, 2);
+  });
+
+  it('logs a throwing listener instead of breaking the emitter', () => {
+    const { sdk, emitter } = create();
+    let later = 0;
+    sdk.onReRegistered(() => {
+      throw new Error('listener bug');
+    });
+    sdk.onReRegistered(() => later++);
+    emitter.emit('module-re-registered');
+    assert.equal(later, 1);
+  });
+});
+
 describe('beginShutdown', () => {
   it('is idempotent and passes on to the config once', () => {
     const { sdk } = createLogging();

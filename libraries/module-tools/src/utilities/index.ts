@@ -16,3 +16,5 @@ export * from './envNumbers.js';
 export * from './registrationRetry.js';
 export * from './periodicWarning.js';
 export * from './shutdownSequence.js';
+export * from './routeRegistration.js';
+export * from './replayScheduler.js';

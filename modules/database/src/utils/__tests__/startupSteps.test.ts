@@ -198,4 +198,54 @@ describe('runStartupSteps', () => {
     await runStartupSteps(h.options);
     expect(h.events.filter(e => e.startsWith('step:'))).toHaveLength(6);
   });
+
+  describe('progress lines (info)', () => {
+    function withInfo() {
+      const h = harness();
+      const info: string[] = [];
+      (h.options.logger as { info?: (m: string) => void }).info = m => info.push(m);
+      return { h, info };
+    }
+
+    it('reports the lock and the duration of every step', async () => {
+      const { h, info } = withInfo();
+      h.options.steps[1].run = async () => {
+        h.advance(250);
+      };
+      h.options.runWithLock = async fn => {
+        await fn(new AbortController().signal);
+      };
+      await runStartupSteps(h.options);
+      expect(info).toEqual([
+        'Startup lock acquired',
+        'Startup step "a" done in 0ms',
+        'Startup step "b" done in 250ms',
+        'Startup step "c" done in 0ms',
+      ]);
+    });
+
+    it('says how long it waited for a lock that was held', async () => {
+      const { h, info } = withInfo();
+      let calls = 0;
+      h.options.runWithLock = async fn => {
+        if (++calls < 3) throw new Contention('held');
+        await fn(new AbortController().signal);
+      };
+      await runStartupSteps(h.options);
+      expect(info[0]).toMatch(/^Startup lock acquired after waiting \d+ms$/);
+      expect(info).toHaveLength(4);
+    });
+
+    it('reports the steps of a run without a lock too, and a missing info() is fine', async () => {
+      const { h, info } = withInfo();
+      h.options.runWithLock = undefined;
+      await runStartupSteps(h.options);
+      expect(info).toHaveLength(3);
+      expect(h.logger.warn).toHaveBeenCalledTimes(1);
+
+      const plain = harness();
+      plain.options.runWithLock = undefined;
+      await expect(runStartupSteps(plain.options)).resolves.toBeUndefined();
+    });
+  });
 });

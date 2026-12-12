@@ -41,6 +41,17 @@ const TRANSIENT_CODES = new Set<number>([
  */
 export type CoreStatusDetail = { quiet: boolean; onSlow: () => void };
 
+/** Emitted on the module watcher each time core accepted a repeated registration. */
+export const RE_REGISTERED_EVENT = 'module-re-registered';
+
+export type ReRegisteredInfo = {
+  /**
+   * The registration follows the periodic, expected end of the module-list stream and
+   * core answered again within moments: it did not restart, so it lost nothing.
+   */
+  quietRecycle: boolean;
+};
+
 /** What `registerModule` sent, kept to repeat it when core lost it. */
 type Registration = { name: string; url: string; healthStatus: number };
 
@@ -186,9 +197,26 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
     if (!registration || this.shuttingDown) return true;
     const epoch = ++this.reRegistrationEpoch;
     const result = await this.sendRegistration(registration);
-    if (result === true) return true;
+    if (result === true) {
+      this.emitReRegistered();
+      return true;
+    }
     if (result === 'retry') this.retryRegistration(registration, epoch).catch(() => {});
     return false;
+  }
+
+  /**
+   * Core accepted a repeated registration, so it may have lost what the module announced
+   * before (config schema, routes). Listeners replay it; see `ConduitGrpcSdk.onReRegistered`.
+   */
+  private emitReRegistered() {
+    try {
+      const info: ReRegisteredInfo = { quietRecycle: this.recycled };
+      this.emitter.emit(RE_REGISTERED_EVENT, info);
+    } catch (err) {
+      // a faulty listener must not break the registration path
+      getLogger().error(err as Error);
+    }
   }
 
   /** @returns 'permanent' when core refused in a way that retrying cannot change */
@@ -234,6 +262,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
       await sleep(backoff.next());
       if (epoch !== this.reRegistrationEpoch || this.shuttingDown) return;
       const result = await this.sendRegistration(registration);
+      if (result === true) this.emitReRegistered();
       if (result !== 'retry') return;
     }
   }

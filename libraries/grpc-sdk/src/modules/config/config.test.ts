@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { Config, isPermanentRegistrationError } from './index.js';
+import { Config, isPermanentRegistrationError, RE_REGISTERED_EVENT } from './index.js';
 import { getLogger, setLogger } from '../../utilities/GrpcSdkContext.js';
 import { HealthCheckStatus } from '../../types/index.js';
 import { StreamRestartPolicy } from '../../utilities/singleFlight.js';
@@ -121,6 +121,73 @@ describe('Config.reRegister', () => {
     const sent = fake.registrations.length;
     await tick(30);
     assert.equal(fake.registrations.length, sent);
+    config.closeConnection();
+  });
+});
+
+describe('Config re-registered event', () => {
+  it('is emitted when core accepted the repeated registration, not before the module registered', async () => {
+    const { config } = createConfig();
+    let emitted = 0;
+    config.getModuleWatcher().on(RE_REGISTERED_EVENT, () => emitted++);
+    await config.reRegister(); // nothing was registered, nothing sent
+    assert.equal(emitted, 0);
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    assert.equal(emitted, 0); // the first registration is not a re-registration
+    assert.equal(await config.reRegister(), true);
+    assert.equal(emitted, 1);
+    config.closeConnection();
+  });
+
+  it('says whether it follows a quiet stream recycle (core did not restart) or not', async () => {
+    const { config } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    const seen: boolean[] = [];
+    config
+      .getModuleWatcher()
+      .on(RE_REGISTERED_EVENT, (info: { quietRecycle: boolean }) =>
+        seen.push(info.quietRecycle),
+      );
+    await config.reRegister();
+    (config as any).recycled = true;
+    await config.reRegister();
+    assert.deepEqual(seen, [false, true]);
+    config.closeConnection();
+  });
+
+  it('is emitted once a background retry succeeded, not for the failures', async () => {
+    const { config, fake } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    let emitted = 0;
+    config.getModuleWatcher().on(RE_REGISTERED_EVENT, () => emitted++);
+    fake.registerFailures = 3;
+    assert.equal(await config.reRegister(), false);
+    assert.equal(emitted, 0);
+    await until(() => emitted === 1, 'the event after the retries');
+    await tick(20);
+    assert.equal(emitted, 1);
+    config.closeConnection();
+  });
+
+  it('is not emitted after shutdown began, and a throwing listener does not break registration', async () => {
+    const { config } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    config.getModuleWatcher().on(RE_REGISTERED_EVENT, () => {
+      throw new Error('listener bug');
+    });
+    const previous = getLogger();
+    setLogger({ ...previous, error: () => {} } as never);
+    try {
+      assert.equal(await config.reRegister(), true);
+    } finally {
+      setLogger(previous);
+    }
+    let emitted = 0;
+    config.getModuleWatcher().removeAllListeners(RE_REGISTERED_EVENT);
+    config.getModuleWatcher().on(RE_REGISTERED_EVENT, () => emitted++);
+    config.beginShutdown();
+    await config.reRegister();
+    assert.equal(emitted, 0);
     config.closeConnection();
   });
 });

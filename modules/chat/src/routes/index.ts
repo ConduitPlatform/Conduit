@@ -47,6 +47,7 @@ import {
   ROOM_USER_PATHS,
 } from '../utils/userProjection.js';
 import { assertFilesAccessible } from '../utils/attachments.js';
+import { socketPushFailed } from '../utils/socketPushFailed.js';
 
 // Redis TTL for chat message nonce deduplication.
 const CHAT_NONCE_TTL_MS = 5 * 60 * 1000;
@@ -158,17 +159,21 @@ export class ChatRoutes {
           { transaction: db },
         )) as ChatRoom;
       });
-      this.grpcSdk.router?.socketPush({
-        event: 'join-room',
-        receivers: room.participants as string[],
-        rooms: [room._id],
-      });
-      this.grpcSdk.router?.socketPush({
-        event: 'room-joined',
-        receivers: room.participants as string[],
-        rooms: [],
-        data: JSON.stringify({ room: room._id, roomName: room.name }),
-      });
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'join-room',
+          receivers: room.participants as string[],
+          rooms: [room._id],
+        })
+        ?.catch(socketPushFailed);
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'room-joined',
+          receivers: room.participants as string[],
+          rooms: [],
+          data: JSON.stringify({ room: room._id, roomName: room.name }),
+        })
+        ?.catch(socketPushFailed);
     }
     this.grpcSdk.bus?.publish(
       'chat:create:ChatRoom',
@@ -235,17 +240,21 @@ export class ChatRoutes {
           .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
       });
       await invalidateMembershipCache(this.grpcSdk, room._id);
-      this.grpcSdk.router?.socketPush({
-        event: 'join-room',
-        receivers: users,
-        rooms: [room._id],
-      });
-      this.grpcSdk.router?.socketPush({
-        event: 'room-joined',
-        receivers: users,
-        rooms: [],
-        data: JSON.stringify({ room: room._id, roomName: room.name }),
-      });
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'join-room',
+          receivers: users,
+          rooms: [room._id],
+        })
+        ?.catch(socketPushFailed);
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'room-joined',
+          receivers: users,
+          rooms: [],
+          data: JSON.stringify({ room: room._id, roomName: room.name }),
+        })
+        ?.catch(socketPushFailed);
       this.grpcSdk.bus?.publish('chat:addParticipant:ChatRoom', JSON.stringify(room));
       return 'Users added';
     }
@@ -315,11 +324,13 @@ export class ChatRoutes {
         this.grpcSdk.bus?.publish('chat:deleteRoom:ChatRoom', JSON.stringify({ roomId }));
       }
       await invalidateMembershipCache(this.grpcSdk, room._id);
-      this.grpcSdk.router?.socketPush({
-        event: 'leave-room',
-        receivers: [user._id],
-        rooms: [roomId],
-      });
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'leave-room',
+          receivers: [user._id],
+          rooms: [roomId],
+        })
+        ?.catch(socketPushFailed);
     }
     this.grpcSdk.bus?.publish(
       'chat:leaveRoom:ChatRoom',
@@ -587,17 +598,19 @@ export class ChatRoutes {
         ConduitGrpcSdk.Logger.error(
           `Failed to persist message ${messageId} in room ${roomId}: ${err.message}`,
         );
-        this.grpcSdk.router?.socketPush({
-          event: 'message:error',
-          receivers: [user._id],
-          rooms: [],
-          data: JSON.stringify({
-            _id: messageId,
-            room: roomId,
-            error: errors.MESSAGE_NOT_SAVED.message,
-            conduitCode: 'MESSAGE_NOT_SAVED',
-          }),
-        });
+        this.grpcSdk.router
+          ?.socketPush({
+            event: 'message:error',
+            receivers: [user._id],
+            rooms: [],
+            data: JSON.stringify({
+              _id: messageId,
+              room: roomId,
+              error: errors.MESSAGE_NOT_SAVED.message,
+              conduitCode: 'MESSAGE_NOT_SAVED',
+            }),
+          })
+          ?.catch(socketPushFailed);
       });
 
     return {

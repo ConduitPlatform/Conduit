@@ -31,7 +31,10 @@ export class RateLimiter {
         }
         self.redisErrorLogged = false;
         if (requests === 1) {
-          self.redisClient.expire(`${prefix}:${ip}`, config.resetInterval);
+          // best effort, and not an unhandled rejection if Redis drops the queued command
+          self.redisClient
+            .expire(`${prefix}:${ip}`, config.resetInterval)
+            .catch(() => {});
         }
         if (requests > config.maxRequests) {
           ConduitGrpcSdk.Logger.info(

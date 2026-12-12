@@ -24,6 +24,13 @@ import { authErrors } from '../utilities/authErrors.js';
 import { GrpcServer } from '../classes/index.js';
 import { createUserHydrator, UserHydrator, UserResolver } from './hydrateUser.js';
 import { RoutingController } from './RoutingController.js';
+import { RouteLedger, startRouteRegistration } from '../utilities/routeRegistration.js';
+import {
+  isPermanentRegistrationError,
+  registrationRetryDelayMs,
+} from '../utilities/registrationRetry.js';
+
+type RouteKind = 'admin' | 'client';
 
 export class RoutingManager {
   private _moduleRoutes: {
@@ -35,6 +42,45 @@ export class RoutingManager {
   static grpcSdk?: ConduitGrpcSdk;
   private static userResolver?: UserResolver;
   private static warnedNoResolver = false;
+  /** what this module registered (latest set per owner), to announce it again */
+  private static readonly ledger = new RouteLedger<RoutingManager>();
+  private static stopped = false;
+  private _lastPaths?: unknown[];
+  private _registrationGeneration = 0;
+
+  /** From now on no registration is started or retried. Part of the module's shutdown. */
+  static beginShutdown() {
+    RoutingManager.stopped = true;
+  }
+
+  private static get shuttingDown() {
+    return RoutingManager.stopped || (RoutingManager.grpcSdk?.shuttingDown ?? false);
+  }
+
+  /**
+   * Registers the route sets this module registered before again (only one kind when
+   * given), with core (admin) and the router (client): for when the receiver lost them
+   * (core restarted without its state, the router came back empty). Idempotent on the
+   * receiving side. Resolves after the first attempt of each; one that fails keeps
+   * retrying in the background. Never rejects.
+   */
+  static async replayAll(kind?: RouteKind): Promise<void> {
+    if (RoutingManager.shuttingDown) return;
+    await Promise.all(
+      RoutingManager.ledger.owners(kind).map(manager => manager.replay()),
+    );
+  }
+
+  /** Whether this module registered routes of that kind. */
+  static hasRegistered(kind: RouteKind): boolean {
+    return RoutingManager.ledger.owners(kind).length > 0;
+  }
+
+  /** Forgets everything registered (tests, and a module that rebuilds all of its routes). */
+  static resetRegistrations() {
+    RoutingManager.ledger.clear();
+    RoutingManager.stopped = false;
+  }
 
   /**
    * Overrides how users are fetched for hydration (default: grpcSdk.authentication.getUser).
@@ -148,8 +194,12 @@ export class RoutingManager {
     this._moduleRoutes[primary!] = routeObject;
   }
 
-  async registerRoutes() {
-    if (Object.keys(this._routeHandlers).length === 0) return;
+  /**
+   * @returns whether the routes were registered by the first attempt (otherwise they
+   * keep being retried in the background); never rejects because of the receiver.
+   */
+  async registerRoutes(): Promise<boolean> {
+    if (Object.keys(this._routeHandlers).length === 0) return true;
     const hydrations: { [name: string]: { options: Indexable; hydrator: UserHydrator } } =
       {};
     if (!this.isAdmin) {
@@ -189,7 +239,61 @@ export class RoutingManager {
       RoutingManager.ClientController.setRoutes(modifiedFunctions);
     }
     const paths = Object.values(this._moduleRoutes);
-    return this._router.register(paths as unknown as any);
+    RoutingManager.ledger.record(this, this.kind, Object.keys(this._moduleRoutes));
+    return this.register(paths);
+  }
+
+  private get kind(): RouteKind {
+    return this.isAdmin ? 'admin' : 'client';
+  }
+
+  /** Announces the routes registered last once more. */
+  replay(): Promise<boolean> {
+    if (!this._lastPaths) return Promise.resolve(true);
+    return this.register(this._lastPaths);
+  }
+
+  /**
+   * Sends the routes to their receiver and, when that fails, keeps trying in the
+   * background with backoff (it never rejects: callers mostly do not await it, and a
+   * rejection nobody handles ends the process). One outage is logged once, and its end
+   * once. A newer call on this manager, or shutdown, stops the retries of an older one.
+   * @returns whether the first attempt succeeded
+   */
+  private register(paths: unknown[]): Promise<boolean> {
+    this._lastPaths = paths;
+    const generation = ++this._registrationGeneration;
+    const target = this.isAdmin ? 'core' : 'the router';
+    const { first, done } = startRouteRegistration({
+      // the newest paths: a retry started before a newer registerRoutes() must not undo it
+      register: () => this._router.register((this._lastPaths ?? paths) as any),
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+      shouldStop: () =>
+        RoutingManager.shuttingDown || generation !== this._registrationGeneration,
+      isPermanent: isPermanentRegistrationError,
+      retryDelayMs: registrationRetryDelayMs,
+      onOutage: err =>
+        ConduitGrpcSdk.Logger.warn(
+          `Failed to register ${this.kind} routes with ${target}: ${
+            (err as Error)?.message ?? err
+          }. Retrying until it succeeds`,
+        ),
+      onRecovered: failures =>
+        ConduitGrpcSdk.Logger.info(
+          `Registered ${this.kind} routes with ${target} after ${failures} failed attempt(s)`,
+        ),
+      onRefused: err =>
+        ConduitGrpcSdk.Logger.error(
+          `Registering ${this.kind} routes with ${target} was refused, not retrying: ${
+            (err as Error)?.message ?? err
+          }`,
+        ),
+    });
+    done.catch(err => ConduitGrpcSdk.Logger.error(err));
+    return first;
   }
 
   /** conduitCodes each HTTP route lists in its `errors` option, keyed by handler name. */

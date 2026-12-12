@@ -603,11 +603,11 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       this._refreshTimeout = null;
     }
     this._refreshTimeout = setTimeout(() => {
-      try {
-        this.applyStoredMiddleware();
-      } catch (err) {
-        ConduitGrpcSdk.Logger.error(err as Error);
-      }
+      // async: a try/catch around the call would not see its rejection (database or
+      // core unreachable), and an unhandled one ends the process
+      this.applyStoredMiddleware().catch(err =>
+        ConduitGrpcSdk.Logger.error(err as Error),
+      );
       this._refreshTimeout = null;
     }, 3000);
   }
@@ -657,7 +657,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     path: string,
     action: string,
   ) {
-    this.grpcSdk
+    // returned, so that the ModuleError below reaches the caller instead of being an
+    // unhandled rejection of a detached chain
+    return this.grpcSdk
       .state!.modifyState(async (existingState: Indexable) => {
         const state = existingState ?? {};
         if (!state.routes) state.routes = [];

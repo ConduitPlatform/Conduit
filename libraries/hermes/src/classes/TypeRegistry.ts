@@ -39,7 +39,7 @@ export class TypeRegistry {
   });
 
   private constructor(private readonly grpcSdk: ConduitGrpcSdk) {
-    this.waitForDatabase().then();
+    this.waitForDatabase().catch(error => ConduitGrpcSdk.Logger.error(error));
     this.grpcSdk.bus!.subscribe('database:create:schema', async syncSchema => {
       const schema = JSON.parse(syncSchema);
       this.setType(schema.name, schema.compiledFields, schema.fieldHash);
@@ -62,34 +62,37 @@ export class TypeRegistry {
    * through gRPC as the module only goes "Serving" after recovering all of its db-registered schemas.
    * */
   async waitForDatabase() {
-    this.grpcSdk.waitForExistence('database').then(() => {
-      this.dbAvailable = true;
-      this.grpcSdk
-        .database!.getSchemas()
-        .then(schemas => {
-          schemas.forEach(schema => {
-            this.removeHiddenFields(schema.fields);
-            this.schemaTypes.set(schema.name, {
-              fields: schema.fields,
-              hash: schema.fieldHash,
-            }); // gRPC fields = compiledFields
+    this.grpcSdk
+      .waitForExistence('database')
+      .then(() => {
+        this.dbAvailable = true;
+        this.grpcSdk
+          .database!.getSchemas()
+          .then(schemas => {
+            schemas.forEach(schema => {
+              this.removeHiddenFields(schema.fields);
+              this.schemaTypes.set(schema.name, {
+                fields: schema.fields,
+                hash: schema.fieldHash,
+              }); // gRPC fields = compiledFields
+            });
+          })
+          .catch(error => {
+            ConduitGrpcSdk.Logger.error(error);
+            // a failed first load is retried (debounced, a few attempts) like any refresh
+            this.refresher.trigger();
           });
-        })
-        .catch(error => {
-          ConduitGrpcSdk.Logger.error(error);
-          // a failed first load is retried (debounced, a few attempts) like any refresh
-          this.refresher.trigger();
-        });
-      // a database restart (or upgrade) may have changed schemas without telling us
-      const rose = createRiseDetector();
-      this.grpcSdk.watchPeer(
-        'database',
-        serving => {
-          if (rose(serving)) this.refresher.trigger();
-        },
-        { edge: 'both', syncInitialState: false },
-      );
-    });
+        // a database restart (or upgrade) may have changed schemas without telling us
+        const rose = createRiseDetector();
+        this.grpcSdk.watchPeer(
+          'database',
+          serving => {
+            if (rose(serving)) this.refresher.trigger();
+          },
+          { edge: 'both', syncInitialState: false },
+        );
+      })
+      .catch(error => ConduitGrpcSdk.Logger.error(error));
   }
 
   private async fetchSchemas() {

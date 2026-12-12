@@ -88,7 +88,14 @@ export class SocketController extends ConduitRouter {
     this.io = new IOServer(this.httpServer, this.options);
     // The adapter also uses pub/sub channels, which keyPrefix doesn't cover,
     // so all of its names carry the deployment prefix explicitly.
-    this.redisClient = grpcSdk.redisManager.getUnprefixedClient();
+    // The adapter duplicates this client for its subscriber and stream readers (the
+    // duplicates inherit the options) and subscribes right away. SUBSCRIBE sent during
+    // the handshake of a (re)connecting client makes ioredis' ready check (INFO) fail
+    // with "Connection in subscriber mode", which reconnects in a loop and rejects every
+    // queued command. Without a ready check there is no INFO to refuse.
+    this.redisClient = grpcSdk.redisManager.getUnprefixedClient({
+      enableReadyCheck: false,
+    });
     const redisPrefix = grpcSdk.redisManager.prefix;
     // Admin (e.g. :3031) and Router (e.g. :3001) are separate Socket.IO
     // servers that share Redis. The adapter defaults would put both on the

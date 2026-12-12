@@ -6,6 +6,8 @@ export interface StartupStep {
 export interface StartupLogger {
   log: (message: string) => void;
   warn: (message: string) => void;
+  /** Progress lines of a start that goes well (lock taken, step done). */
+  info?: (message: string) => void;
 }
 
 /**
@@ -37,9 +39,12 @@ async function runSteps(
   steps: StartupStep[],
   signal: AbortSignal,
   logger: StartupLogger,
+  now: () => number,
 ): Promise<void> {
   for (const step of steps) {
+    const startedAt = now();
     await step.run(signal);
+    logger.info?.(`Startup step "${step.name}" done in ${now() - startedAt}ms`);
     if (signal.aborted) {
       // The steps are idempotent, so finishing without the lease is safe; it can
       // at worst overlap with another instance's run.
@@ -57,6 +62,7 @@ async function attempt(
   runWithLock: RunWithLock,
   attemptNo: number,
   attemptTimeoutMs: number,
+  waitStartedAt: number,
 ): Promise<AttemptResult> {
   let acquired = false;
   let abandoned = false;
@@ -71,7 +77,13 @@ async function attempt(
     if (abandoned) return;
     acquired = true;
     onAcquired();
-    await runSteps(o.steps, signal, o.logger);
+    const waitedMs = o.now() - waitStartedAt;
+    o.logger.info?.(
+      waitedMs > 0
+        ? `Startup lock acquired after waiting ${waitedMs}ms`
+        : 'Startup lock acquired',
+    );
+    await runSteps(o.steps, signal, o.logger, o.now);
     stepsFinished = true;
   }).then(
     () => ({ failed: false as const }),
@@ -135,15 +147,20 @@ export async function runStartupSteps(o: RunStartupStepsOptions): Promise<void> 
   const { runWithLock } = o;
   if (!runWithLock) {
     o.logger.warn('Distributed lock unavailable; running startup steps without it');
-    await runSteps(o.steps, new AbortController().signal, o.logger);
+    await runSteps(o.steps, new AbortController().signal, o.logger, o.now);
     return;
   }
-  const deadline = o.now() + o.waitBudgetMs;
+  const waitStartedAt = o.now();
+  const deadline = waitStartedAt + o.waitBudgetMs;
   for (let attemptNo = 1; ; attemptNo++) {
     // Neither an attempt nor the pause between attempts may run past the deadline,
     // otherwise the unlocked fallback starts later than the documented budget.
     const attemptTimeout = Math.min(o.attemptTimeoutMs, deadline - o.now());
-    if ((await attempt(o, runWithLock, attemptNo, attemptTimeout)) === 'done') return;
+    if (
+      (await attempt(o, runWithLock, attemptNo, attemptTimeout, waitStartedAt)) === 'done'
+    ) {
+      return;
+    }
     const remaining = deadline - o.now();
     if (remaining <= 0) break;
     await o.sleep(Math.min(o.retryDelayMs, remaining));
@@ -152,5 +169,5 @@ export async function runStartupSteps(o: RunStartupStepsOptions): Promise<void> 
   o.logger.warn(
     `Could not acquire the startup lock within ${o.waitBudgetMs}ms; running startup steps without it (they are idempotent)`,
   );
-  await runSteps(o.steps, new AbortController().signal, o.logger);
+  await runSteps(o.steps, new AbortController().signal, o.logger, o.now);
 }

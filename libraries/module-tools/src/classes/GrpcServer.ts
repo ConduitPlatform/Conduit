@@ -160,7 +160,12 @@ export class GrpcServer {
     const self = this;
     this.scheduledRestart = setTimeout(async () => {
       ConduitGrpcSdk.Logger.log('Begin refresh');
-      await self.refresh();
+      try {
+        await self.refresh();
+      } catch (err) {
+        // e.g. the port could not be bound again: logged, not an unhandled rejection
+        ConduitGrpcSdk.Logger.error(err as Error);
+      }
       ConduitGrpcSdk.Logger.log('Refresh complete');
       clearTimeout(self.scheduledRestart);
       self.scheduledRestart = undefined;

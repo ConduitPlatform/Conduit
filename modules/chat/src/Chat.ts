@@ -33,6 +33,7 @@ import {
   ManagedModule,
 } from '@conduitplatform/module-tools';
 import { fileURLToPath } from 'node:url';
+import { socketPushFailed } from './utils/socketPushFailed.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -187,17 +188,21 @@ export default class Chat extends ManagedModule<Config> {
     } catch (e) {
       return callback(grpcCallbackError(e, errors.CHAT_DATABASE_ERROR));
     }
-    this.grpcSdk.router?.socketPush({
-      event: 'join-room',
-      receivers: room.participants as string[],
-      rooms: [room._id],
-    });
-    this.grpcSdk.router?.socketPush({
-      event: 'room-joined',
-      receivers: room.participants as string[],
-      rooms: [],
-      data: JSON.stringify({ room: room._id, roomName: room.name }),
-    });
+    this.grpcSdk.router
+      ?.socketPush({
+        event: 'join-room',
+        receivers: room.participants as string[],
+        rooms: [room._id],
+      })
+      ?.catch(socketPushFailed);
+    this.grpcSdk.router
+      ?.socketPush({
+        event: 'room-joined',
+        receivers: room.participants as string[],
+        rooms: [],
+        data: JSON.stringify({ room: room._id, roomName: room.name }),
+      })
+      ?.catch(socketPushFailed);
     this.grpcSdk.bus?.publish(
       'chat:create:ChatRoom',
       JSON.stringify({
@@ -288,35 +293,39 @@ export default class Chat extends ManagedModule<Config> {
             ConduitGrpcSdk.Logger.error(
               `Failed to persist message ${messageId} in room ${roomId}: ${err.message}`,
             );
-            this.grpcSdk.router?.socketPush({
-              event: 'message:error',
-              receivers: [userId],
-              rooms: [],
-              data: JSON.stringify({
-                _id: messageId,
-                room: roomId,
-                error: errors.MESSAGE_NOT_SAVED.message,
-                conduitCode: 'MESSAGE_NOT_SAVED',
-              }),
-            });
+            this.grpcSdk.router
+              ?.socketPush({
+                event: 'message:error',
+                receivers: [userId],
+                rooms: [],
+                data: JSON.stringify({
+                  _id: messageId,
+                  room: roomId,
+                  error: errors.MESSAGE_NOT_SAVED.message,
+                  conduitCode: 'MESSAGE_NOT_SAVED',
+                }),
+              })
+              ?.catch(socketPushFailed);
           });
       }
 
-      this.grpcSdk.router?.socketPush({
-        event: 'message',
-        receivers: [],
-        rooms: [roomId],
-        data: JSON.stringify({
-          _id: messageId,
-          sender: userId,
-          content: message,
-          message,
-          ...(requestFiles.length > 0 ? { files: requestFiles } : {}),
-          room: roomId,
-          contentType: resolvedType,
-          createdAt,
-        }),
-      });
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'message',
+          receivers: [],
+          rooms: [roomId],
+          data: JSON.stringify({
+            _id: messageId,
+            sender: userId,
+            content: message,
+            message,
+            ...(requestFiles.length > 0 ? { files: requestFiles } : {}),
+            room: roomId,
+            contentType: resolvedType,
+            createdAt,
+          }),
+        })
+        ?.catch(socketPushFailed);
 
       callback(null, {});
     } catch (e: unknown) {
@@ -385,11 +394,13 @@ export default class Chat extends ManagedModule<Config> {
         data: JSON.stringify({ room: room._id, roomName: room.name }),
       })
       ?.then(() => {
-        this.grpcSdk.router?.socketPush({
-          event: 'leave-room',
-          receivers: room.participants as string[],
-          rooms: [room._id],
-        });
+        this.grpcSdk.router
+          ?.socketPush({
+            event: 'leave-room',
+            receivers: room.participants as string[],
+            rooms: [room._id],
+          })
+          ?.catch(socketPushFailed);
       })
       ?.catch(err => ConduitGrpcSdk.Logger.error(err));
 

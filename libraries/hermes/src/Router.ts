@@ -93,7 +93,14 @@ export abstract class ConduitRouter {
 
   // age is in seconds
   protected storeInCache(hashKey: string, data: Indexable, age: number) {
-    this.grpcSdk.state!.setKey('hash-' + hashKey, JSON.stringify(data), age * 1000);
+    // best effort: a cache that cannot be written must not become an unhandled rejection
+    this.grpcSdk
+      .state!.setKey('hash-' + hashKey, JSON.stringify(data), age * 1000)
+      .catch((err: Error) =>
+        ConduitGrpcSdk.Logger.warn(
+          `Could not store response cache entry: ${err.message}`,
+        ),
+      );
   }
 
   registerMiddleware(middleware: ConduitMiddleware, moduleUrl: string) {

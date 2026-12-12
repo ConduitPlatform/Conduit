@@ -85,28 +85,31 @@ export class GraphQLController extends ConduitRouter {
       plugins: [cookiePlugin],
     });
     this._apolloServer = server;
-    server.start().then(() => {
-      this._apollo = expressMiddleware(server, {
-        context: async ({ req, res }) => {
-          const context = (req as any).conduit || {};
-          const headers = req.headers;
-          const cookies = req.cookies || {};
-          const remoteAddress = req.socket?.remoteAddress;
-          return {
-            context,
-            headers,
-            remoteAddress,
-            cookies,
-            setCookie: [],
-            removeCookie: [],
-            res,
-          };
-        },
-      });
-      if (prevServer && prevServer !== server) {
-        prevServer.stop().catch(() => {});
-      }
-    });
+    server
+      .start()
+      .then(() => {
+        this._apollo = expressMiddleware(server, {
+          context: async ({ req, res }) => {
+            const context = (req as any).conduit || {};
+            const headers = req.headers;
+            const cookies = req.cookies || {};
+            const remoteAddress = req.socket?.remoteAddress;
+            return {
+              context,
+              headers,
+              remoteAddress,
+              cookies,
+              setCookie: [],
+              removeCookie: [],
+              res,
+            };
+          },
+        });
+        if (prevServer && prevServer !== server) {
+          prevServer.stop().catch(() => {});
+        }
+      })
+      .catch(error => ConduitGrpcSdk.Logger.error(error));
   }
 
   generateType(
