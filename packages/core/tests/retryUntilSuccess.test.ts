@@ -184,8 +184,10 @@ describe('retryUntilSuccess hooks and limits', () => {
       retryNow: () => {
         throw new Error('subscribe failed');
       },
-      sleep: async ms => {
+      // Resolves a tick later, so that a rejected wake-up promise would win the race.
+      sleep: ms => {
         waits.push(ms);
+        return new Promise<void>(resolve => setImmediate(resolve));
       },
     });
     assert.equal(result, 3);
