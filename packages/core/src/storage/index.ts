@@ -11,8 +11,9 @@ export type ConfigVersionMeta = { version: number; explicit: boolean };
 export class ConfigStorage {
   toBeReconciled: string[] = [];
   reconciling: boolean = false;
+  private reconcileInterval?: NodeJS.Timeout;
   private resolveDbSync!: () => void;
-  /** Settles once the initial database -> Redis config sync has run (or failed). */
+  /** Resolves once the initial database -> Redis config sync has succeeded. */
   readonly dbSynced: Promise<void> = new Promise(resolve => {
     this.resolveDbSync = resolve;
   });
@@ -25,18 +26,23 @@ export class ConfigStorage {
     this.highAvailability();
   }
 
-  onDatabaseAvailable() {
-    this.firstSync()
-      .then(() => {
-        ConduitGrpcSdk.Logger.log('Reconciliation with db successful');
-        this.changeState(false);
-        this.reconcileMonitor();
-      })
-      .catch(() => {
-        this.changeState(false);
-        ConduitGrpcSdk.Logger.error('Reconciliation with db failed!');
-      })
-      .finally(() => this.resolveDbSync());
+  /**
+   * Runs the initial DB -> Redis sync. Rejects when it fails so that the caller can
+   * retry: `dbSynced` stays pending and the reconcile monitor is not started until a
+   * sync has succeeded.
+   */
+  async onDatabaseAvailable() {
+    try {
+      await this.firstSync();
+    } catch (e) {
+      this.changeState(false);
+      ConduitGrpcSdk.Logger.error('Reconciliation with db failed!');
+      throw e;
+    }
+    ConduitGrpcSdk.Logger.log('Reconciliation with db successful');
+    this.changeState(false);
+    this.reconcileMonitor();
+    this.resolveDbSync();
   }
 
   /**
@@ -178,7 +184,8 @@ export class ConfigStorage {
   }
 
   reconcileMonitor() {
-    const reconciliationInterval = setInterval(
+    if (this.reconcileInterval) return;
+    const reconciliationInterval = (this.reconcileInterval = setInterval(
       () => {
         if (this.grpcSdk.isAvailable('database') && this.toBeReconciled.length > 0) {
           this.reconcile();
@@ -187,7 +194,7 @@ export class ConfigStorage {
         // between core instances
       },
       1500 + Math.floor(Math.random() * 300),
-    );
+    ));
 
     process.on('exit', () => {
       clearInterval(reconciliationInterval);
