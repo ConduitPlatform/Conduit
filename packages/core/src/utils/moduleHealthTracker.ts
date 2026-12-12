@@ -74,6 +74,7 @@ export class ModuleHealthTracker {
   /** Module -> sequence number of its latest registration or probe. */
   private readonly recentReports = new Map<string, number>();
   private reportSeq = 0;
+  private stopped = false;
 
   private readonly deps: ModuleHealthTrackerDeps;
 
@@ -81,8 +82,19 @@ export class ModuleHealthTracker {
     this.deps = deps;
   }
 
+  /**
+   * Shutdown has begun: no check result is applied from now on, so nothing lowers or
+   * raises a module, prunes, or writes state. Registrations and probes are still
+   * recorded (they are explicit requests, and a lost one would not be repaired by a
+   * process that is going away), but they start no confirmation.
+   */
+  stop() {
+    this.stopped = true;
+  }
+
   /** Checks all due modules in parallel, then prunes. Never rejects on a module's account. */
   async tick() {
+    if (this.stopped) return;
     const now = this.deps.now();
     const due = this.deps.modules
       .names()
@@ -239,6 +251,7 @@ export class ModuleHealthTracker {
    * the pauses between them, all inside the tick, so the next tick never overlaps.
    */
   private async checkAndApply(name: string) {
+    if (this.stopped) return;
     const entry = this.deps.modules.get(name);
     if (!entry) return;
     const { address } = entry;
@@ -287,6 +300,8 @@ export class ModuleHealthTracker {
     },
     answered: boolean,
   ) {
+    // also covers a check that was already in flight when shutdown began
+    if (this.stopped) return;
     const entry = this.deps.modules.get(name);
     const tracking = this.track(name);
     if (!entry || entry.address !== address || tracking.epoch !== epoch) return;
@@ -315,6 +330,7 @@ export class ModuleHealthTracker {
   }
 
   private startConfirmation(name: string) {
+    if (this.stopped) return;
     if (this.confirming.has(name)) {
       // single-flight; the one in flight may have been made stale by this report
       this.confirming.set(name, true);
@@ -366,6 +382,7 @@ export class ModuleHealthTracker {
   }
 
   private prune() {
+    if (this.stopped) return;
     const { config } = this.deps;
     if (config.pruneAfterMs <= 0 || config.disableRemoval) return;
     const now = this.deps.now();

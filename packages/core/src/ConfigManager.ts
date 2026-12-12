@@ -36,6 +36,7 @@ export default class ConfigManager {
   grpcSdk: ConduitGrpcSdk;
   private readonly serviceDiscovery: ServiceDiscovery;
   private ready = false;
+  private stopped = false;
   private _configStorage: ConfigStorage;
   private adminModule: any;
   private readonly modelsInitializer = createModelsInitializer({
@@ -86,6 +87,17 @@ export default class ConfigManager {
 
   markReady() {
     this.ready = true;
+  }
+
+  /**
+   * Shutdown: stops everything that writes state in the background (service monitor,
+   * state sync, recovery retries, db sync/reconcile timers). Modules stay registered and
+   * Redis state stays as it is. Final.
+   */
+  stop() {
+    this.stopped = true;
+    this.serviceDiscovery.stop();
+    this._configStorage.stop();
   }
 
   /** Resolves when module recovery is done or its bound has passed. */
@@ -372,6 +384,7 @@ export default class ConfigManager {
       {
         attempts: UPDATE_STATE_ATTEMPTS,
         delayMs: UPDATE_STATE_RETRY_MS,
+        isStopped: () => this.stopped,
         onRetry: (attempt, error) =>
           ConduitGrpcSdk.Logger.warn(
             `Config-manager: updating ${name} state failed (attempt ${attempt}/${UPDATE_STATE_ATTEMPTS}), retrying: ${

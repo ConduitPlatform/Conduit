@@ -18,6 +18,12 @@ export type RetryUntilSuccessOptions = {
    * wait ends, however it ends. If it throws, the wait is a plain sleep.
    */
   retryNow?: (retry: () => void) => () => void;
+  /**
+   * Checked before every attempt and after every failure: once true, the loop ends with
+   * a RetryStoppedError instead of trying (or sleeping) again. For shutdown, so that a
+   * retry cannot start work, such as a state write, after it began.
+   */
+  isStopped?: () => boolean;
   /** Test hook; defaults to an unref'd setTimeout. */
   sleep?: (ms: number) => Promise<void>;
   /** Test hook; defaults to Date.now. */
@@ -25,6 +31,13 @@ export type RetryUntilSuccessOptions = {
 };
 
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+export class RetryStoppedError extends Error {
+  constructor() {
+    super('retry stopped: the process is shutting down');
+    this.name = 'RetryStoppedError';
+  }
+}
 
 // unref: a pending retry must not keep the process alive during shutdown.
 const defaultSleep = (ms: number) =>
@@ -41,7 +54,7 @@ export async function retryUntilSuccess<T>(
   task: () => Promise<T>,
   options: RetryUntilSuccessOptions = {},
 ): Promise<T> {
-  const { onRetry, retryNow } = options;
+  const { onRetry, retryNow, isStopped } = options;
   // NaN and Infinity pass through Math.min/max clamps (or poison them), so they
   // fall back to the defaults instead.
   const finiteOr = (value: number | undefined, fallback: number) =>
@@ -59,9 +72,11 @@ export async function retryUntilSuccess<T>(
   const startedAt = now();
   let delayMs = initialDelayMs;
   for (let attempt = 1; ; attempt++) {
+    if (isStopped?.()) throw new RetryStoppedError();
     try {
       return await task();
     } catch (error) {
+      if (isStopped?.()) throw new RetryStoppedError();
       try {
         onRetry?.(attempt, error, delayMs, now() - startedAt);
       } catch {

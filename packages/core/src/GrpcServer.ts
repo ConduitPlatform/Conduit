@@ -15,7 +15,7 @@ import AppConfigSchema from './config/index.js';
 import CoreConfigSchema from './config/config.js';
 import { ServerWritableStream } from '@grpc/grpc-js';
 import ConfigManager from './ConfigManager.js';
-import { retryUntilSuccess } from './utils/retryUntilSuccess.js';
+import { retryUntilSuccess, RetryStoppedError } from './utils/retryUntilSuccess.js';
 import { initializeDatabaseModels } from './utils/initializeDatabaseModels.js';
 import { createServingEdgeWakeUp } from './utils/servingEdge.js';
 import convict from 'convict';
@@ -69,11 +69,16 @@ export class GrpcServer {
         assertSameRpcNames(CONFIG_RPCS, this.configManager.configHandlers());
         await this.configManager.initialize();
         await this.bootstrapSdkComponents();
+        // a signal arrived during bootstrap: the shutdown sequence owns the exit
+        if (this.shuttingDown) return;
         this.server.start();
         ConduitGrpcSdk.Logger.log(`gRPC server listening on: ${_url}`);
       })
       .catch(err => {
         ConduitGrpcSdk.Logger.error(err);
+        // the shutdown sequence owns the exit code (and failures are expected while the
+        // server it is stopping is still being set up)
+        if (this.shuttingDown) return;
         process.exit(-1);
       });
   }
@@ -86,9 +91,53 @@ export class GrpcServer {
 
   private _initialized = false;
   private _ready = false;
+  private shuttingDown = false;
+  private backgroundStopped = false;
 
   get initialized() {
     return this._initialized;
+  }
+
+  /** Core finished bootstrap and registry recovery (what `readiness` reports). */
+  isReady(): boolean {
+    return this._ready;
+  }
+
+  isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  /**
+   * First step of a graceful shutdown: `readiness` (gRPC and HTTP /ready) goes
+   * NOT_SERVING so the pod leaves the Service. `""` and `liveness` are unchanged and
+   * every RPC is still served.
+   */
+  beginShutdown() {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+    // core's own SDK must not re-register or probe core while it goes away
+    this._grpcSdk?.beginShutdown();
+    // readiness watchers re-read their status when notified
+    this.events.emit('grpc-health-change:Core', this._serviceHealthState);
+  }
+
+  /** Stops what writes state in the background; see ConfigManager.stop. */
+  stopBackground() {
+    this.backgroundStopped = true;
+    this.configManager?.stop();
+    this.adminModule?.stopBackground();
+  }
+
+  tryShutdownGrpc() {
+    return this.server.tryShutdown();
+  }
+
+  forceShutdownGrpc() {
+    this.server.forceShutdown();
+  }
+
+  closeHttp(budgetMs: number): Promise<void> {
+    return this.adminModule?.closeHttp(budgetMs) ?? Promise.resolve();
   }
 
   isGrpcServing(): boolean {
@@ -142,6 +191,7 @@ export class GrpcServer {
     // waits for registry recovery too (bounded, and started well before this point):
     // otherwise they would call a core whose module list is still being rebuilt.
     await this.configManager.recovered();
+    if (this.shuttingDown) return;
     this.configManager.markReady();
     this._ready = true;
     this.serviceHealthState = HealthCheckStatus.SERVING;
@@ -165,7 +215,11 @@ export class GrpcServer {
         );
         try {
           await initializeDatabaseModels({
-            retry: retryUntilSuccess,
+            retry: (task, options) =>
+              retryUntilSuccess(task, {
+                ...options,
+                isStopped: () => this.backgroundStopped,
+              }),
             initializeModels: () => this.configManager.initializeModels(),
             onReady: () => this.adminModule.handleDatabase(),
             logger: ConduitGrpcSdk.Logger,
@@ -176,6 +230,7 @@ export class GrpcServer {
         }
       })
       .catch(err => {
+        if (err instanceof RetryStoppedError) return;
         ConduitGrpcSdk.Logger.error(err);
       });
   }
@@ -190,6 +245,7 @@ export class GrpcServer {
     return coreHealthStatus(service, {
       ready: this._ready,
       bootstrapState: this._serviceHealthState,
+      shuttingDown: this.shuttingDown,
     }) as HealthCheckStatus;
   }
 

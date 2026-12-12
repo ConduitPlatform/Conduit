@@ -17,7 +17,8 @@ import { ServiceMonitor } from './ServiceMonitor.js';
 import { isEmpty } from 'lodash-es';
 import { parseConfigBusMessage } from '../configBus.js';
 import { callerOwnsModule, isValidHealthStatus } from './registrationChecks.js';
-import { retryUntilSuccess } from '../utils/retryUntilSuccess.js';
+import { retryUntilSuccess, RetryStoppedError } from '../utils/retryUntilSuccess.js';
+import { createRearmingLoop } from '../utils/rearmingLoop.js';
 import { upsertModuleInState } from '../utils/moduleState.js';
 import { withTimeout } from '../utils/withTimeout.js';
 import { subscribeBounded } from '../utils/boundedSubscribe.js';
@@ -52,7 +53,8 @@ export class ServiceDiscovery {
   private readonly _serviceRegistry: ServiceRegistry;
   private readonly _serviceMonitor: ServiceMonitor;
   private busSubscribed = false;
-  private stateSyncTimer?: NodeJS.Timeout;
+  private stateSyncLoop?: ReturnType<typeof createRearmingLoop>;
+  private stopped = false;
   private stateSyncFailing = false;
   private readonly stateListeners: ((state: Indexable) => void)[] = [];
   private resolveRecovered!: () => void;
@@ -76,21 +78,36 @@ export class ServiceDiscovery {
    * Starts recovery from the persisted state and, once it is done (or its bound has
    * passed), the monitor and the state sync. `recovered` settles at that point.
    */
+  /**
+   * Shutdown: the monitor, the state sync and the recovery retries stop, so that
+   * nothing lowers or prunes modules or writes Redis state from now on. Modules are not
+   * deregistered and the state is left as it is: another core, or this one after a
+   * restart, recovers from it. Final.
+   */
+  stop() {
+    this.stopped = true;
+    this._serviceMonitor.stop();
+    this.stateSyncLoop?.stop();
+  }
+
   beginMonitors() {
     // Running without monitors would leave dead modules marked serving forever, so
     // a failed state read (e.g. Redis unavailable) is retried instead of skipped.
     retryUntilSuccess(() => this.recoverFromState(), {
       maxDelayMs: RECOVERY_MAX_RETRY_DELAY_MS,
+      isStopped: () => this.stopped,
       onRetry: (attempt, error, delayMs) =>
         ConduitGrpcSdk.Logger.error(
           `SD: state recovery failed (attempt ${attempt}, retrying in ${delayMs}ms): ${describe(error)}`,
         ),
     })
       .then(() => {
+        if (this.stopped) return;
         this._serviceMonitor.beginMonitors();
         this.beginStateSync();
       })
       .catch(error => {
+        if (error instanceof RetryStoppedError) return;
         ConduitGrpcSdk.Logger.error(error as Error);
       })
       .finally(() => this.resolveRecovered());
@@ -207,28 +224,24 @@ export class ServiceDiscovery {
    */
   private beginStateSync() {
     const intervalMs = readMonitorConfig(process.env).stateSyncIntervalMs;
-    if (intervalMs <= 0 || this.stateSyncTimer) return;
-    const arm = () => {
-      this.stateSyncTimer = setTimeout(() => {
-        this.syncState()
-          .then(() => {
-            if (this.stateSyncFailing) {
-              ConduitGrpcSdk.Logger.info('SD: state sync recovered');
-              this.stateSyncFailing = false;
-            }
-          })
-          .catch(error => {
-            // once per outage, not every interval
-            if (!this.stateSyncFailing) {
-              this.stateSyncFailing = true;
-              ConduitGrpcSdk.Logger.error(`SD: state sync failed: ${describe(error)}`);
-            }
-          })
-          .finally(arm);
-      }, intervalMs);
-      this.stateSyncTimer.unref();
-    };
-    arm();
+    if (intervalMs <= 0 || this.stateSyncLoop || this.stopped) return;
+    this.stateSyncLoop = createRearmingLoop({
+      run: async () => {
+        await this.syncState();
+        if (this.stateSyncFailing) {
+          ConduitGrpcSdk.Logger.info('SD: state sync recovered');
+          this.stateSyncFailing = false;
+        }
+      },
+      intervalMs,
+      onError: error => {
+        // once per outage, not every interval
+        if (this.stopped || this.stateSyncFailing) return;
+        this.stateSyncFailing = true;
+        ConduitGrpcSdk.Logger.error(`SD: state sync failed: ${describe(error)}`);
+      },
+    });
+    this.stateSyncLoop.start();
   }
 
   /** Called with the parsed Redis state after every successful sync. */
@@ -250,6 +263,8 @@ export class ServiceDiscovery {
         throw new Error(`persisted state is not valid JSON: ${describe(error)}`);
       }
     }
+    // shutdown began while the state was being read: no adoption, no write
+    if (this.stopped) return;
     // a snapshot, forgotten only once this sync is through: a failed write must not
     // cost the next sync the knowledge of which registrations are fresher than Redis
     const reports = this._serviceMonitor.recentReportsSnapshot();
@@ -271,7 +286,7 @@ export class ServiceDiscovery {
       }
     }
     const writes = actions.filter(a => a.type === 'write' || a.type === 'write-address');
-    if (writes.length > 0) {
+    if (writes.length > 0 && !this.stopped) {
       await withTimeout(
         'writing state',
         () =>

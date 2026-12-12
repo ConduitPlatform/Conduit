@@ -9,6 +9,7 @@ import { removeModuleFromState } from '../utils/moduleState.js';
 import { ModuleHealthTracker } from '../utils/moduleHealthTracker.js';
 import { createFailureLogThrottle } from '../utils/failureLogThrottle.js';
 import { type CheckOutcome, readMonitorConfig } from '../utils/moduleHealthState.js';
+import { createRearmingLoop } from '../utils/rearmingLoop.js';
 
 /*
  * Wires the health tracker (utils/moduleHealthTracker) to the gRPC SDK, the service
@@ -23,6 +24,19 @@ export class ServiceMonitor {
   private readonly config = readMonitorConfig(process.env);
   private readonly tracker: ModuleHealthTracker;
   private started = false;
+  private readonly tickLoop = createRearmingLoop({
+    run: async () => {
+      try {
+        await this.tracker.tick();
+      } finally {
+        // watchers get the full list on every tick, as a heartbeat
+        if (!this.tickLoop.stopped) this.moduleRegister.emit('serving-modules-update');
+      }
+    },
+    intervalMs: this.config.intervalMs,
+    onError: error =>
+      ConduitGrpcSdk.Logger.error(`SD/health: monitor tick failed: ${describe(error)}`),
+  });
   private readonly failureLog = createFailureLogThrottle();
 
   private constructor(
@@ -87,7 +101,16 @@ export class ServiceMonitor {
     ConduitGrpcSdk.Logger.log(
       `Service discovery monitoring interval set to ${this.config.intervalMs}ms`,
     );
-    this.scheduleTick();
+    this.tickLoop.start();
+  }
+
+  /**
+   * Shutdown: no more ticks, and no check result is applied, so nothing lowers or
+   * prunes modules or writes state while this core goes away. Final.
+   */
+  stop() {
+    this.tickLoop.stop();
+    this.tracker.stop();
   }
 
   /**
@@ -146,25 +169,6 @@ export class ServiceMonitor {
 
   forgetRecentReports(snapshot: ReadonlyMap<string, number>) {
     this.tracker.forgetRecentReports(snapshot);
-  }
-
-  private scheduleTick() {
-    const timer = setTimeout(() => {
-      this.tracker
-        .tick()
-        .catch(error => {
-          ConduitGrpcSdk.Logger.error(
-            `SD/health: monitor tick failed: ${describe(error)}`,
-          );
-        })
-        .finally(() => {
-          // watchers get the full list on every tick, as a heartbeat
-          this.moduleRegister.emit('serving-modules-update');
-          this.scheduleTick();
-        });
-    }, this.config.intervalMs);
-    // must not keep the process alive during shutdown
-    timer.unref();
   }
 
   /*

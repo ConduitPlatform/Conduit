@@ -62,6 +62,7 @@ import { ReadinessService } from '../health/ReadinessService.js';
 import type { CoreHealthProvider } from '../health/types.js';
 import { stripUndeclaredConfigParams } from '../utils/stripUndeclaredConfigParams.js';
 import { adminSocketNamespace } from './realtime/namespace.js';
+import { closeHttpServer } from '../utils/coreShutdown.js';
 import {
   adminRouteFromBusMessage,
   adminRoutesFromState,
@@ -82,6 +83,7 @@ export default class AdminModule {
   private databaseHandled = false;
   private hasAppliedMiddleware: string[] = [];
   private _refreshTimeout: NodeJS.Timeout | null = null;
+  private stopped = false;
   readonly configManager: any;
 
   constructor(
@@ -734,12 +736,44 @@ export default class AdminModule {
     });
   }
 
+  /** Shutdown: the stored-middleware refresh (it writes to the database) no longer runs. */
+  stopBackground() {
+    this.stopped = true;
+    if (this._refreshTimeout) {
+      clearTimeout(this._refreshTimeout);
+      this._refreshTimeout = null;
+    }
+  }
+
+  /**
+   * Shutdown: stops accepting HTTP connections, lets in-flight requests finish within
+   * `budgetMs`, then destroys what is left. The realtime (socket.io) server is closed
+   * with its Redis adapter connection: its connections are long-lived by nature.
+   */
+  async closeHttp(budgetMs: number) {
+    const closing = closeHttpServer(this._router.server, budgetMs, ms =>
+      ConduitGrpcSdk.Sleep(ms).then(() => undefined),
+    );
+    try {
+      this._router.stopSockets();
+    } catch (error) {
+      ConduitGrpcSdk.Logger.warn(`Closing admin sockets failed: ${String(error)}`);
+    }
+    if ((await closing) === 'forced') {
+      ConduitGrpcSdk.Logger.warn(
+        `Admin HTTP server still had open connections after ${budgetMs}ms, destroyed`,
+      );
+    }
+  }
+
   scheduleMiddlewareApply() {
+    if (this.stopped) return;
     if (this._refreshTimeout) {
       clearTimeout(this._refreshTimeout);
       this._refreshTimeout = null;
     }
     this._refreshTimeout = setTimeout(() => {
+      if (this.stopped) return;
       try {
         this.applyStoredMiddleware();
       } catch (err) {

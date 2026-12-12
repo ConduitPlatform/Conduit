@@ -14,6 +14,8 @@ export async function retryBounded<T>(
     attempts: number;
     delayMs: number;
     sleep?: (ms: number) => Promise<void>;
+    /** Once true, a failed attempt is final: shutdown must not start more writes. */
+    isStopped?: () => boolean;
     onRetry?: (attempt: number, error: unknown) => void;
   },
 ): Promise<T> {
@@ -22,13 +24,14 @@ export async function retryBounded<T>(
     try {
       return await task();
     } catch (error) {
-      if (attempt >= options.attempts) throw error;
+      if (attempt >= options.attempts || options.isStopped?.()) throw error;
       try {
         options.onRetry?.(attempt, error);
       } catch {
         // reporting must not end the retries
       }
       await sleep(options.delayMs);
+      if (options.isStopped?.()) throw error;
     }
   }
 }

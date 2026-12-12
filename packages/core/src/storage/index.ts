@@ -2,11 +2,11 @@
 import { ConduitGrpcSdk, type FindManyOptions } from '@conduitplatform/grpc-sdk';
 import * as models from '../models/index.js';
 import { ServiceDiscovery } from '../service-discovery/index.js';
-import { clearInterval } from 'timers';
 import { ServiceRegistry } from '../service-discovery/ServiceRegistry.js';
 import { parseConfigBusMessage } from '../configBus.js';
 import { isRemoteReconcileStale } from '../utils/reconcileFlag.js';
 import { shouldWaitForDbSync } from '../utils/dbSyncWait.js';
+import { RetryStoppedError } from '../utils/retryUntilSuccess.js';
 
 export type ConfigVersionMeta = { version: number; explicit: boolean };
 
@@ -18,6 +18,8 @@ export class ConfigStorage {
   private remoteReconcilingSince?: number;
   private warnedStaleReconcile = false;
   private reconcileInterval?: NodeJS.Timeout;
+  private stopped = false;
+  private onProcessExit?: () => void;
   private resolveDbSync!: () => void;
   private dbSyncDeadline?: NodeJS.Timeout;
   /**
@@ -44,6 +46,7 @@ export class ConfigStorage {
    * the sync, until one has succeeded.
    */
   async onDatabaseAvailable() {
+    if (this.stopped) throw new RetryStoppedError();
     try {
       await this.firstSync();
     } catch (e) {
@@ -58,6 +61,23 @@ export class ConfigStorage {
   }
 
   /**
+   * Shutdown: the reconcile monitor and the db-sync deadline stop, and no reconcile or
+   * initial sync starts from now on, so nothing writes to the database or Redis in the
+   * background. Final. Waiters on `dbSynced` are released (they would otherwise only be
+   * released by the deadline timer, which no longer fires).
+   */
+  stop() {
+    this.stopped = true;
+    if (this.reconcileInterval) clearInterval(this.reconcileInterval);
+    this.reconcileInterval = undefined;
+    if (this.onProcessExit) process.removeListener('exit', this.onProcessExit);
+    this.onProcessExit = undefined;
+    clearTimeout(this.dbSyncDeadline);
+    this.dbSyncDeadline = undefined;
+    this.resolveDbSync();
+  }
+
+  /**
    * Called when the first attempt to initialize the database models starts. Past
    * the deadline, config reads stop waiting for a sync that keeps failing (the
    * database is unreachable, or a migration is broken): they would read the same
@@ -65,6 +85,7 @@ export class ConfigStorage {
    * that is merely slow to come up is normally synced within seconds.
    */
   startDbSyncDeadline(deadlineMs = 30_000) {
+    if (this.stopped) return;
     // replaces a deadline that a waiting read started early (see waitForDbSync)
     clearTimeout(this.dbSyncDeadline);
     // unref: must not keep the process alive during shutdown.
@@ -229,10 +250,14 @@ export class ConfigStorage {
   }
 
   reconcileMonitor() {
-    if (this.reconcileInterval) return;
+    if (this.reconcileInterval || this.stopped) return;
     const reconciliationInterval = (this.reconcileInterval = setInterval(
       () => {
-        if (this.grpcSdk.isAvailable('database') && this.toBeReconciled.length > 0) {
+        if (
+          !this.stopped &&
+          this.grpcSdk.isAvailable('database') &&
+          this.toBeReconciled.length > 0
+        ) {
           this.reconcile();
         }
         // add a random extra amount to mitigate race-conditions,
@@ -241,12 +266,12 @@ export class ConfigStorage {
       1500 + Math.floor(Math.random() * 300),
     ));
 
-    process.on('exit', () => {
-      clearInterval(reconciliationInterval);
-    });
+    this.onProcessExit = () => clearInterval(reconciliationInterval);
+    process.on('exit', this.onProcessExit);
   }
 
   reconcile() {
+    if (this.stopped) return;
     this.changeState(true);
     const promises = this.toBeReconciled.map(moduleName => {
       return Promise.all([
