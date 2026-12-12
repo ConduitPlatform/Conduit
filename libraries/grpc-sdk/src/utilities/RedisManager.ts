@@ -11,13 +11,79 @@ function isCluster(details: unknown): details is RedisClusterDetails {
   return !!details && Object.prototype.hasOwnProperty.call(details, 'nodes');
 }
 
+/** At most one forced reconnect-and-resend per client in this window. */
+export const READONLY_RECONNECT_WINDOW_MS = 10_000;
+
+export function isReadonlyError(err: unknown): boolean {
+  return !!(err as Error | undefined)?.message?.includes('READONLY');
+}
+
 /**
- * A READONLY reply means the connection still points at a master that was demoted
+ * A READONLY reply means the connection points at a master that was demoted
  * (Sentinel/cluster failover). The socket stays open, so ioredis would never reconnect
- * by itself. 2 = reconnect and resend the failed command.
+ * by itself, hence 2 = reconnect and resend the failed command. Against a node that
+ * stays a replica (misconfigured host, a Service balancing over master and replicas)
+ * that would reconnect about 20 times a second and the command would never settle, so
+ * only one forced reconnect is allowed per window: within it the command rejects.
+ * @param lastForcedAt when the previous forced reconnect was granted, if any
  */
-export function reconnectOnReadonly(err: Error): boolean | 1 | 2 {
-  return err?.message?.includes('READONLY') ? 2 : false;
+export function decideReadonlyReconnect(
+  err: unknown,
+  lastForcedAt: number | undefined,
+  now: number,
+  windowMs: number = READONLY_RECONNECT_WINDOW_MS,
+): 2 | false {
+  if (!isReadonlyError(err)) return false;
+  if (lastForcedAt !== undefined && now - lastForcedAt < windowMs) return false;
+  return 2;
+}
+
+/**
+ * A `reconnectOnError` for ONE client (the state is per client): applies
+ * `decideReadonlyReconnect` and reports the READONLY condition once per outage and its
+ * end, i.e. once no READONLY was seen for two windows.
+ */
+export function createReadonlyReconnect(
+  options: {
+    log?: (message: string) => void;
+    now?: () => number;
+    windowMs?: number;
+    /** arms the timer that detects the end of the condition; must not keep the process alive */
+    schedule?: (fn: () => void, ms: number) => void;
+  } = {},
+): (err: Error) => 2 | false {
+  const {
+    log = (m: string) => getLogger().warn(m),
+    now = Date.now,
+    windowMs = READONLY_RECONNECT_WINDOW_MS,
+    schedule = (fn: () => void, ms: number) => setTimeout(fn, ms).unref(),
+  } = options;
+  let lastForcedAt: number | undefined;
+  let lastSeenAt = 0;
+  let reported = false;
+  const checkRecovered = () => {
+    const quietFor = now() - lastSeenAt;
+    if (quietFor < 2 * windowMs) return schedule(checkRecovered, 2 * windowMs - quietFor);
+    reported = false;
+    log('Redis accepts writes again (no READONLY replies lately)');
+  };
+  return (err: Error) => {
+    if (!isReadonlyError(err)) return false;
+    const t = now();
+    lastSeenAt = t;
+    if (!reported) {
+      reported = true;
+      log(
+        'Redis answered READONLY: the connection points at a read-only replica ' +
+          '(failover in progress, or a configured host that is not the master). ' +
+          `Reconnecting at most once per ${windowMs / 1000}s; other writes fail until it recovers`,
+      );
+      schedule(checkRecovered, 2 * windowMs);
+    }
+    const decision = decideReadonlyReconnect(err, lastForcedAt, t, windowMs);
+    if (decision === 2) lastForcedAt = t;
+    return decision;
+  };
 }
 
 const outageLogged = new WeakSet<object>();
@@ -135,7 +201,7 @@ export class RedisManager {
         maxRetriesPerRequest: null,
       };
       // a function given in the config wins
-      redisOptions.reconnectOnError ??= reconnectOnReadonly;
+      redisOptions.reconnectOnError ??= createReadonlyReconnect();
       const cluster = new Cluster(this.redisConnection.nodes, {
         ...clusterOptions,
         keyPrefix,
@@ -149,7 +215,7 @@ export class RedisManager {
       ...rest,
       keyPrefix,
     };
-    standaloneOptions.reconnectOnError ??= reconnectOnReadonly;
+    standaloneOptions.reconnectOnError ??= createReadonlyReconnect();
     const client = new Redis(standaloneOptions);
     attachOutageLogger(client);
     return client;

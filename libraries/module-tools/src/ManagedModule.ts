@@ -159,7 +159,11 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     if (this._shutdownHandlersInstalled) return;
     this._shutdownHandlersInstalled = true;
     const controller = createShutdownController({
-      beginShutdown: () => this.beginShutdown(),
+      beginShutdown: () => {
+        this.beginShutdown();
+        // stop re-registering and probing core; absent on older SDK versions
+        (this.grpcSdk as { beginShutdown?: () => void }).beginShutdown?.();
+      },
       // nothing to drain if core never learned about this replica
       drainMs: () =>
         this.registered ? parseNonNegativeIntEnv(process.env.SHUTDOWN_DRAIN_MS, 5000) : 0,

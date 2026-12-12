@@ -35,6 +35,7 @@ import {
 } from './utilities/GrpcSdkContext.js';
 import { checkModuleHealth, ConduitModule } from './classes/index.js';
 import { Client, CompatServiceDefinition } from 'nice-grpc';
+import type { CoreStatusDetail } from './modules/config/index.js';
 import { status } from '@grpc/grpc-js';
 import {
   AwaitPeerOptions,
@@ -99,6 +100,10 @@ class ConduitGrpcSdk {
   private readonly _moduleServing = new Map<string, boolean>();
   private readonly _recovery = new SingleFlight();
   private _watchingModules = false;
+  private _shuttingDown = false;
+  private newCoreBackoff = () => new Backoff(250, 2000);
+  // a quiet reconnect (see CoreStatusDetail) that takes longer than this is reported
+  private quietReconnectMs = 5000;
   private readonly _monitorEpochs = new Map<string, number>();
 
   constructor(
@@ -338,31 +343,61 @@ class ConduitGrpcSdk {
     this._initialize();
   }
 
-  async connectToCore() {
-    ConduitGrpcSdk.Logger.log('Waiting for Core...');
+  /**
+   * Resolves once core answers SERVING. With a quiet `detail` (see CoreStatusDetail)
+   * nothing is logged while that happens promptly: an expected stream recycle ends with
+   * a reconnect that takes milliseconds.
+   */
+  async connectToCore(detail?: CoreStatusDetail) {
+    let quiet = detail?.quiet ?? false;
+    const goLoud = () => {
+      if (!quiet) return;
+      quiet = false;
+      detail!.onSlow();
+      ConduitGrpcSdk.Logger.log('Waiting for Core...');
+    };
+    if (!quiet) ConduitGrpcSdk.Logger.log('Waiting for Core...');
+    const slowTimer = quiet ? setTimeout(goLoud, this.quietReconnectMs) : undefined;
+    slowTimer?.unref();
     // a core that is still booting answers NOT_SERVING (or nothing); do not spin on it
-    const backoff = new Backoff(250, 2000);
+    const backoff = this.newCoreBackoff();
     const waitingLog = new LogThrottle(10_000);
     waitingLog.shouldLog(); // the message above is the first
-    while (true) {
-      try {
-        this.core.openConnection();
-        const state = await this.core.check();
-        if ((state as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING) {
-          ConduitGrpcSdk.Logger.log('Core connection established');
-          return;
+    try {
+      while (!this._shuttingDown) {
+        try {
+          this.core.openConnection();
+          const state = await this.core.check();
+          if ((state as unknown as HealthCheckStatus) === HealthCheckStatus.SERVING) {
+            if (!quiet) ConduitGrpcSdk.Logger.log('Core connection established');
+            return;
+          }
+        } catch (err) {
+          if ((err as GrpcError).code === status.PERMISSION_DENIED) {
+            ConduitGrpcSdk.Logger.error(err as Error);
+            throw err;
+          }
         }
-      } catch (err) {
-        if ((err as GrpcError).code === status.PERMISSION_DENIED) {
-          ConduitGrpcSdk.Logger.error(err as Error);
-          throw err;
+        goLoud();
+        if (waitingLog.shouldLog()) {
+          ConduitGrpcSdk.Logger.log('Still waiting for Core...');
         }
+        await sleep(backoff.next());
       }
-      if (waitingLog.shouldLog()) {
-        ConduitGrpcSdk.Logger.log('Still waiting for Core...');
-      }
-      await sleep(backoff.next());
+    } finally {
+      clearTimeout(slowTimer);
     }
+  }
+
+  /**
+   * The module is shutting down: from now on the SDK does not re-register with core,
+   * send health probes to it, restart the module-list stream or complain about core.
+   * Idempotent. Call it at the start of a graceful shutdown.
+   */
+  beginShutdown() {
+    if (this._shuttingDown) return;
+    this._shuttingDown = true;
+    this._config?.beginShutdown();
   }
 
   watchModules() {
@@ -372,7 +407,9 @@ class ConduitGrpcSdk {
     emitter.on('serving-modules-update', (modules: ModuleListResponse_ModuleResponse[]) =>
       this.onModuleList(modules, emitter),
     );
-    emitter.on('core-status-update', () => this.recoverCoreConnection());
+    emitter.on('core-status-update', (_status: unknown, detail?: CoreStatusDetail) =>
+      this.recoverCoreConnection(detail),
+    );
     // after the listeners, so that nothing the stream delivers first is missed
     this.config.watchModules().catch(() => {});
   }
@@ -382,16 +419,16 @@ class ConduitGrpcSdk {
    * `_initialize` again, which re-registers and reopens the stream. Single-flight, so
    * that repeated notifications do not start parallel waits.
    */
-  private recoverCoreConnection() {
-    if (!this._recovery.acquire()) return;
-    this.connectToCore()
+  private recoverCoreConnection(detail?: CoreStatusDetail) {
+    if (this._shuttingDown || !this._recovery.acquire()) return;
+    this.connectToCore(detail)
       .then(() => {
         this._recovery.release();
         this._initialize();
       })
       .catch(() => {
         // connectToCore only gives up on PERMISSION_DENIED
-        process.exit(-1);
+        if (!this._shuttingDown) process.exit(-1);
       });
   }
 
@@ -419,7 +456,9 @@ class ConduitGrpcSdk {
       }
     }
     // keeps its own dedup of events; follows the communications module's state
+    // (the communications module itself has no clients to its legacy names)
     const communications = modules.find(m => m.moduleName === 'communications');
+    if (this.name === 'communications') return;
     if (communications) {
       this.syncCommunicationsLegacyClients(
         communications.serving,
@@ -944,6 +983,7 @@ class ConduitGrpcSdk {
   }
 
   private _initialize() {
+    if (this._shuttingDown) return;
     if (this._initialized) {
       this._config?.openConnection();
       this._admin?.openConnection();

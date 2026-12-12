@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { Config } from './index.js';
+import { Config, isPermanentRegistrationError } from './index.js';
+import { getLogger, setLogger } from '../../utilities/GrpcSdkContext.js';
 import { HealthCheckStatus } from '../../types/index.js';
 import { StreamRestartPolicy } from '../../utilities/singleFlight.js';
 import { Backoff } from '../../utilities/backoff.js';
@@ -219,6 +220,191 @@ describe('Config.watchModules', () => {
       logger.error = original;
     }
     assert.equal(calls, 3); // initial list + two stream messages
+    config.closeConnection();
+  });
+});
+
+/** Collects what the SDK logs, as `level: message`, while `run` executes. */
+async function captureLogs(run: () => Promise<void>) {
+  const lines: string[] = [];
+  const previous = getLogger();
+  const rec = (level: string) => (m: unknown) => {
+    lines.push(`${level}: ${(m as Error)?.message ?? m}`);
+  };
+  setLogger({
+    log: rec('log'),
+    info: rec('info'),
+    warn: rec('warn'),
+    error: rec('error'),
+    verbose: rec('verbose'),
+    http: rec('http'),
+  } as any);
+  try {
+    await run();
+  } finally {
+    setLogger(previous);
+  }
+  return lines;
+}
+
+describe('Config.watchModules orchestration', () => {
+  it('releases the stream only after the restart delay', async () => {
+    const { config, fake } = createConfig();
+    (config as any).streamRestart = new StreamRestartPolicy(40, 40, 10_000);
+    const first = config.watchModules(); // its stream ends at once
+    await until(() => fake.streams === 1, 'the first stream');
+    await tick(10); // now waiting out the delay
+    await config.watchModules(); // must not open a second stream meanwhile
+    assert.equal(fake.streams, 1);
+    await first;
+    config.closeConnection();
+  });
+
+  it('stops the registration retries of the connection whose stream ended', async () => {
+    const { config, fake } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    fake.registerFailures = 1_000_000;
+    assert.equal(await config.reRegister(), false);
+    await until(() => fake.registrations.length >= 4, 'retries running');
+    await config.watchModules(); // the stream ends at once, nothing re-registers
+    const sent = fake.registrations.length;
+    await tick(30);
+    const after = fake.registrations.length;
+    fake.registerFailures = 0; // lets a retry loop that did not stop end
+    assert.equal(after, sent);
+    config.closeConnection();
+  });
+
+  it('logs a stream that was healthy for a while ending as one info line', async () => {
+    const { config } = createConfig();
+    (config as any).streamRestart = new StreamRestartPolicy(1, 2, 0);
+    const details: any[] = [];
+    config.getModuleWatcher().on('core-status-update', (_s, d) => details.push(d));
+    const lines = await captureLogs(() => config.watchModules());
+    assert.deepEqual(lines, [
+      'info: Stream to core recycled, reconnecting (ended by the server)',
+    ]);
+    assert.equal(details[0].quiet, true);
+    const slow = await captureLogs(async () => details[0].onSlow());
+    assert.deepEqual(slow, ['warn: Core unhealthy']);
+    config.closeConnection();
+  });
+
+  it('logs as before when the stream did not live long', async () => {
+    const { config, fake } = createConfig();
+    fake.stream = async function* () {
+      throw grpcError(14);
+    };
+    const details: any[] = [];
+    config.getModuleWatcher().on('core-status-update', (_s, d) => details.push(d));
+    const lines = await captureLogs(() => config.watchModules());
+    assert.deepEqual(lines, [
+      'warn: Module stream to core failed: grpc 14',
+      'warn: Core unhealthy',
+    ]);
+    assert.equal(details[0].quiet, false);
+    config.closeConnection();
+  });
+
+  it('reports a permanent moduleList failure once a minute', async () => {
+    const { config, fake } = createConfig();
+    (config as any)._client.moduleList = async () => {
+      throw grpcError(7);
+    };
+    const details: any[] = [];
+    config.getModuleWatcher().on('core-status-update', (_s, d) => details.push(d));
+    const lines = await captureLogs(async () => {
+      await config.watchModules();
+      await config.watchModules();
+      await config.watchModules();
+    });
+    assert.equal(lines.filter(l => /stream to core failed/.test(l)).length, 1);
+    assert.deepEqual(
+      details.map(d => d.quiet),
+      [false, true, true],
+    );
+    assert.equal(fake.streams, 0);
+    config.closeConnection();
+  });
+});
+
+describe('Config registration errors', () => {
+  it('knows the permanent codes', () => {
+    for (const code of [3, 7, 16])
+      assert.equal(isPermanentRegistrationError(grpcError(code)), true);
+    for (const code of [1, 5, 14])
+      assert.equal(isPermanentRegistrationError(grpcError(code)), false);
+    assert.equal(isPermanentRegistrationError(new Error('x')), false);
+    assert.equal(isPermanentRegistrationError(undefined), false);
+  });
+
+  it('does not retry a permanent refusal and logs it once', async () => {
+    const { config, fake } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    (config as any)._client.registerModule = async (req: any) => {
+      fake.registrations.push(req);
+      throw grpcError(7);
+    };
+    const lines = await captureLogs(async () => {
+      assert.equal(await config.reRegister(), false);
+      await tick(30);
+    });
+    assert.equal(fake.registrations.length, 2);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^error: .*refused/);
+    config.closeConnection();
+  });
+});
+
+describe('Config.beginShutdown', () => {
+  it('stops registering, probing and streaming, and is idempotent', async () => {
+    const { config, fake } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    config.beginShutdown();
+    config.beginShutdown();
+    assert.equal(await config.reRegister(), true);
+    config.moduleHealthProbe('mod', 'mod:5000');
+    await config.watchModules();
+    await tick(10);
+    assert.equal(fake.registrations.length, 1);
+    assert.equal(fake.probes, 0);
+    assert.equal(fake.streams, 0);
+    config.closeConnection();
+  });
+
+  it('stops pending registration retries', async () => {
+    const { config, fake } = createConfig();
+    await config.registerModule('mod', 'mod:5000', HealthCheckStatus.SERVING);
+    fake.registerFailures = 1_000_000;
+    await config.reRegister();
+    await until(() => fake.registrations.length >= 3, 'retries running');
+    config.beginShutdown();
+    await tick(10); // an attempt in flight may still finish
+    const sent = fake.registrations.length;
+    await tick(30);
+    const after = fake.registrations.length;
+    fake.registerFailures = 0; // lets a retry loop that did not stop end
+    assert.equal(after, sent);
+    config.closeConnection();
+  });
+
+  it('is silent when a running stream ends and does not ask for a reconnect', async () => {
+    const { config, fake } = createConfig();
+    let end!: () => void;
+    fake.stream = async function* () {
+      await new Promise<void>(resolve => (end = resolve));
+    };
+    const recoveries: unknown[] = [];
+    config.getModuleWatcher().on('core-status-update', s => recoveries.push(s));
+    const lines = await captureLogs(async () => {
+      const run = config.watchModules();
+      await until(() => fake.streams === 1, 'the stream');
+      config.beginShutdown();
+      end();
+      await run;
+    });
+    assert.deepEqual(lines, []);
+    assert.equal(recoveries.length, 0);
     config.closeConnection();
   });
 });

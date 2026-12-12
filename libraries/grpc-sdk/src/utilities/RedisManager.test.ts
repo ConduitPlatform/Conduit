@@ -5,7 +5,8 @@ import { EventEmitter } from 'node:events';
 import {
   attachOutageLogger,
   hasOutageLogger,
-  reconnectOnReadonly,
+  createReadonlyReconnect,
+  decideReadonlyReconnect,
   RedisManager,
   withRedisKeyPrefix,
 } from './RedisManager.js';
@@ -142,34 +143,97 @@ describe('RedisManager key prefix', () => {
 });
 
 describe('RedisManager failover handling', () => {
-  it('reconnects and resends on READONLY only', () => {
-    assert.equal(
-      reconnectOnReadonly(
-        new Error("READONLY You can't write against a read only replica."),
-      ),
-      2,
-    );
-    assert.equal(reconnectOnReadonly(new Error('ECONNRESET')), false);
-    assert.equal(reconnectOnReadonly(undefined as unknown as Error), false);
+  const readonly = new Error("READONLY You can't write against a read only replica.");
+
+  it('decides: first READONLY reconnects, then not within the window, then again', () => {
+    assert.equal(decideReadonlyReconnect(readonly, undefined, 1000, 10_000), 2);
+    assert.equal(decideReadonlyReconnect(readonly, 1000, 1001, 10_000), false);
+    assert.equal(decideReadonlyReconnect(readonly, 1000, 10_999, 10_000), false);
+    assert.equal(decideReadonlyReconnect(readonly, 1000, 11_000, 10_000), 2);
   });
 
-  it('sets reconnectOnError for standalone/sentinel clients', () => {
+  it('decides: anything but READONLY never reconnects', () => {
+    assert.equal(decideReadonlyReconnect(new Error('ECONNRESET'), undefined, 0), false);
+    assert.equal(decideReadonlyReconnect(undefined, undefined, 0), false);
+  });
+
+  it('keeps the window per client and logs the condition once per outage', () => {
+    let t = 0;
+    const timers: (() => void)[] = [];
+    const lines: string[] = [];
+    const make = () =>
+      createReadonlyReconnect({
+        log: m => lines.push(m),
+        now: () => t,
+        windowMs: 10_000,
+        schedule: fn => timers.push(fn),
+      });
+    const a = make();
+    const b = make();
+    assert.equal(a(readonly), 2);
+    assert.equal(a(readonly), false);
+    assert.equal(b(readonly), 2); // another client has its own window
+    t = 5000;
+    assert.equal(a(new Error('ECONNRESET')), false);
+    assert.equal(a(readonly), false);
+    t = 10_000;
+    assert.equal(a(readonly), 2);
+    assert.equal(lines.filter(l => /READONLY/.test(l)).length, 2); // once for a, once for b
+    // recovery: nothing for two windows, reported once
+    t = 31_000;
+    timers.shift()!();
+    assert.equal(
+      lines.some(l => /accepts writes again/.test(l)),
+      true,
+    );
+    const before = lines.length;
+    t = 32_000;
+    assert.equal(a(readonly), 2); // a new outage is reported again
+    assert.equal(lines.length, before + 1);
+  });
+
+  it('re-arms the recovery check while READONLY keeps arriving', () => {
+    let t = 0;
+    const timers: ((...a: any[]) => void)[] = [];
+    const delays: number[] = [];
+    const lines: string[] = [];
+    const f = createReadonlyReconnect({
+      log: m => lines.push(m),
+      now: () => t,
+      windowMs: 10,
+      schedule: (fn, ms) => (timers.push(fn), delays.push(ms)),
+    });
+    f(readonly);
+    t = 15;
+    f(readonly);
+    t = 20;
+    timers.shift()!(); // 5 quiet only
+    assert.equal(lines.length, 1);
+    assert.equal(delays[1], 15);
+  });
+
+  it('sets a reconnectOnError for standalone/sentinel clients', () => {
     const c = track(standalone().getClient());
-    assert.equal((c.options as RedisOptions).reconnectOnError, reconnectOnReadonly);
+    const own = (c.options as RedisOptions).reconnectOnError!;
+    assert.equal(typeof own, 'function');
+    // not shared between clients
+    const other = (track(standalone().getClient()).options as RedisOptions)
+      .reconnectOnError!;
+    assert.notEqual(own, other);
     const sentinel = new RedisManager({
       sentinels: [{ host: '127.0.0.1', port: 1 }],
       name: 'mymaster',
       lazyConnect: true,
     });
     assert.equal(
-      (track(sentinel.getClient()).options as RedisOptions).reconnectOnError,
-      reconnectOnReadonly,
+      typeof (track(sentinel.getClient()).options as RedisOptions).reconnectOnError,
+      'function',
     );
   });
 
   it('sets reconnectOnError on cluster nodes', () => {
     const c = track(cluster().getClient()) as Cluster;
-    assert.equal(c.options.redisOptions?.reconnectOnError, reconnectOnReadonly);
+    assert.equal(typeof c.options.redisOptions?.reconnectOnError, 'function');
   });
 
   it('keeps a reconnectOnError the config or the caller provided', () => {

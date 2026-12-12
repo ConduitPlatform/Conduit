@@ -37,9 +37,14 @@ export class StreamRestartPolicy {
     this.backoff = new Backoff(initialMs, maxMs);
   }
 
+  /** Whether a stream that was open for `livedMs` counts as having been healthy. */
+  isStable(livedMs: number): boolean {
+    return livedMs >= this.stableMs;
+  }
+
   /** @param livedMs how long the ended stream was open */
   delayAfterEnd(livedMs: number): number {
-    if (livedMs >= this.stableMs) this.backoff.reset();
+    if (this.isStable(livedMs)) this.backoff.reset();
     return this.backoff.next();
   }
 }

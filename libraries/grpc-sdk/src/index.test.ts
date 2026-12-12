@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, it } from 'node:test';
 import { ConduitGrpcSdk } from './index.js';
+import { Backoff } from './utilities/backoff.js';
 
 const quiet = {
   log: () => {},
@@ -136,6 +137,16 @@ describe('module list handler', () => {
     assert.equal(sdk.getModule('chat'), undefined);
   });
 
+  it('the communications module itself keeps no clients to its own legacy names', () => {
+    const { sdk, emitter } = create('communications');
+    update(sdk, emitter, [entry('communications', true), entry('chat', true)]);
+    assert.equal(sdk.getModule('communications'), undefined);
+    for (const n of ['email', 'sms', 'pushNotifications']) {
+      assert.equal(sdk.getModule(n), undefined);
+    }
+    assert.ok(sdk.getModule('chat'));
+  });
+
   it('does not close the legacy communications clients, and dedups their events', () => {
     const { sdk, emitter } = create();
     const email = record(emitter, 'email');
@@ -235,5 +246,120 @@ describe('peer waiting', () => {
       logger.error = original;
     }
     assert.equal(errors.length, 1);
+  });
+});
+
+function createLogging() {
+  const lines: string[] = [];
+  const rec = (level: string) => (m: unknown) => {
+    lines.push(`${level}: ${(m as Error)?.message ?? m}`);
+  };
+  const logger = {
+    log: rec('log'),
+    info: rec('info'),
+    warn: rec('warn'),
+    error: rec('error'),
+    verbose: rec('verbose'),
+    http: rec('http'),
+  } as any;
+  const sdk = new ConduitGrpcSdk('localhost:1', 'me', false, logger);
+  const core = { opened: 0, checks: [] as (() => Promise<number>)[], calls: 0 };
+  (sdk as any)._core = {
+    openConnection: () => core.opened++,
+    check: () => {
+      core.calls++;
+      return (core.checks.shift() ?? (async () => 1))();
+    },
+  };
+  (sdk as any).newCoreBackoff = () => new Backoff(1, 2);
+  return { sdk, core, lines };
+}
+
+describe('connectToCore', () => {
+  it('logs the wait as before when it is not a recycle', async () => {
+    const { sdk, lines } = createLogging();
+    await sdk.connectToCore();
+    assert.deepEqual(lines, [
+      'log: Waiting for Core...',
+      'log: Core connection established',
+    ]);
+  });
+
+  it('says nothing when core answers promptly after a recycle', async () => {
+    const { sdk, lines } = createLogging();
+    await sdk.connectToCore({ quiet: true, onSlow: () => assert.fail('prompt') });
+    assert.deepEqual(lines, []);
+  });
+
+  it('reports what it held back when the first attempt fails', async () => {
+    const { sdk, core, lines } = createLogging();
+    core.checks.push(async () => {
+      throw new Error('down');
+    });
+    let slow = 0;
+    await sdk.connectToCore({ quiet: true, onSlow: () => slow++ });
+    assert.equal(slow, 1);
+    assert.deepEqual(lines, [
+      'log: Waiting for Core...',
+      'log: Core connection established',
+    ]);
+  });
+
+  it('reports when core does not answer within the quiet period', async () => {
+    const { sdk, core, lines } = createLogging();
+    (sdk as any).quietReconnectMs = 5;
+    core.checks.push(() => new Promise(resolve => setTimeout(() => resolve(1), 30)));
+    let slow = 0;
+    await sdk.connectToCore({ quiet: true, onSlow: () => slow++ });
+    assert.equal(slow, 1);
+    assert.deepEqual(lines, [
+      'log: Waiting for Core...',
+      'log: Core connection established',
+    ]);
+  });
+});
+
+describe('beginShutdown', () => {
+  it('is idempotent and passes on to the config once', () => {
+    const { sdk } = createLogging();
+    let calls = 0;
+    (sdk as any)._config = { beginShutdown: () => calls++ };
+    sdk.beginShutdown();
+    sdk.beginShutdown();
+    assert.equal(calls, 1);
+  });
+
+  it('does not reconnect to core, re-register or reopen the stream afterwards', async () => {
+    const { sdk, core, lines } = createLogging();
+    const calls = { reRegister: 0, watch: 0 };
+    (sdk as any)._config = {
+      beginShutdown: () => {},
+      openConnection: () => {},
+      reRegister: async () => calls.reRegister++,
+      watchModules: async () => calls.watch++,
+    };
+    (sdk as any)._initialized = true;
+    sdk.beginShutdown();
+    (sdk as any).recoverCoreConnection();
+    (sdk as any)._initialize();
+    await tick(10);
+    assert.equal(core.calls, 0);
+    assert.deepEqual(calls, { reRegister: 0, watch: 0 });
+    assert.deepEqual(lines, []);
+  });
+
+  it('lets a wait for core that is already running end quietly', async () => {
+    const { sdk, core, lines } = createLogging();
+    core.checks.push(
+      async () => 0,
+      async () => 0,
+    );
+    let done = false;
+    const wait = sdk.connectToCore().then(() => (done = true));
+    await tick(2);
+    sdk.beginShutdown();
+    await wait;
+    assert.equal(done, true);
+    assert.equal(lines.includes('log: Core connection established'), false);
   });
 });

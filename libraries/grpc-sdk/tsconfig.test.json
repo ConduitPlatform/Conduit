@@ -12,6 +12,8 @@
     "src/classes/ConduitModule.test.ts",
     "src/index.ts",
     "src/index.test.ts",
+    "src/reconnect.test.ts",
+    "src/modules/core/index.ts",
     "src/modules/config/index.ts",
     "src/modules/config/config.test.ts",
     "src/utilities/backoff.ts",
