@@ -631,11 +631,22 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     });
   }
 
-  async deleteSchema(
+  deleteSchema(
     schemaName: string,
     deleteData: boolean,
     callerModule: string = 'database',
     instanceSync = false,
+  ): Promise<string> {
+    return this.runSchemaExclusive(schemaName, () =>
+      this._deleteSchema(schemaName, deleteData, callerModule, instanceSync),
+    );
+  }
+
+  private async _deleteSchema(
+    schemaName: string,
+    deleteData: boolean,
+    callerModule: string,
+    instanceSync: boolean,
   ): Promise<string> {
     if (!this.models?.[schemaName]) throw new ModuleError(errors.SCHEMA_NOT_FOUND);
     if (instanceSync) {

@@ -36,6 +36,7 @@ import { isEqual, isNil } from 'lodash-es';
 import ObjectHash from 'object-hash';
 import { DATABASE_SYSTEM_SCHEMA_NAME_SET } from '../models/systemSchemas.js';
 import { shouldPublishSchema } from '../utils/schemaPublishing.js';
+import { KeyedMutex } from '../utils/keyedMutex.js';
 import { AuthorizationDefinitionSync } from '../utils/authorizationDefinitionSync.js';
 import { migratingComms } from '../permissions/index.js';
 import { errors } from '../errors.js';
@@ -60,6 +61,11 @@ export abstract class DatabaseAdapter<T extends Schema> {
   private legacyDeployment = false; // unprefixed declared schema collection
   private readonly _systemSchemas: Set<string> = new Set();
   private viewAccessTimestamps: Map<string, number> = new Map();
+  // A model is compiled at one point and only recorded in registeredSchemas after several
+  // awaits, so two concurrent calls for one name would both compile it (mongoose throws
+  // OverwriteModelError). Serialized per schema name; nothing locked may await another
+  // locked call, for any name.
+  private readonly schemaLocks = new KeyedMutex();
 
   protected constructor() {
     this.registeredSchemas = new Map();
@@ -124,12 +130,35 @@ export abstract class DatabaseAdapter<T extends Schema> {
    * @param {boolean} instanceSync Do not republish schema changes for multi-instance sync calls
    * @param {boolean} publish Set to false to save and sync the schema without notifying peers
    */
-  async createSchemaFromAdapter(
+  createSchemaFromAdapter(
     schema: ConduitSchema,
     imported = false,
     gRPC = false,
     instanceSync = false,
     publish = true,
+  ): Promise<Schema> {
+    return this.schemaLocks.runExclusive(schema.name, () =>
+      this.createSchemaLocked(schema, imported, gRPC, instanceSync, publish),
+    );
+  }
+
+  /**
+   * Serialized with createSchemaFromAdapter() per schema name.
+   * Subclasses implement deleteSchema() and must wrap it in this.
+   */
+  protected runSchemaExclusive<T>(
+    schemaName: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    return this.schemaLocks.runExclusive(schemaName, task);
+  }
+
+  private async createSchemaLocked(
+    schema: ConduitSchema,
+    imported: boolean,
+    gRPC: boolean,
+    instanceSync: boolean,
+    publish: boolean,
   ): Promise<Schema> {
     this.models = this.models || {};
     this.assignFields(schema);

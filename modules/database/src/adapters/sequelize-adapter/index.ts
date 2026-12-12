@@ -394,7 +394,9 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     callerModule: string = 'database',
     instanceSync = false,
   ): Promise<string> {
-    return await this._deleteSchema(schemaName, deleteData, callerModule, instanceSync);
+    return this.runSchemaExclusive(schemaName, () =>
+      this._deleteSchema(schemaName, deleteData, callerModule, instanceSync),
+    );
   }
 
   private async _deleteSchema(
