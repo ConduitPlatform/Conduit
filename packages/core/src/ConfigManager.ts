@@ -25,6 +25,8 @@ import { GrpcServer } from '@conduitplatform/module-tools';
 import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
 import { fileURLToPath } from 'node:url';
+import { settleThenThrow } from './utils/settleThenThrow.js';
+import { createModelsInitializer } from './utils/createModelsInitializer.js';
 
 const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications', 'sms']);
 
@@ -33,6 +35,11 @@ export default class ConfigManager {
   private readonly serviceDiscovery: ServiceDiscovery;
   private _configStorage: ConfigStorage;
   private adminModule: any;
+  private readonly modelsInitializer = createModelsInitializer({
+    register: () => this.registerModels(),
+    sync: () => this._configStorage.onDatabaseAvailable(),
+    onFirstAttempt: () => this._configStorage.startDbSyncDeadline(),
+  });
 
   constructor(
     grpcSdk: ConduitGrpcSdk,
@@ -147,23 +154,24 @@ export default class ConfigManager {
     this.recoverConfigRoutes();
   }
 
-  async initializeModels() {
+  initializeModels() {
+    return this.modelsInitializer();
+  }
+
+  private async registerModels() {
     // Register all schemas
     const promises = Object.values(models).map(model => {
       const modelInstance = model.getInstance(this.grpcSdk.database!);
       return this.grpcSdk.database!.createSchemaFromAdapter(modelInstance);
     });
-    await Promise.all(promises);
+    await settleThenThrow(promises);
 
     // Migrate all schemas
     const migrationPromises = Object.values(models).map(model => {
       const modelInstance = model.getInstance(this.grpcSdk.database!);
       return this.grpcSdk.database!.migrate(modelInstance.name);
     });
-    await Promise.all(migrationPromises);
-
-    // Now initialize config storage
-    this._configStorage.onDatabaseAvailable();
+    await settleThenThrow(migrationPromises);
   }
 
   getGrpc(call: GrpcRequest<{ key: string }>, callback: GrpcResponse<{ data: string }>) {

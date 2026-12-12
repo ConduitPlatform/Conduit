@@ -11,8 +11,14 @@ export type ConfigVersionMeta = { version: number; explicit: boolean };
 export class ConfigStorage {
   toBeReconciled: string[] = [];
   reconciling: boolean = false;
+  private reconcileInterval?: NodeJS.Timeout;
   private resolveDbSync!: () => void;
-  /** Settles once the initial database -> Redis config sync has run (or failed). */
+  /**
+   * Resolves once the first database -> Redis config sync has succeeded, or when the
+   * deadline started by startDbSyncDeadline passes, whichever comes first. The
+   * deadline is shared by all waiters: while initialization keeps failing they wait
+   * for it once in total, not once per call.
+   */
   readonly dbSynced: Promise<void> = new Promise(resolve => {
     this.resolveDbSync = resolve;
   });
@@ -25,24 +31,42 @@ export class ConfigStorage {
     this.highAvailability();
   }
 
-  onDatabaseAvailable() {
-    this.firstSync()
-      .then(() => {
-        ConduitGrpcSdk.Logger.log('Reconciliation with db successful');
-        this.changeState(false);
-        this.reconcileMonitor();
-      })
-      .catch(() => {
-        this.changeState(false);
-        ConduitGrpcSdk.Logger.error('Reconciliation with db failed!');
-      })
-      .finally(() => this.resolveDbSync());
+  /**
+   * Runs the initial DB -> Redis sync. Rejects when it fails so that the caller can
+   * retry: the reconcile monitor is not started, and `dbSynced` is not resolved by
+   * the sync, until one has succeeded.
+   */
+  async onDatabaseAvailable() {
+    try {
+      await this.firstSync();
+    } catch (e) {
+      this.changeState(false);
+      ConduitGrpcSdk.Logger.error('Reconciliation with db failed!');
+      throw e;
+    }
+    ConduitGrpcSdk.Logger.log('Reconciliation with db successful');
+    this.changeState(false);
+    this.reconcileMonitor();
+    this.resolveDbSync();
   }
 
   /**
-   * Once the database is up, wait (bounded) for the initial DB -> Redis sync so module
-   * config reads don't observe a Redis that has not been populated from the DB yet
-   * (e.g. a fresh/flushed Redis after an upgrade).
+   * Called when the first attempt to initialize the database models starts. Past
+   * the deadline, config reads stop waiting for a sync that keeps failing (the
+   * database is unreachable, or a migration is broken): they would read the same
+   * Redis after their own timeout anyway. Until then they wait, because a database
+   * that is merely slow to come up is normally synced within seconds.
+   */
+  startDbSyncDeadline(deadlineMs = 30_000) {
+    // unref: must not keep the process alive during shutdown.
+    setTimeout(() => this.resolveDbSync(), deadlineMs).unref();
+  }
+
+  /**
+   * Once the database is registered, wait for `dbSynced` (at most `timeoutMs`), so
+   * module config reads don't observe a Redis that has not been populated from the
+   * DB yet (e.g. a fresh/flushed Redis after an upgrade). Returns at once when the
+   * database is not registered.
    */
   async waitForDbSync(timeoutMs = 30_000) {
     if (!this.grpcSdk.isAvailable('database')) return;
@@ -178,7 +202,8 @@ export class ConfigStorage {
   }
 
   reconcileMonitor() {
-    const reconciliationInterval = setInterval(
+    if (this.reconcileInterval) return;
+    const reconciliationInterval = (this.reconcileInterval = setInterval(
       () => {
         if (this.grpcSdk.isAvailable('database') && this.toBeReconciled.length > 0) {
           this.reconcile();
@@ -187,7 +212,7 @@ export class ConfigStorage {
         // between core instances
       },
       1500 + Math.floor(Math.random() * 300),
-    );
+    ));
 
     process.on('exit', () => {
       clearInterval(reconciliationInterval);

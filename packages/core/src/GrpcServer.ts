@@ -15,6 +15,9 @@ import AppConfigSchema from './config/index.js';
 import CoreConfigSchema from './config/config.js';
 import { ServerWritableStream } from '@grpc/grpc-js';
 import ConfigManager from './ConfigManager.js';
+import { retryUntilSuccess } from './utils/retryUntilSuccess.js';
+import { initializeDatabaseModels } from './utils/initializeDatabaseModels.js';
+import { createServingEdgeWakeUp } from './utils/servingEdge.js';
 import convict from 'convict';
 import { fileURLToPath } from 'node:url';
 
@@ -121,11 +124,34 @@ export class GrpcServer {
     this._initialized = true;
     this.serviceHealthState = HealthCheckStatus.SERVING;
 
+    // The database can be registered (e.g. recovered from Redis state) before its
+    // address resolves. A failed attempt must not be final: until initializeModels
+    // succeeds, the first config sync never runs and every module config call waits
+    // out the waitForDbSync timeout.
     this._grpcSdk
       .waitForExistence('database')
       .then(async () => {
-        await this.configManager.initializeModels();
-        this.adminModule.handleDatabase();
+        // Skip the rest of the backoff when the database comes back up (a
+        // not-serving -> serving transition, not every serving health tick).
+        const wakeUp = createServingEdgeWakeUp(
+          this._grpcSdk.config.getModuleWatcher(),
+          'module-connection-update:database',
+          // Whether the database is serving is not known here: it can be registered
+          // from recovered state before it is reachable. Starting from "not serving"
+          // costs at most one early retry on the first serving health tick.
+          false,
+        );
+        try {
+          await initializeDatabaseModels({
+            retry: retryUntilSuccess,
+            initializeModels: () => this.configManager.initializeModels(),
+            onReady: () => this.adminModule.handleDatabase(),
+            logger: ConduitGrpcSdk.Logger,
+            retryNow: wakeUp.retryNow,
+          });
+        } finally {
+          wakeUp.dispose();
+        }
       })
       .catch(err => {
         ConduitGrpcSdk.Logger.error(err);

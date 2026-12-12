@@ -27,7 +27,7 @@ export class ConduitModule<T extends CompatServiceDefinition> {
   constructor(
     readonly _clientName: string,
     private readonly _serviceName: string,
-    private readonly _serviceUrl: string,
+    private _serviceUrl: string,
     private readonly _grpcToken?: string,
   ) {}
 
@@ -57,6 +57,16 @@ export class ConduitModule<T extends CompatServiceDefinition> {
     return connectivityState === 2 || connectivityState === 1 || connectivityState === 0;
   }
 
+  /** True when the underlying channel has been closed (or never opened). */
+  get closed(): boolean {
+    return !this.channel;
+  }
+
+  /** The address the channel is (or will be, once reopened) connected to. */
+  get serviceUrl(): string {
+    return this._serviceUrl;
+  }
+
   get healthCheckWatcher() {
     return this.healthCheckEmitter;
   }
@@ -68,14 +78,19 @@ export class ConduitModule<T extends CompatServiceDefinition> {
     return this._client!;
   }
 
-  openConnection() {
+  /**
+   * @param serviceUrl when a new channel has to be created, connect to this
+   * address instead of the previously known one. Ignored for a live channel.
+   */
+  openConnection(serviceUrl?: string) {
     if (this.channel) {
       // used to make sure a connection attempt is made
       this.channel.getConnectivityState(true);
       return;
     }
+    if (serviceUrl) this._serviceUrl = serviceUrl;
     // ConduitGrpcSdk.Logger.log(`Opening connection for ${this._serviceName}`);
-    this.channel = createChannel(this._serviceUrl, undefined, {
+    const channel = createChannel(this._serviceUrl, undefined, {
       'grpc.max_receive_message_length': 1024 * 1024 * 100,
       'grpc.max_send_message_length': 1024 * 1024 * 100,
       // round-robin by default to support multiple resolved IPs
@@ -97,7 +112,8 @@ export class ConduitModule<T extends CompatServiceDefinition> {
     for (const interceptor of getInterceptors()) {
       clientFactory = clientFactory.use(interceptor);
     }
-    this._client = clientFactory.create(this.type!, this.channel, {
+    this.channel = channel;
+    this._client = clientFactory.create(this.type!, channel, {
       '*': {
         // https://grpc.github.io/grpc/core/md_doc_statuscodes.html
         retryableStatuses: [1, 10, 14], // handle: cancelled, aborted, unavailable
@@ -106,16 +122,33 @@ export class ConduitModule<T extends CompatServiceDefinition> {
         retry: true,
       },
     });
-    this._healthClient = clientFactory.create(HealthDefinition, this.channel);
-    this._moduleClient = clientFactory.create(ConduitModuleDefinition, this.channel);
+    this._healthClient = clientFactory.create(HealthDefinition, channel);
+    this._moduleClient = clientFactory.create(ConduitModuleDefinition, channel);
     const monitorChannel = () => {
-      if (!this.channel) return;
+      // bound to its own channel: a stale loop must not outlive a closed channel
+      // (or hop onto the channel of a later openConnection())
+      if (this.channel !== channel) return;
       try {
-        const state = this.channel!.getConnectivityState(true);
-        this.channel!.watchConnectivityState(state, Infinity, monitorChannel);
+        const state = channel.getConnectivityState(true);
+        channel.watchConnectivityState(state, Infinity, monitorChannel);
       } catch (e) {}
     };
     monitorChannel();
+  }
+
+  /**
+   * Reconnects to `serviceUrl` when the channel was closed or the module is registered
+   * at a different address than the one this client targets. A live channel at the
+   * right address is left alone.
+   * @param allowed false leaves the client untouched, e.g. for a module that is not
+   * serving, so that a client closed for that reason stays closed.
+   * @returns whether the client was reconnected
+   */
+  reconnectIfStale(serviceUrl: string, allowed: boolean = true): boolean {
+    if (!allowed || (!this.closed && this._serviceUrl === serviceUrl)) return false;
+    this.closeConnection();
+    this.openConnection(serviceUrl);
+    return true;
   }
 
   closeConnection() {
