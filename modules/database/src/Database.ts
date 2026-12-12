@@ -184,7 +184,6 @@ export default class DatabaseModule extends ManagedModule<Config> {
   private readonly _activeAdapter: DatabaseAdapter<MongooseSchema | SequelizeSchema>;
   private schemaController?: SchemaController;
   private customEndpointController?: CustomEndpointController;
-  private _authorizationDefinitionsRegistered = false;
   private _databaseRouterWatchDispose: (() => void) | null = null;
   private realtimeService?: RealtimeService;
 
@@ -353,12 +352,12 @@ export default class DatabaseModule extends ManagedModule<Config> {
     if (
       moduleName !== 'authorization' ||
       !serving ||
-      this._authorizationDefinitionsRegistered
+      this._activeAdapter.authorizationDefinitionsRegistered
     ) {
       return;
     }
-    this._authorizationDefinitionsRegistered = true;
-    void this._activeAdapter.registerAuthorizationDefinitions();
+    // marked registered only on success; failures retry with backoff (never rejects)
+    void this._activeAdapter.requestAuthorizationDefinitions();
   }
 
   async initializeMetrics() {

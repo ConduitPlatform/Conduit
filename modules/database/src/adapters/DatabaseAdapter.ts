@@ -36,6 +36,7 @@ import { isEqual, isNil } from 'lodash-es';
 import ObjectHash from 'object-hash';
 import { DATABASE_SYSTEM_SCHEMA_NAME_SET } from '../models/systemSchemas.js';
 import { shouldPublishSchema } from '../utils/schemaPublishing.js';
+import { AuthorizationDefinitionSync } from '../utils/authorizationDefinitionSync.js';
 import { migratingComms } from '../permissions/index.js';
 import { errors } from '../errors.js';
 
@@ -46,6 +47,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
   foreignSchemaCollections: Set<string> = new Set([]); // not in DeclaredSchemas
   protected readonly maxConnTimeoutMs: number;
   protected grpcSdk: ConduitGrpcSdk;
+  private authorizationSync?: AuthorizationDefinitionSync;
   protected queryDefaults: {
     readPreference: string;
     writeConcern: string;
@@ -466,6 +468,36 @@ export abstract class DatabaseAdapter<T extends Schema> {
     });
   }
 
+  async defineAuthorizationResource(name: string): Promise<void> {
+    await this.grpcSdk.authorization!.defineResource({
+      name,
+      relations: [
+        { name: 'owner', resourceType: ['User', '*'] },
+        { name: 'reader', resourceType: ['User', '*'] },
+        { name: 'editor', resourceType: ['User', '*'] },
+      ],
+      permissions: [
+        {
+          name: 'read',
+          roles: [
+            'reader',
+            'reader->read',
+            'editor',
+            'editor->read',
+            'owner',
+            'owner->read',
+          ],
+        },
+        { name: 'edit', roles: ['editor', 'editor->edit', 'owner', 'owner->edit'] },
+        {
+          name: 'delete',
+          roles: ['editor', 'editor->delete', 'owner', 'owner->delete'],
+        },
+      ],
+    });
+  }
+
+  /** Rejects when any definition failed (after trying all), so the caller can retry. */
   async registerAuthorizationDefinitions() {
     const models = await this.models!['_DeclaredSchema'].findMany(
       {
@@ -473,34 +505,49 @@ export abstract class DatabaseAdapter<T extends Schema> {
       },
       { readPreference: 'primary' },
     );
+    let firstError: unknown;
+    let failed = 0;
     for (const model of models) {
-      this.grpcSdk.authorization?.defineResource({
-        name: model.name,
-        relations: [
-          { name: 'owner', resourceType: ['User', '*'] },
-          { name: 'reader', resourceType: ['User', '*'] },
-          { name: 'editor', resourceType: ['User', '*'] },
-        ],
-        permissions: [
-          {
-            name: 'read',
-            roles: [
-              'reader',
-              'reader->read',
-              'editor',
-              'editor->read',
-              'owner',
-              'owner->read',
-            ],
-          },
-          { name: 'edit', roles: ['editor', 'editor->edit', 'owner', 'owner->edit'] },
-          {
-            name: 'delete',
-            roles: ['editor', 'editor->delete', 'owner', 'owner->delete'],
-          },
-        ],
-      });
+      try {
+        await this.defineAuthorizationResource(model.name);
+      } catch (err) {
+        failed++;
+        firstError ??= err;
+      }
     }
+    if (failed > 0) {
+      throw new Error(
+        `${failed}/${models.length} definitions failed: ${
+          firstError instanceof Error ? firstError.message : String(firstError)
+        }`,
+      );
+    }
+  }
+
+  /**
+   * Runs registerAuthorizationDefinitions until it succeeds (while authorization is
+   * available). Never rejects.
+   */
+  requestAuthorizationDefinitions(): Promise<void> {
+    this.authorizationSync ??= new AuthorizationDefinitionSync({
+      register: () => this.registerAuthorizationDefinitions(),
+      isAvailable: () => this.grpcSdk.isAvailable('authorization'),
+      sleep: ms =>
+        new Promise<void>(resolve => {
+          setTimeout(resolve, ms).unref();
+        }),
+      log: message => ConduitGrpcSdk.Logger.warn(message),
+    });
+    return this.authorizationSync.request();
+  }
+
+  /** A definition is missing: the next authorization up-edge registers them again. */
+  invalidateAuthorizationDefinitions() {
+    this.authorizationSync?.invalidate();
+  }
+
+  get authorizationDefinitionsRegistered() {
+    return this.authorizationSync?.isRegistered ?? false;
   }
 
   async recoverSchemasFromDatabase() {
