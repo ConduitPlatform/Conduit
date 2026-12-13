@@ -47,13 +47,13 @@ export default class ConfigManager {
   private stopped = false;
   private _configStorage: ConfigStorage;
   private adminModule: any;
-  // schemas of the modules that configured: lets core put them back into the Redis state
-  // (which the config routes are recovered from) after Redis lost it
+  // Config schemas of the modules that configured, to write them back to the Redis state
+  // if Redis loses them. Other cores recover the config routes from that state.
   private readonly configSchemas = new Map<string, convict.Config<unknown>>();
   private readonly schemaRepairs = new Set<string>();
-  // modules whose config routes were registered with the admin module
+  // Modules whose config routes are registered with the admin module.
   private readonly configRoutesRegistered = new Set<string>();
-  // what those routes were built from, in the shape the shared state stores it
+  // The schemas those routes were built from, as the shared state stores them.
   private readonly registeredSchemas = new Map<string, unknown>();
   private readonly syncRoutesFromRedis = createSingleFlight(() =>
     this.readStateAndSyncConfigRoutes(),
@@ -76,10 +76,9 @@ export default class ConfigManager {
   }
 
   /**
-   * The first database sync replaced a config this process had seeded from defaults
-   * (core and admin configure before the database is registered; a random admin token
-   * secret was generated then). Takes the same path as a config update from the bus:
-   * locally right away, and published for the replicas that run on their own copy.
+   * Applies a config that the first database sync loaded over one seeded from defaults
+   * (core and admin configure before the database is registered). Applies it locally and
+   * publishes it like a bus config update, for cores that hold their own copy.
    */
   private adoptStoredConfig(name: string, config: unknown) {
     const json = JSON.stringify(config);
@@ -87,22 +86,20 @@ export default class ConfigManager {
       this.adminModule?.handleConfigUpdate(config);
       this.grpcSdk.bus!.publish('admin:config:update', json);
     } else if (name === 'core') {
-      // nothing in this process caches the core config: it is read from Redis
+      // The core config is not cached in this process, so there is nothing to update.
       this.grpcSdk.bus!.publish('core:config:update', json);
     }
   }
 
   setAdminModule(adminModule: any) {
     this.adminModule = adminModule;
-    // other cores learn module admin routes from the bus; repair a lost message
+    // Other cores learn module admin routes from the bus; the state sync covers lost messages.
     this.serviceDiscovery.onStateSynced(state => {
-      // The read of the stored rows starts first. The routes are taken from the snapshot
-      // right away; chains of the shared state are written only once the read has
-      // succeeded, so that a core that could not read the rows (its copy may predate a
-      // patch of another core) never writes chains from it.
+      // Chains are only written to the shared state once this read of the stored rows has
+      // succeeded, because a stale copy may predate another core's patch.
       const refreshed = adminModule.refreshStoredMiddlewareCopy();
       adminModule.syncRoutesFromState(state);
-      // config routes are registered by the core that handled `configure` only
+      // Only the core that handled `configure` registered the config routes.
       this.syncConfigRoutes(state);
       adminModule.repairRoutesInState(state, refreshed);
     });
@@ -116,7 +113,7 @@ export default class ConfigManager {
       const schema = this.configSchemas.get(entry?.name);
       if (!schema || entry.configSchema || this.schemaRepairs.has(entry.name)) continue;
       this.schemaRepairs.add(entry.name);
-      // onlyIfMissing: the snapshot may be stale by the time the state is locked
+      // Only if still missing, as the snapshot may be stale once the state is locked.
       this.updateState(entry.name, schema, true).finally(() =>
         this.schemaRepairs.delete(entry.name),
       );
@@ -140,9 +137,8 @@ export default class ConfigManager {
   }
 
   /**
-   * Whether core has finished bootstrap and registry recovery. Until then the Config
-   * RPCs answer UNAVAILABLE, which the SDK retries, instead of UNIMPLEMENTED (service
-   * not added yet) or a partial module list.
+   * Whether core has finished bootstrap and registry recovery. Until then the Config RPCs
+   * answer UNAVAILABLE, which the SDK retries.
    */
   isReady() {
     return this.ready;
@@ -153,9 +149,8 @@ export default class ConfigManager {
   }
 
   /**
-   * Shutdown: stops everything that writes state in the background (service monitor,
-   * state sync, recovery retries, db sync/reconcile timers). Modules stay registered and
-   * Redis state stays as it is. Final.
+   * Stops everything that writes state in the background (service monitor, state sync,
+   * recovery retries, database sync timers). Modules stay registered. Cannot be undone.
    */
   stop() {
     this.stopped = true;
@@ -163,7 +158,7 @@ export default class ConfigManager {
     this._configStorage.stop();
   }
 
-  /** Shutdown: ends the module-list streams, see ServiceDiscovery.endStreams. */
+  /** Ends the module-list streams, see ServiceDiscovery.endStreams. */
   endStreams() {
     this.serviceDiscovery.endStreams();
   }
@@ -197,7 +192,7 @@ export default class ConfigManager {
     this.serviceDiscovery.beginMonitors();
     this.serviceDiscovery.onStateSynced(state => this.repairStateSchemas(state));
     this._configStorage.beginConfigRepair();
-    // a peer core that handled `configure` announces the schema it stored
+    // A core that handled `configure` announces the schema it stored.
     this.grpcSdk.bus!.subscribe(
       'config',
       (message: string) => {
@@ -217,9 +212,8 @@ export default class ConfigManager {
   }
 
   /**
-   * Registers the config routes of every module whose schema the shared state knows and
-   * this core has not registered (or registered differently). Reads nothing, writes
-   * nothing and logs nothing when the core is up to date.
+   * Registers the config routes of modules whose schema is in the shared state but not
+   * (or differently) registered on this core.
    */
   private syncConfigRoutes(state: unknown) {
     if (!this.adminModule || this.stopped) return;
@@ -228,7 +222,7 @@ export default class ConfigManager {
         this.registerConfigRoutes(name, schema as convict.Config<unknown>);
         ConduitGrpcSdk.Logger.info(`Config-manager: registered config routes of ${name}`);
       } catch (e) {
-        // the next sync retries it
+        // The next state sync retries.
         ConduitGrpcSdk.Logger.error(
           `Config-manager: could not register config routes of ${name}: ${
             e instanceof Error ? e.message : String(e)
@@ -304,7 +298,7 @@ export default class ConfigManager {
 
   initConfigAdminRoutes() {
     this.registerAdminRoutes();
-    // Redis may be down now: the state sync registers them later
+    // Redis may be down; the state sync registers them later.
     this.recoverConfigRoutes().catch(() => {});
   }
 
@@ -349,17 +343,16 @@ export default class ConfigManager {
   }
 
   /**
-   * `get` for request paths: when the config is missing in Redis it answers with the last
-   * known one (null if none) instead of nothing, and asks for Redis to be repaired.
-   * Writers must keep using `get`: "missing" decides whether defaults are stored.
+   * Like `get`, but when the config is missing in Redis returns the last known one and
+   * asks for a repair. Writers must use `get`, as a missing config means defaults are stored.
    */
   getForRequest(moduleName: string) {
     return this._configStorage.getConfigForRequest(moduleName);
   }
 
   /**
-   * `seed`: the write stores defaults the module runs with (see markProvisional); every
-   * other write is an admin, import or override write that no database copy may replace.
+   * `seed` marks a write of defaults (see markProvisional) that the database copy may
+   * replace. Other writes are admin, import or override writes and are never replaced.
    */
   async set(moduleName: string, moduleConfig: any, seed = false) {
     try {
@@ -417,15 +410,14 @@ export default class ConfigManager {
         let existingConfig = await this.get(moduleName);
         existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
         if (!existingConfig) {
-          // Redis lost the key: core's last known or the database copy comes back (and
-          // is announced) and wins over what the module runs with. Read again whatever
-          // the answer was: the periodic repair or another configure may have restored
-          // it meanwhile, and the module's live config must not overwrite that.
+          // Redis lost the key: restore the last known or database config, which wins over
+          // the module's. Read again afterwards, since a state sync or another configure
+          // may have restored it meanwhile.
           await this._configStorage.restoreMissingConfig(moduleName);
           existingConfig = await this.get(moduleName);
         }
         if (!existingConfig) {
-          // the database may just not be registered yet: its copy must win later
+          // The database may not be registered yet; its copy should win later.
           this._configStorage.markProvisional(moduleName);
           await this.set(moduleName, config, true);
         }
@@ -434,8 +426,8 @@ export default class ConfigManager {
           config,
         ));
       }
-      // a repeated configure (module re-registering after Redis lost its state)
-      // re-creates the module's config routes and state entry, unless nothing changed
+      // A repeated configure, e.g. after Redis lost its state, registers the config
+      // routes and state entry again unless nothing changed.
       const reregister = needsConfigRouteRegistration({
         override: !!call.request.override,
         configChanged,
@@ -448,7 +440,7 @@ export default class ConfigManager {
         this.registerConfigRoutes(moduleName, configSchema);
         this.updateState(moduleName, configSchema, false, true).catch(() => {});
       } else {
-        // the state entry may still be missing (Redis lost it): put it back, only then
+        // Only write the state entry if Redis lost it.
         this.updateState(moduleName, configSchema, true).catch(() => {});
       }
       return callback(null, { result: JSON.stringify(config) });
@@ -476,8 +468,7 @@ export default class ConfigManager {
   private async mergeIntoStoredConfig(moduleName: string, moduleConfig: any) {
     const existingConfig = await this._configStorage.getConfig(moduleName);
     const { merged, changed } = mergeWithStoredConfig(moduleConfig, existingConfig);
-    // modules replay `configure` after every core rollout: an unchanged config is not
-    // a new version (no write, no database mirror, no announcement)
+    // Modules call `configure` after every core rollout; an unchanged config is not written.
     if (changed) {
       await this._configStorage.setConfig(moduleName, JSON.stringify(merged));
     }
@@ -548,10 +539,8 @@ export default class ConfigManager {
     onlyIfMissing = false,
     announce = false,
   ): Promise<void> {
-    // The module's registration writes its own state entry without awaiting it, and with
-    // several cores `configure` can reach one that has not seen the registration yet
-    // (its bus message or state sync is still on the way): retry for a few seconds
-    // before giving up, so the config schema is not silently lost. Fire and forget.
+    // With several cores, `configure` can reach one that has not seen the module's
+    // registration yet. Retry for a few seconds so the schema is not lost.
     return retryBounded(
       () =>
         this.grpcSdk.state!.modifyState(async (existingState: Indexable) => {
@@ -576,17 +565,14 @@ export default class ConfigManager {
     )
       .then(() => {
         ConduitGrpcSdk.Logger.log(`Config-manager: Updated state for ${name}`);
-        // tells the other cores to register the config routes now (best effort: their
-        // state sync does it otherwise)
+        // Best effort: other cores' state sync registers the config routes otherwise.
         if (announce) {
           try {
             this.grpcSdk.bus!.publish(
               'config',
               JSON.stringify({ type: 'config-schema-updated', name }),
             );
-          } catch {
-            // the state sync of the other cores covers it
-          }
+          } catch {}
         }
       })
       .catch(e => {

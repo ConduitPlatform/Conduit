@@ -29,7 +29,7 @@ export class ServiceMonitor {
       try {
         await this.tracker.tick();
       } finally {
-        // watchers get the full list on every tick, as a heartbeat
+        // Watchers get the full list on every tick as a heartbeat.
         if (!this.tickLoop.stopped) this.moduleRegister.emit('serving-modules-update');
       }
     },
@@ -54,8 +54,7 @@ export class ServiceMonitor {
       connect: (name, address) => this.grpcSdk.createModuleClient(name, address),
       check: (name, address, deadlineMs) => this.healthCheck(name, address, deadlineMs),
       publishServing: (name, address, serving, transition) => {
-        // on every result (not only transitions): the SDK keeps the flag, and
-        // listeners that missed an edge are healed by the next tick
+        // On every result, not only transitions, so listeners that missed one recover.
         this.grpcSdk.updateModuleHealth(name, serving);
         if (!transition) return;
         if (transition === 'down') {
@@ -90,8 +89,7 @@ export class ServiceMonitor {
 
   beginMonitors() {
     if (this.config.disableRemoval) {
-      // the checks still run (an adopted module must be able to turn serving); only
-      // lowering and pruning are switched off, in the tracker
+      // Checks still run so adopted modules can turn serving; the tracker skips lowering and pruning.
       ConduitGrpcSdk.Logger.warn(
         'Service discovery module removal disabled for Debugging!',
       );
@@ -124,8 +122,7 @@ export class ServiceMonitor {
     status: HealthCheckStatus | undefined,
   ) {
     if (status === undefined) {
-      // second-hand news without a status (an older core's bus message): never
-      // assume SERVING, let a health check decide
+      // No status (older core's bus message): do not assume SERVING, check instead.
       if (this.tracker.adopt(moduleName, moduleUrl)) {
         ConduitGrpcSdk.Logger.info(
           `SD/health: adopted ${moduleName} ${moduleUrl}, checking it`,
@@ -183,8 +180,7 @@ export class ServiceMonitor {
     deadlineMs: number,
   ): Promise<CheckOutcome> {
     try {
-      // idempotent for an unchanged address (a no-op unless the client is closed or
-      // points elsewhere), so the client always follows the registry
+      // No-op unless the client is closed or points elsewhere.
       this.grpcSdk.createModuleClient(name, address);
       const healthClient = this.grpcSdk.getHealthClient(name);
       if (!healthClient) {
@@ -227,7 +223,7 @@ export class ServiceMonitor {
     this.grpcSdk.getModule(name)?.closeConnection();
     this.grpcSdk.state
       ?.modifyState(async state =>
-        // it may have registered again while waiting for the lock
+        // It may have registered again while waiting for the lock.
         this._serviceRegistry.getModule(name)
           ? state
           : removeModuleFromState(state, name),

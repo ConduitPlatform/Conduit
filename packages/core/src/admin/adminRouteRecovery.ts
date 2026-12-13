@@ -1,15 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 
-/** The chains modules declared for their routes, by route key; see middlewarePatch. */
+/** The middleware chains modules declared for their routes, by route key. */
 export type DeclaredChains = Record<string, string[]>;
 
 export type PersistedAdminRoutes<T = unknown> = {
   routes: T[];
   url: string;
   moduleName?: string;
-  /** Absent in entries written before the field existed. */
+  /** Absent in older entries. */
   declared?: DeclaredChains;
-  /** Numbered by the state under its lock; absent in entries written before the field. */
+  /** Increases with every write to the state; absent in older entries. */
   generation?: number;
 };
 
@@ -45,7 +45,7 @@ export function readPersistedAdminRoutes<T = unknown>(
   const moduleName =
     typeof record.moduleName === 'string' ? record.moduleName : undefined;
   const declared = readDeclaredChains(record.declared);
-  // a stamp (`registeredAt`) of the version that used wall clocks is ignored
+  // `registeredAt` stamps from older versions are ignored.
   const generation =
     typeof record.generation === 'number' &&
     Number.isInteger(record.generation) &&
@@ -143,8 +143,8 @@ export function upsertAdminRoute<T>(
   if (index === -1) existing.push(stored);
   else existing[index] = stored;
   next.routes = existing;
-  // the highest token handed out stays with the state when an older core drops the token
-  // from an entry it rewrites (see stateHighWater)
+  // Keep the highest generation in the state, in case an older core rewrites an entry
+  // without one (see stateHighWater).
   if (entry.generation !== undefined) {
     const high = (next as { highWater?: unknown }).highWater;
     (next as { highWater?: number }).highWater = Math.max(
@@ -156,11 +156,9 @@ export function upsertAdminRoute<T>(
 }
 
 /**
- * The persisted routes the periodic sync may add: only entries this core knows nothing
- * about. A url with routes in memory, or a module that already has a url here, is left
- * alone even if Redis disagrees: memory holds what the module registered with this
- * core or what the bus delivered, and a stale or lost-write Redis must never replace,
- * move or remove it.
+ * The persisted routes the state sync may add: only entries this core knows nothing
+ * about. A url or module already held is left alone even if Redis disagrees, since a
+ * stale Redis must not replace, move or remove what this core registered.
  */
 export function adminRoutesToAdd<T = unknown>(
   state: unknown,
@@ -173,11 +171,7 @@ export function adminRoutesToAdd<T = unknown>(
   );
 }
 
-/**
- * Route lists compare equal when they serialize to the same data: one side may come
- * from a gRPC message and the other from JSON (the bus, Redis), which differ in
- * `undefined` members only.
- */
+/** Compares route lists by their JSON form; gRPC messages and bus or Redis JSON differ only in `undefined` members. */
 export function sameAdminRoutes(a: unknown, b: unknown): boolean {
   try {
     return isDeepStrictEqual(
@@ -199,7 +193,7 @@ export function isAdminRouteStored<T>(
     !!stored &&
     (entry.moduleName === undefined || stored.moduleName === entry.moduleName) &&
     sameAdminRoutes(stored.routes, entry.routes) &&
-    // a different `declared` is a difference too; a replay of the same stays silent
+    // Different declared chains count as a difference.
     (entry.declared === undefined || sameAdminRoutes(stored.declared, entry.declared))
   );
 }
@@ -216,10 +210,9 @@ function hasStoredEntry(
 }
 
 /**
- * Anti-entropy of `state.routes` (Redis lost it, or a write was lost in a failover): the
- * routes this core holds in memory for modules that are still registered, and that the
- * stored state has no entry for, neither by url nor by module. An entry that exists is
- * never touched, even if it differs: it may have been written by a newer registration.
+ * The routes held in memory for registered modules that the state has no entry for,
+ * by url or module, e.g. after Redis lost data. An existing entry is never touched, as
+ * it may come from a newer registration.
  */
 export function adminRoutesToRepair<T>(
   state: unknown,
@@ -236,14 +229,13 @@ export function adminRoutesToRepair<T>(
 }
 
 /**
- * The write of the repair, run on the state read under the lock: repeats the check of
- * `adminRoutesToRepair` against that fresh state, so an entry another core (or a module
- * registering) wrote since the plan was made is kept.
+ * Writes the entries from `adminRoutesToRepair` into the state read under the lock,
+ * checking again so that an entry written since the plan was made is kept.
  */
 export function addMissingAdminRoutes<T>(
   state: AdminRouteState | null | undefined,
   entries: PersistedAdminRoutes<T>[],
-  // the change token the state gives an entry written now: the one every write gets
+  // Returns the generation for an entry written now.
   generate: (
     stored: PersistedAdminRoutes<T>[],
     entry: PersistedAdminRoutes<T>,

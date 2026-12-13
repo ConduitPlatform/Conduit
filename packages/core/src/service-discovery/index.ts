@@ -27,8 +27,8 @@ import { applySyncWrites, reconcileActions } from '../utils/stateReconcile.js';
 import { createOpenStreams } from '../utils/openStreams.js';
 import { readMonitorConfig } from '../utils/moduleHealthState.js';
 
-// Modules compare it across registrations to tell a restarted or replaced core (which may
-// have lost what they announced) from one they already know.
+// Sent to modules on registration; a changed id tells them core restarted and may have
+// lost what they announced.
 const CORE_INSTANCE_ID = randomUUID();
 
 /*
@@ -46,7 +46,7 @@ const CORE_INSTANCE_ID = randomUUID();
 const STATE_TIMEOUT_MS = 5000;
 const RECOVERY_BOUND_MS = 10_000;
 const BUS_SUBSCRIBE_TIMEOUT_MS = 5000;
-// readiness must not lag long behind Redis coming back
+// Keeps readiness from lagging long behind Redis coming back.
 const RECOVERY_MAX_RETRY_DELAY_MS = 5000;
 
 function describe(error: unknown) {
@@ -87,10 +87,9 @@ export class ServiceDiscovery {
    * passed), the monitor and the state sync. `recovered` settles at that point.
    */
   /**
-   * Shutdown: the monitor, the state sync and the recovery retries stop, so that
-   * nothing lowers or prunes modules or writes Redis state from now on. Modules are not
-   * deregistered and the state is left as it is: another core, or this one after a
-   * restart, recovers from it. Final.
+   * Stops the monitor, the state sync and the recovery retries, so nothing lowers or
+   * prunes modules or writes Redis state. Modules are not deregistered, as another core
+   * or this one after a restart recovers from the state. Cannot be undone.
    */
   stop() {
     this.stopped = true;
@@ -99,8 +98,7 @@ export class ServiceDiscovery {
   }
 
   beginMonitors() {
-    // Running without monitors would leave dead modules marked serving forever, so
-    // a failed state read (e.g. Redis unavailable) is retried instead of skipped.
+    // Retried, because without the monitors dead modules would stay marked serving.
     retryUntilSuccess(() => this.recoverFromState(), {
       maxDelayMs: RECOVERY_MAX_RETRY_DELAY_MS,
       isStopped: () => this.stopped,
@@ -123,8 +121,7 @@ export class ServiceDiscovery {
 
   /** Module recovery is bounded: whatever is still unchecked is left to the monitor. */
   private async recoverFromState() {
-    // Subscribe first (and wait for the acknowledgement, bounded): a registration
-    // published while the state is being read is not lost. No-op once subscribed.
+    // Subscribe first so registrations published while the state is read are not lost.
     await this.subscribeToBus();
     const raw = await withTimeout(
       'reading state',
@@ -137,16 +134,14 @@ export class ServiceDiscovery {
         const parsed = JSON.parse(raw) as { modules?: IModuleConfig[] };
         modules = Array.isArray(parsed.modules) ? parsed.modules : [];
       } catch (error) {
-        // retrying cannot fix it: carry on with an empty registry
+        // Retrying cannot help; carry on with an empty registry.
         ConduitGrpcSdk.Logger.error(
           `SD: persisted state is not valid JSON, not recovering modules: ${describe(error)}`,
         );
       }
     }
-    // Entries are adopted as "not serving" first, so whatever the bound cuts off is
-    // already in the registry and gets checked by the monitor. An entry registered
-    // (RPC or bus) since this process started is never touched: adopt() skips it, and
-    // a late check result is dropped if the module was re-registered meanwhile.
+    // Adopt entries as not serving first, so the monitor checks whatever the bound cuts
+    // off. Modules registered since this process started are skipped by adoptModule.
     const checks: Promise<unknown>[] = [];
     for (const module of modules) {
       if (typeof module?.name !== 'string' || typeof module?.url !== 'string') continue;
@@ -171,8 +166,7 @@ export class ServiceDiscovery {
 
   private async subscribeToBus() {
     if (this.busSubscribed) return;
-    // a fixed subscriber id: a retry after a timeout replaces the handler instead of
-    // adding a second one
+    // Fixed subscriber id, so a retry after a timeout replaces the handler.
     const acknowledged = await subscribeBounded({
       subscribe: () =>
         this.grpcSdk.bus!.subscribeAck('config', this.onBusMessage, 'service-discovery'),
@@ -227,9 +221,9 @@ export class ServiceDiscovery {
   };
 
   /*
-   * Anti-entropy: bus messages and state writes are optimisations that can be lost
-   * (Redis flush, failover gap, a core that was down). Periodically reconcile this
-   * core's registry with Redis. One run at a time; the next is armed after it ends.
+   * State sync: bus messages and state writes can be lost (Redis flush, failover, a core
+   * that was down), so this core's registry is reconciled with Redis periodically. One
+   * run at a time; the next is armed after it ends.
    */
   private beginStateSync() {
     const intervalMs = readMonitorConfig(process.env).stateSyncIntervalMs;
@@ -244,7 +238,7 @@ export class ServiceDiscovery {
       },
       intervalMs,
       onError: error => {
-        // once per outage, not every interval
+        // Logged once per outage.
         if (this.stopped || this.stateSyncFailing) return;
         this.stateSyncFailing = true;
         ConduitGrpcSdk.Logger.error(`SD: state sync failed: ${describe(error)}`);
@@ -272,10 +266,10 @@ export class ServiceDiscovery {
         throw new Error(`persisted state is not valid JSON: ${describe(error)}`);
       }
     }
-    // shutdown began while the state was being read: no adoption, no write
+    // Shutdown began while the state was being read.
     if (this.stopped) return;
-    // a snapshot, forgotten only once this sync is through: a failed write must not
-    // cost the next sync the knowledge of which registrations are fresher than Redis
+    // Forgotten only after this sync completes, so a failed write does not lose which
+    // registrations are newer than Redis.
     const reports = this._serviceMonitor.recentReportsSnapshot();
     const actions = reconcileActions({
       registry: this._serviceRegistry
@@ -332,10 +326,8 @@ export class ServiceDiscovery {
       return;
     }
     if (!this._serviceRegistry.getModule(call.request.moduleName)) {
-      // "I do not know you": the SDK answers by registering again (an older SDK does
-      // not; the health check below heals it). The caller's identity was verified
-      // above. The module is only adopted as not serving: a probe is not a registration,
-      // and a health check on the next tick decides.
+      // Unknown module: the SDK registers again (older SDKs do not; the health check
+      // recovers them). Adopt it as not serving and let the next health check decide.
       const url = call.request.url;
       if (typeof url === 'string' && url !== '') {
         if (this._serviceMonitor.adoptModule(call.request.moduleName, url)) {
@@ -371,15 +363,15 @@ export class ServiceDiscovery {
   }
 
   /**
-   * Ends the module-list streams normally (shutdown, after tryShutdown started): they
-   * never end by themselves and would hold tryShutdown until it is forced. Idempotent.
+   * Ends the module-list streams during shutdown; they never end by themselves and would
+   * hold tryShutdown until it is forced.
    */
   endStreams() {
     this.watchers.endAll();
   }
 
   watchModules(call: ServerWritableStream<void, ModuleListResponse>) {
-    // false: shutdown already ended the streams, the call is ended and must not be written
+    // False once shutdown ended the streams; the call must not be written to.
     if (!this.watchers.add(call)) return;
     const listener = () => {
       if (!this.watchers.isOpen(call)) {
