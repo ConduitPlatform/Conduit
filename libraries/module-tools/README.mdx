@@ -40,6 +40,8 @@ Core is not told about the shutdown and the module does not deregister: other re
 
 Health service names: `""` is the functional state core polls, `liveness` is always SERVING, `readiness` is SERVING once the module registered with core (independent of `active`, peers and config) and NOT_SERVING while starting and shutting down (`""` is not affected by shutdown). Until registered, the module's own non-health RPCs fail with UNAVAILABLE (clients retry it elsewhere).
 
+Registrations are announced again, idempotently and rate limited (one pass per 15s at most), when the SDK registered with a new core instance, when the router publishes `router:started` (client routes), and when core publishes `core:replay-requested` (config schema and admin routes). Core does so when its shared state went back or lost admin routes it holds (a Redis failover, `FLUSHALL`). Older modules ignore the channel and older cores never publish it.
+
 ## Errors
 
 Every error a module returns to a client should come from its catalog, so that clients can

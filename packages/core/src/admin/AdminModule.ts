@@ -1,5 +1,6 @@
 import { isNaN } from 'lodash-es';
 import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { status } from '@grpc/grpc-js';
 import {
   ConduitGrpcSdk,
@@ -77,6 +78,7 @@ import {
   upsertAdminRoute,
 } from './adminRouteRecovery.js';
 import {
+  AnnounceLimiter,
   changedStoredKeys,
   applyStateChains,
   declaredFromRoutes,
@@ -109,6 +111,8 @@ import {
   unregisteredStored,
 } from './middlewarePatch.js';
 import { createSingleFlight } from '../utils/singleFlight.js';
+import { createReplayRequester } from '../utils/replayRequest.js';
+import { readMonitorConfig } from '../utils/moduleHealthState.js';
 
 // after routes arrive by bus: the sender's database write has landed by then
 const BUS_APPLY_DELAY_MS = 3000;
@@ -141,6 +145,17 @@ export default class AdminModule {
   }
   private _refreshTimeout: NodeJS.Timeout | null = null;
   private stopped = false;
+  // asks the modules to announce again; one request per state sync interval
+  private readonly replayRequester = createReplayRequester({
+    limiter: new AnnounceLimiter(
+      readMonitorConfig(process.env).stateSyncIntervalMs || 30_000,
+    ),
+    publish: (channel, id) => this.grpcSdk.bus?.publish(channel, id),
+    newId: randomUUID,
+    now: Date.now,
+    warn: message => ConduitGrpcSdk.Logger.warn(message),
+    isStopped: () => this.stopped,
+  });
   readonly configManager: any;
   // an unexpected error in a request middleware is logged, at most once a minute per kind
   private readonly guardDeps = {
@@ -690,8 +705,8 @@ export default class AdminModule {
         } else if (action === 'restore') {
           // The state went back (a failover lost its last write, a backup was restored):
           // what this core holds is newer than the entry, and the module may not
-          // register it again (core cannot ask it to). Written back where the entry
-          // still is as read; cores holding the same copy write it once.
+          // register it again unasked. Written back where the entry still is as
+          // read (cores holding the same copy write it once), and the modules are asked.
           unsettled.add(url);
           ConduitGrpcSdk.Logger.warn(
             `The shared state of ${url} went back, restoring it from the routes held`,
@@ -700,6 +715,7 @@ export default class AdminModule {
             restore: true,
             expect: entryToken(entry),
           });
+          this.replayRequester.request();
         } else if (action === 'clear') {
           this._registry.written(url, entryToken(entry));
         } else if (action === 'retry') {
@@ -864,6 +880,7 @@ export default class AdminModule {
       })
       .finally(() => {
         this.routeRepairRunning = false;
+        this.replayRequester.flush();
       });
   }
 
@@ -938,6 +955,8 @@ export default class AdminModule {
           .map(entry => entry.moduleName)
           .join(', ')}`,
       );
+      // the copy written back is the first to arrive, not necessarily the module's newest
+      this.replayRequester.request();
     }
   }
 

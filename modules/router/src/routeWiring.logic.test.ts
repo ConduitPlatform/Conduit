@@ -34,9 +34,6 @@ import {
  * out, FLUSHALL, a state that goes back to a snapshot, routers of the previous release
  * (no declared chain, no change token), a replica that cannot read the stored rows.
  */
-/** core runs the same model, but nobody can ask a module to register again there */
-const IS_CORE = import.meta.url.includes('/packages/core/');
-
 type Route = { options: { path: string; action: string; middlewares: string[] } };
 type Entry = {
   url: string;
@@ -87,8 +84,8 @@ class Net {
   /** announcements ('router:started') made, and whether the modules have yet to answer */
   announces = 0;
   announcePending = false;
-  /** whether the modules answer an announcement (core cannot ask them: nobody listens) */
-  answers = !IS_CORE;
+  /** whether the modules answer an announcement (old modules do not listen) */
+  answers = true;
   /** a release of a module that is still alive besides the current one (a rolling update) */
   oldPods: Record<string, Route[]> = {};
   /** a fault happened: a state loss, a restart, a failed write */
@@ -404,7 +401,8 @@ class Replica {
     for (const entry of this.net.state.routes) {
       this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
     }
-    // a started router announces itself (Router.start), after recovery
+    // a started router announces itself (Router.start), after recovery; the modules of a
+    // restarted core register again on their own (its instance id is new), the same effect
     this.net.faulted = true;
     this.net.announce();
   }
@@ -1651,7 +1649,7 @@ describe('route registration wiring, random faults', () => {
     const seeds = Number(process.env['WIRING_SEEDS'] ?? 150);
     for (let seed = 1; seed <= seeds; seed++) {
       // modules that never answer an announcement are run too
-      for (const answers of IS_CORE ? [false] : [true, false]) {
+      for (const answers of [true, false]) {
         run(seed, false, false, answers);
         run(seed + 100000, true, false, answers);
         run(seed + 200000, false, true, answers);

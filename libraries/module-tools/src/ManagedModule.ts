@@ -25,6 +25,10 @@ import {
 } from './utilities/registrationRetry.js';
 import { createReplayScheduler } from './utilities/replayScheduler.js';
 import {
+  CORE_REPLAY_REQUESTED_CHANNEL,
+  createCoreReplayRequestedHandler,
+} from './utilities/coreReplayRequested.js';
+import {
   createRouterStartedHandler,
   ROUTER_STARTED_CHANNEL,
 } from './utilities/routerStarted.js';
@@ -45,6 +49,7 @@ const REPLAY_MIN_INTERVAL_MS = 15_000;
 // the replicas of a module all notice the same core rollout: spread their announcements
 const REPLAY_JITTER_MS = 2_000;
 const ROUTER_STARTED_SUBSCRIBER = 'module-tools:router-started-replay';
+const CORE_REPLAY_SUBSCRIBER = 'module-tools:core-replay-requested';
 
 export abstract class ManagedModule<T> extends ConduitServiceModule {
   readonly config?: convict.Config<T>;
@@ -229,6 +234,22 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     // above only sees it when the module's health check observed the router down in
     // between, which a fast restart or a replica takeover does not show.
     const bus = this.grpcSdk.bus;
+    // Core asks the same way when its shared state lost or went back on something it
+    // holds (a failover, FLUSHALL), which no module could see: through the scheduler
+    // above, so it shares its quiet window and minimum interval with the replays of a
+    // re-registration. Older cores never ask.
+    if (bus) {
+      bus.subscribe(
+        CORE_REPLAY_REQUESTED_CHANNEL,
+        createCoreReplayRequestedHandler({
+          isShuttingDown: () => this.shuttingDown,
+          isRegistered: () => this.registered,
+          trigger: () => coreReplay.trigger(),
+        }),
+        CORE_REPLAY_SUBSCRIBER,
+      );
+      disposers.push(() => this.grpcSdk.bus?.unsubscribe(CORE_REPLAY_SUBSCRIBER));
+    }
     if (bus && this.name !== 'router') {
       bus.subscribe(
         ROUTER_STARTED_CHANNEL,
