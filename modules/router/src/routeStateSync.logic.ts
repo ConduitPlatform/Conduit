@@ -1,4 +1,5 @@
 import {
+  stateHighWater,
   upsertGenerated,
   type DeclaredChains,
   type EntryToken,
@@ -56,22 +57,37 @@ export function addMissingRoutes(
   held: Readonly<Record<string, readonly unknown[]>>,
   registeredUrls: ReadonlySet<string>,
   declaredOf?: (url: string) => DeclaredChains | undefined,
+  floorOf?: (url: string) => EntryToken | undefined,
 ): { state: RouterState; added: string[]; generations: Record<string, number> } {
   const added = urlsMissingFromState(held, state, registeredUrls);
   const generations: Record<string, number> = {};
   if (added.length === 0) return { state, added, generations };
   let entries: StateRouteEntry[] = Array.isArray(state.routes) ? [...state.routes] : [];
+  let high = stateHighWater(state);
   for (const url of added) {
     const declared = declaredOf?.(url);
     const result = upsertGenerated(
       entries,
       { url, routes: [...held[url]], ...(declared ? { declared } : {}) },
       () => false,
+      {
+        floor: Math.max(
+          high,
+          typeof floorOf?.(url) === 'number' ? (floorOf!(url) as number) : 0,
+        ),
+      },
     );
     entries = result.entries;
-    if (result.generation !== undefined) generations[url] = result.generation;
+    if (result.generation !== undefined) {
+      generations[url] = result.generation;
+      high = Math.max(high, result.generation);
+    }
   }
-  return { state: { ...state, routes: entries }, added, generations };
+  return {
+    state: { ...state, routes: entries, highWater: high || undefined },
+    added,
+    generations,
+  };
 }
 
 /**
@@ -88,6 +104,7 @@ export function upsertRouteEntry(
   same: (a: unknown, b: unknown) => boolean,
   declared?: DeclaredChains,
   expect?: EntryToken,
+  floor?: EntryToken,
 ): { state: RouterState; changed: boolean; generation?: number; refused: boolean } {
   const base: RouterState = state && typeof state === 'object' ? state : {};
   const entries: StateRouteEntry[] = Array.isArray(base.routes) ? base.routes : [];
@@ -95,7 +112,10 @@ export function upsertRouteEntry(
     entries,
     { url, routes, ...(declared ? { declared } : {}) },
     same,
-    { expect },
+    {
+      expect,
+      floor: Math.max(typeof floor === 'number' ? floor : 0, stateHighWater(base)),
+    },
   );
   if (!result.changed) {
     return {
@@ -106,7 +126,7 @@ export function upsertRouteEntry(
     };
   }
   return {
-    state: { ...base, routes: result.entries },
+    state: { ...base, routes: result.entries, highWater: result.generation },
     changed: true,
     generation: result.generation,
     refused: false,

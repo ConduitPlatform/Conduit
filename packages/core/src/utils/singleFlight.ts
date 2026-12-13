@@ -5,16 +5,16 @@
  * the request was made, so what the caller was told about (a write, a bus message) is
  * visible to that run. A rejected run does not stop the next one.
  */
-export function createSingleFlight(run: () => Promise<void>): () => Promise<void> {
+export function createSingleFlight<T>(run: () => Promise<T>): () => Promise<T> {
   interface Waiter {
-    promise: Promise<void>;
-    resolve: () => void;
+    promise: Promise<T>;
+    resolve: (value: T) => void;
     reject: (err: unknown) => void;
   }
   let running = false;
   let queued: Waiter | null = null;
 
-  const launch = (): Promise<void> => {
+  const launch = (): Promise<T> => {
     running = true;
     const current = Promise.resolve().then(run);
     const settled = () => {
@@ -30,9 +30,9 @@ export function createSingleFlight(run: () => Promise<void>): () => Promise<void
   return () => {
     if (!running) return launch();
     if (!queued) {
-      let resolve!: () => void;
+      let resolve!: (value: T) => void;
       let reject!: (err: unknown) => void;
-      const promise = new Promise<void>((res, rej) => {
+      const promise = new Promise<T>((res, rej) => {
         resolve = res;
         reject = rej;
       });

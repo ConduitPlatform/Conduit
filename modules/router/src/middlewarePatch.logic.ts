@@ -890,15 +890,30 @@ export function readGeneration(value: unknown): number | undefined {
 
 /**
  * What a replica saw of a url's entry in the shared state: its change token, `absent`
- * (no entry) or `unnumbered` (an entry written before the field). Tokens are compared
- * for equality only, never for order: the state is the arbiter, and a state that lost
- * its data starts counting again.
+ * (no entry) or `unnumbered` (an entry written before the field, or by a router that
+ * does not number). A write numbers the entry above both the stored token and the one
+ * its writer has seen (see upsertGenerated), so numbers only grow, even across writes the
+ * state lost: a numbered entry lower than one seen is a rollback. An unnumbered entry
+ * is not comparable with anything. Whether an entry is newer than the held copy is
+ * decided by the state alone (see reconcileAction), only a rollback by the numbers.
  */
 export type EntryToken = number | 'absent' | 'unnumbered';
 
 export function entryToken(entry: { generation?: unknown } | undefined): EntryToken {
   if (!entry) return 'absent';
   return readGeneration(entry.generation) ?? 'unnumbered';
+}
+
+/**
+ * The highest token the state has handed out (`highWater`, beside the entries). A router
+ * of an older release that rewrites an entry leaves the token off it; the next token of
+ * the url would start from 1 again and look like a rollback to the replicas that saw
+ * more. The mark is a top-level key, which those routers keep, so numbers stay above it.
+ */
+export function stateHighWater(state: unknown): number {
+  return (
+    readGeneration((state as { highWater?: unknown } | null | undefined)?.highWater) ?? 0
+  );
 }
 
 export interface GeneratedEntry {
@@ -925,7 +940,9 @@ export interface GeneratedUpsert<E> {
  * replica or clock it came from (a module registers again on reconnect, so its latest
  * registration is the source of truth).
  *  - the same content as stored changes nothing
- *  - otherwise the entry's token becomes the stored one plus one (1 when it had none)
+ *  - otherwise the entry's token becomes one more than the stored one and than `floor`
+ *    (1 when there is none), so that a state that lost writes never numbers below what
+ *    replicas have seen
  *  - `expect` makes the write a compare-and-swap, for a registration that was pending: it
  *    is written only if the entry still has the token the registration was made on
  *    (or none) and refused otherwise, since someone registered after it
@@ -934,7 +951,12 @@ export function upsertGenerated<E extends GeneratedEntry>(
   entries: readonly E[],
   next: Omit<E, 'generation'>,
   same: (a: unknown, b: unknown) => boolean,
-  options: { expect?: EntryToken; match?: (entry: E) => boolean } = {},
+  options: {
+    expect?: EntryToken;
+    match?: (entry: E) => boolean;
+    /** the highest token the writer has seen for the url: the new token is above it */
+    floor?: EntryToken;
+  } = {},
 ): GeneratedUpsert<E> {
   const list = [...entries];
   const index = list.findIndex(
@@ -956,7 +978,8 @@ export function upsertGenerated<E extends GeneratedEntry>(
   ) {
     return { entries: list, changed: false, generation: stored, refused: true };
   }
-  const generation = (stored ?? 0) + 1;
+  const generation =
+    Math.max(stored ?? 0, typeof options.floor === 'number' ? options.floor : 0) + 1;
   const entry = { ...next, generation } as unknown as E;
   if (index === -1) list.push(entry);
   else list[index] = entry;
@@ -1097,31 +1120,30 @@ export type ReconcileAction =
   | 'retry'
   /** the registration pending here is what the state holds: nothing left to write */
   | 'clear'
-  /** the state went back to an older entry: write the held copy back, ask for registrations */
+  /** the state went back to an older entry than one seen: write the held copy back */
   | 'restore';
 
 /**
- * Whether the state's entry is older than what this replica has seen of it: its token is
- * lower than the one last seen, or it has none where one was seen. Tokens only grow in a
- * state that keeps its data, so this says the state lost a write (a failover, a restart
- * without the last writes, a restored backup), not that someone registered.
+ * Whether the state's entry is older than what this replica has seen of it: both are
+ * numbers and the entry's is lower. Writes number above what their writer has seen, so
+ * tokens only grow while writers see the state, and a lower one says the state lost a
+ * write (a failover, a restart without the last writes, a restored backup). An entry
+ * without a number (written by a router that does not number) is not comparable.
  */
 export function rolledBack(seen: EntryToken | undefined, entry: EntryToken): boolean {
-  if (typeof seen !== 'number') return false;
-  if (entry === 'unnumbered') return true;
-  return typeof entry === 'number' && entry < seen;
+  return typeof seen === 'number' && typeof entry === 'number' && entry < seen;
 }
 
 /**
  * What a replica does about a held url, given the entry the state has for it (`entry`:
  * its token, `absent` when there is none), whether the contents `differs`, `seen`: the
- * token it last saw for the url, and `pending`: the token the replica's own registration
- * was made on, when its state write has not succeeded (undefined otherwise). The state
- * decides, never a replica's own count, except that a replica never silently takes an
- * entry that is older than one it has seen (the module is the source of truth, and the
- * module's newest registration may exist only here):
- *  - without a pending registration a differing entry is taken, unless the state went
- *    back: then the held copy is written back and the modules are asked to register again
+ * token it saw for the url when the held copy is known to be the state's as of that
+ * token (undefined when it cannot tell), and `pending`: the token the replica's own
+ * registration was made on, when its state write has not succeeded (undefined
+ * otherwise). The state decides, never a replica's own count, except for a rollback:
+ *  - without a pending registration a differing entry is taken, unless its token is
+ *    lower than the one seen: the state lost a write, the held copy is newer, and is
+ *    written back (the module may not register it again)
  *  - a missing entry is restored by the repair of missing entries (first writer wins)
  *  - a pending registration is written if the state still is as it was when the module
  *    registered (or the entry is gone); if the token moved someone registered after it:
@@ -1175,30 +1197,36 @@ export class AnnounceLimiter {
  * What a replica knows about the registrations of the urls it holds, apart from the
  * routes themselves: the declared chains (the unpatched chains the modules registered
  * with, from the module's own registration here or from the entry taken, and nowhere
- * else), the registrations whose state write is pending, and the token last seen in the
- * state for each url. Pure: Router and AdminModule make every registration decision
- * here, so the tests run the code the replicas run.
+ * else), the registrations whose state write is pending, the token last seen in the
+ * state for each url, and the token at which the held copy was settled or taken. Pure:
+ * Router and AdminModule make every registration decision here, so the tests run the
+ * code the replicas run.
  */
 export class RouteRegistry {
-  /** The chain each route was registered with, by `routeKey`. Absent: unknown. */
-  readonly base = new Map<string, string[]>();
-  private keys = new Map<string, Set<string>>();
+  // declared chains by url, then route key: two modules may register the same action and
+  // path, each with its own chain; insertion order is the order of registration
+  private chains = new Map<string, Map<string, string[]>>();
   private seq = new Map<string, number>();
   private pending = new Map<string, { token: number; observed: EntryToken }>();
-  // urls whose held routes are a registration of the module made here, not yet replaced
-  // by anything that came from the state or the bus
-  private own = new Set<string>();
   private seen = new Map<string, EntryToken>();
-  private superseded: { url: string; keys: string[] }[] = [];
-  private readonly onDrop?: (url: string) => void;
+  private highest = new Map<string, number>();
+  // the token of the entry the held copy is known to be (settled, taken or written)
+  private heldAt = new Map<string, EntryToken>();
 
   /**
-   * `onDrop`: called when a registration of the module made here is given up (taken
-   * over by an entry or a message, or refused). The module was told it succeeded, so
-   * whoever owns this registry asks the modules to register again.
+   * The chain each route was registered with, by `routeKey`, for the url that registered
+   * it last. Absent: unknown. Where the url is known, use `chainOf`.
    */
-  constructor(onDrop?: (url: string) => void) {
-    this.onDrop = onDrop;
+  get base(): Map<string, string[]> {
+    const merged = new Map<string, string[]>();
+    for (const chains of this.chains.values()) {
+      for (const [key, chain] of chains) merged.set(key, chain);
+    }
+    return merged;
+  }
+
+  chainOf(url: string, key: string): string[] | undefined {
+    return this.chains.get(url)?.get(key);
   }
 
   /** Identifies the latest registration of a url, for `settled`, `observe` and `abandon`. */
@@ -1225,6 +1253,22 @@ export class RouteRegistry {
     return this.pending.has(url);
   }
 
+  private see(url: string, token: EntryToken) {
+    this.seen.set(url, token);
+    if (typeof token === 'number') {
+      this.highest.set(url, Math.max(this.highest.get(url) ?? 0, token));
+    }
+  }
+
+  /**
+   * The highest token ever seen for the url, kept when the state loses the entry: a write
+   * after a state loss numbers above it, so the replicas that saw more do not take the
+   * new entry for a rollback.
+   */
+  highestSeen(url: string): number {
+    return this.highest.get(url) ?? 0;
+  }
+
   /** The token last seen in the state for the url. */
   seenOf(url: string): EntryToken | undefined {
     return this.seen.get(url);
@@ -1234,11 +1278,10 @@ export class RouteRegistry {
    * Records a registration. `routes` are the definitions as received; `declared` is
    * what a bus message or state entry says the module declared; `token` the change token
    * it carried (the entry's, or the bus message's), which is what this replica has seen
-   * of the state then. A registration of the module here (not trusted) is pending until
-   * its state write succeeds; it carries the token last seen in the state. A route
-   * without a declared chain has none: it is served as it came, and patches are
-   * measured against what is served. Routes another url held under the same keys are
-   * the module's old address: they are handed out by `takeSuperseded`.
+   * of the state then, and what the held copy is then. A registration of the module
+   * here (not trusted) is pending until its state write succeeds; it carries the token
+   * last seen in the state. A route without a declared chain has none: it is served as
+   * it came, and patches are measured against what is served.
    */
   register(args: {
     url: string;
@@ -1246,65 +1289,62 @@ export class RouteRegistry {
     trusted: boolean;
     declared?: DeclaredChains;
     token?: EntryToken;
-    /** a trusted registration that is not what is held (default: it is) */
-    replaces?: boolean;
   }): number {
     const { url, routes, trusted, declared } = args;
     const token = (this.seq.get(url) ?? 0) + 1;
     this.seq.set(url, token);
     if (trusted) {
-      // A registration of the module made here, replaced by one that is not it: the module
-      // was told it succeeded, and whether the replacement is the newer is not known
-      // here (a registration that changed nothing leaves no token to compare)
-      const pending = this.pending.delete(url);
-      const own = this.own.delete(url);
-      if ((pending || own) && args.replaces !== false) this.onDrop?.(url);
-      this.seen.set(url, args.token ?? 'unnumbered');
+      this.pending.delete(url);
+      const at = args.token ?? 'unnumbered';
+      this.see(url, at);
+      this.heldAt.set(url, at);
     } else {
-      this.own.add(url);
       this.pending.set(url, { token, observed: this.seen.get(url) ?? 'absent' });
+      this.heldAt.delete(url);
     }
-    const present = new Set<string>();
+    // the latest registration is the last in the order
+    const chains = new Map<string, string[]>();
+    this.chains.delete(url);
+    this.chains.set(url, chains);
     for (const route of routes) {
       const options = route?.options;
       if (!options?.path || !options.action) continue;
       const key = routeKey(options.action, options.path);
-      present.add(key);
       const known = trusted ? declared?.[key] : (options.middlewares ?? []);
-      if (known) this.base.set(key, [...known]);
-      else this.base.delete(key);
-    }
-    // routes the module no longer has: their declared chains go with them
-    for (const key of this.keys.get(url) ?? []) {
-      if (!present.has(key)) this.base.delete(key);
-    }
-    this.keys.set(url, present);
-    // the module's old address: another url that held the same routes
-    for (const [other, held] of this.keys) {
-      if (other === url) continue;
-      const taken = [...held].filter(key => present.has(key));
-      if (taken.length === 0) continue;
-      for (const key of taken) held.delete(key);
-      this.superseded.push({ url: other, keys: taken });
-      if (held.size === 0) this.forget(other);
+      if (known) chains.set(key, [...known]);
     }
     return token;
   }
 
-  /** The urls that lost routes to a registration since the last call, with the routes. */
-  takeSuperseded(): { url: string; keys: string[] }[] {
-    const out = this.superseded;
-    this.superseded = [];
-    return out;
+  /**
+   * A module that moved leaves its routes under the old url too (nothing removes them).
+   * Urls no module is registered at lose the routes another url registers: returns what
+   * each lost. Two urls that are both registered keep theirs, whatever they share.
+   */
+  pruneStale(
+    isRegistered: (url: string) => boolean,
+    held: Readonly<Record<string, readonly RouteLike[]>>,
+  ): { url: string; keys: string[] }[] {
+    const taken = new Set<string>();
+    for (const [url, routes] of Object.entries(held)) {
+      if (!isRegistered(url)) continue;
+      for (const key of routeKeysOf(routes)) taken.add(key);
+    }
+    const lost: { url: string; keys: string[] }[] = [];
+    for (const [url, routes] of Object.entries(held)) {
+      if (isRegistered(url)) continue;
+      const keys = [...new Set(routeKeysOf(routes))].filter(key => taken.has(key));
+      if (keys.length > 0) lost.push({ url, keys });
+    }
+    return lost;
   }
 
-  /** The url is gone (its module moved): nothing about it is remembered. */
+  /** The url is gone (its module moved): nothing is remembered about it. */
   forget(url: string) {
-    for (const key of this.keys.get(url) ?? []) this.base.delete(key);
-    this.keys.delete(url);
+    this.chains.delete(url);
     this.pending.delete(url);
-    this.own.delete(url);
     this.seen.delete(url);
+    this.heldAt.delete(url);
   }
 
   /**
@@ -1318,41 +1358,24 @@ export class RouteRegistry {
   }
 
   /** The state write of the registration succeeded (or the state already had it). */
-  settled(url: string, token: number, written: EntryToken, changed = true) {
+  settled(url: string, token: number, written: EntryToken) {
     if (this.seq.get(url) === token) {
       this.pending.delete(url);
-      // a write took its place in the order of the state; one that changed nothing left
-      // no token behind, so a registration that was pending elsewhere may still follow it
-      if (changed) this.own.delete(url);
+      this.heldAt.set(url, written);
     }
-    this.seen.set(url, written);
+    this.see(url, written);
   }
 
   /** The state moved on since the registration was made: someone registered after it. */
   abandon(url: string, token: number) {
-    if (this.seq.get(url) === token && this.pending.delete(url)) this.onDrop?.(url);
+    if (this.seq.get(url) === token) this.pending.delete(url);
   }
 
-  /** The registration is in the state (a repair wrote it): nothing is pending. */
+  /** The held copy is in the state at this token (a repair or a restore wrote it). */
   written(url: string, written: EntryToken) {
     this.pending.delete(url);
-    this.own.delete(url);
-    this.seen.set(url, written);
-  }
-
-  /**
-   * The state already has what the pending registration says: nothing is written, so no
-   * token says that it came after another registration made on the same entry.
-   */
-  cleared(url: string, entry: EntryToken) {
-    this.pending.delete(url);
-    this.seen.set(url, entry);
-  }
-
-  /** A write of the held copy (no registration of the module) succeeded. */
-  wrote(url: string, written: EntryToken) {
-    this.own.delete(url);
-    this.seen.set(url, written);
+    this.see(url, written);
+    this.heldAt.set(url, written);
   }
 
   /**
@@ -1366,17 +1389,29 @@ export class RouteRegistry {
   ) {
     const byUrl = new Map(entries.map(entry => [entry?.url, entry]));
     for (const url of held) {
-      if (!skip?.has(url)) this.seen.set(url, entryToken(byUrl.get(url)));
+      if (!skip?.has(url)) this.see(url, entryToken(byUrl.get(url)));
     }
   }
 
+  /**
+   * The action for the entry of a held url. A rollback is only acted on when the held
+   * copy is one this replica knows to be the state's as of the token it saw (settled,
+   * taken or written at it); otherwise the entry is taken, as for any other difference.
+   */
   reconcile(url: string, entry: EntryToken, differs: boolean): ReconcileAction {
-    return reconcileAction({
+    const seen = this.seen.get(url);
+    const known = typeof seen === 'number' && this.heldAt.get(url) === seen;
+    const action = reconcileAction({
       entry,
       differs,
       pending: this.pending.get(url)?.observed,
-      seen: this.seen.get(url),
+      seen: known ? seen : undefined,
     });
+    // what is held is what the entry says
+    if (action === 'none' && !differs && !this.pending.has(url)) {
+      this.heldAt.set(url, entry);
+    }
+    return action;
   }
 
   /**
@@ -1386,11 +1421,12 @@ export class RouteRegistry {
    * module's declaration is not what the state says).
    */
   entryDiffers(
+    url: string,
     held: readonly unknown[],
     entry: { routes?: readonly unknown[]; declared?: DeclaredChains },
     same: (a: unknown, b: unknown) => boolean,
   ): boolean {
-    const mine = this.declaredOf(held as RouteLike[]);
+    const mine = this.declaredOf(held as RouteLike[], url);
     const theirs =
       entry.declared && Object.keys(entry.declared).length > 0
         ? entry.declared
@@ -1403,16 +1439,26 @@ export class RouteRegistry {
     );
   }
 
-  /** The declared chains for these routes, or undefined when none is known. */
-  declaredOf(routes: readonly RouteLike[]): DeclaredChains | undefined {
+  /** The declared chains of the routes the url holds, or undefined when none is known. */
+  declaredOf(routes: readonly RouteLike[], url: string): DeclaredChains | undefined {
     const declared: DeclaredChains = {};
     for (const route of routes) {
       const options = route?.options;
       if (!options?.path || !options.action) continue;
       const key = routeKey(options.action, options.path);
-      const chain = this.base.get(key);
+      const chain = this.chains.get(url)?.get(key);
       if (chain) declared[key] = [...chain];
     }
     return Object.keys(declared).length > 0 ? declared : undefined;
   }
+}
+
+function routeKeysOf(routes: readonly RouteLike[]): string[] {
+  const keys: string[] = [];
+  for (const route of routes) {
+    const options = route?.options;
+    if (options?.path && options.action)
+      keys.push(routeKey(options.action, options.path));
+  }
+  return keys;
 }

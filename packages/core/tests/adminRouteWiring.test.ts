@@ -34,6 +34,9 @@ import {
  * out, FLUSHALL, a state that goes back to a snapshot, routers of the previous release
  * (no declared chain, no change token), a replica that cannot read the stored rows.
  */
+/** core runs the same model, but nobody can ask a module to register again there */
+const IS_CORE = import.meta.url.includes('/packages/core/');
+
 type Route = { options: { path: string; action: string; middlewares: string[] } };
 type Entry = {
   url: string;
@@ -62,7 +65,7 @@ const row = (middleware: string, path = '/r'): StoredMiddleware => ({
 });
 
 class Net {
-  state: { routes: Entry[] } = { routes: [] };
+  state: { routes: Entry[]; highWater?: number } = { routes: [] };
   rows: StoredMiddleware[] = [];
   replicas: Replica[] = [];
   log: string[] = [];
@@ -84,7 +87,33 @@ class Net {
   /** announcements ('router:started') made, and whether the modules have yet to answer */
   announces = 0;
   announcePending = false;
+  /** whether the modules answer an announcement (core cannot ask them: nobody listens) */
+  answers = !IS_CORE;
+  /** a release of a module that is still alive besides the current one (a rolling update) */
+  oldPods: Record<string, Route[]> = {};
+  /** a fault happened: a state loss, a restart, a failed write */
+  faulted = false;
+  /** a registration's state write failed: which of two pending ones wins is open */
+  unsure = false;
+  /** when each masked content was last registered, and when it last reached the state */
+  registeredAt = new Map<string, number>();
+  landedAt = new Map<string, number>();
+  private clock = 0;
   private rotate = 0;
+
+  noteRegistered(routes: Route[]) {
+    this.registeredAt.set(maskedRoutes(routes), ++this.clock);
+  }
+
+  noteLanded(routes: Route[]) {
+    this.landedAt.set(maskedRoutes(routes), ++this.clock);
+  }
+
+  /** how new a copy is: its registration here, or its arrival in the state */
+  newness(routes: Route[]) {
+    const key = maskedRoutes(routes);
+    return Math.max(this.registeredAt.get(key) ?? 0, this.landedAt.get(key) ?? 0);
+  }
 
   announce() {
     this.log.push('ANNOUNCE');
@@ -96,15 +125,27 @@ class Net {
   answer() {
     if (!this.announcePending) return;
     this.announcePending = false;
+    if (!this.answers) return;
     this.log.push('ANSWER');
     const live = this.replicas.filter(r => !r.legacy);
     for (const url of Object.keys(this.modules)) {
-      live[this.rotate++ % live.length].grpcRegister(url, clone(this.modules[url]));
+      // every pod of the module that is alive answers, through any replica, in any order
+      const pods = [{ routes: this.modules[url], current: true }];
+      if (this.oldPods[url]) pods.push({ routes: this.oldPods[url], current: false });
+      if (this.rotate % 2 === 1) pods.reverse();
+      for (const pod of pods) {
+        live[this.rotate++ % live.length].grpcRegister(
+          url,
+          clone(pod.routes),
+          pod.current,
+        );
+      }
     }
   }
 
   /** Sentinel failover, AOF everysec, a restored backup: the last state change is gone */
   loseLastWrite() {
+    this.faulted = true;
     const previous = this.undo.pop();
     if (previous !== undefined) this.state = JSON.parse(previous);
   }
@@ -136,7 +177,11 @@ class Net {
    * that timed out lands later, when its bound has long passed: the modifier changes
    * nothing then.
    */
-  modify(from: Replica, what: string, modifier: (state: { routes: Entry[] }) => void) {
+  modify(
+    from: Replica,
+    what: string,
+    modifier: (state: { routes: Entry[]; highWater?: number }) => void,
+  ) {
     if (this.failWrites) {
       this.log.push(`${from.name}: write (${what}) failed`);
       return false;
@@ -145,7 +190,7 @@ class Net {
       this.writes[from.name] = (this.writes[from.name] ?? 0) + 1;
       const before = JSON.stringify(this.state);
       const next = clone(this.state);
-      void unlessExpired(live, async (s: { routes: Entry[] }) => {
+      void unlessExpired(live, async (s: { routes: Entry[]; highWater?: number }) => {
         modifier(s);
         return s;
       })(next);
@@ -168,6 +213,7 @@ class Net {
   }
 
   flushall() {
+    this.faulted = true;
     this.state = { routes: [] };
   }
 }
@@ -201,15 +247,8 @@ class Replica {
     this.has = has;
     this.legacy = legacy;
     this.copy = clone(net.rows);
-    this.registry = this.newRegistry();
+    this.registry = new RouteRegistry();
     net.replicas.push(this);
-  }
-
-  private newRegistry() {
-    return new RouteRegistry(url => {
-      this.net.log.push(`${this.name} dropped its registration of ${url}`);
-      this.requestAnnounce();
-    });
   }
 
   requestAnnounce() {
@@ -248,22 +287,12 @@ class Replica {
       trusted,
       declared,
       token,
-      replaces: !sameRoutes(this.routes[url] ?? [], incoming),
     });
-    // dropSupersededRoutes: the module's old address
-    for (const { url: old, keys } of this.registry.takeSuperseded()) {
-      const kept = (this.routes[old] ?? []).filter(
-        r => !keys.includes(routeKey(r.options.action, r.options.path)),
-      );
-      if (kept.length === 0) delete this.routes[old];
-      else this.routes[old] = kept;
-      this.applied.delete(old);
-    }
     for (const route of incoming) {
       const key = routeKey(route.options.action, route.options.path);
       if (trusted && !declared?.[key])
-        this.asSent.set(key, [...route.options.middlewares]);
-      else this.asSent.delete(key);
+        this.asSent.set(`${url} ${key}`, [...route.options.middlewares]);
+      else this.asSent.delete(`${url} ${key}`);
     }
     this.routes[url] = clone(plan.routes as Route[]);
     this.applied.delete(url);
@@ -285,10 +314,11 @@ class Replica {
   }
 
   /** registerGrpcRoute */
-  grpcRegister(url: string, routes: Route[]) {
+  grpcRegister(url: string, routes: Route[], current = true) {
     // the module was told this succeeded, whatever the state write does
     const previous = this.net.modules[url];
-    this.net.modules[url] = clone(routes);
+    if (current) this.net.modules[url] = clone(routes);
+    this.net.noteRegistered(routes);
     if (this.legacy) {
       this.routes[url] = clone(routes);
       const ok = this.net.modify(this, `legacy ${url}`, state => {
@@ -297,11 +327,14 @@ class Replica {
         if (at === -1) state.routes.push(entry);
         else state.routes[at] = entry;
       });
-      if (ok) this.net.publish({ routes, url }, this);
+      if (ok) {
+        this.net.noteLanded(routes);
+        this.net.publish({ routes, url }, this);
+      }
       // A router of the previous release keeps no registration whose write failed and
       // never asks again: not covered. The module's release is what the state has.
-      else if (previous) this.net.modules[url] = previous;
-      else delete this.net.modules[url];
+      else if (current && previous) this.net.modules[url] = previous;
+      else if (current) delete this.net.modules[url];
       return;
     }
     this.register(url, routes, false);
@@ -329,22 +362,27 @@ class Replica {
           state.routes,
           { url, routes: clone(routes), ...(declared ? { declared } : {}) },
           sameRoutes,
-          { expect: origin.expect },
+          {
+            expect: origin.expect,
+            floor: Math.max(state.highWater ?? 0, this.registry.highestSeen(url)),
+          },
         );
         state.routes = result.entries;
+        if (result.changed) state.highWater = result.generation;
         if (result.refused && origin.token !== undefined)
           this.registry.abandon(url, origin.token);
       },
     );
+    if (!ok && origin.token !== undefined) this.net.unsure = true;
     if (!ok || !result) return;
     if (result.refused) {
       if (origin.token !== undefined) this.registry.abandon(url, origin.token);
       return;
     }
     const token = result.generation ?? 'unnumbered';
-    if (origin.token !== undefined)
-      this.registry.settled(url, origin.token, token, result.changed);
-    else if (origin.restore) this.registry.wrote(url, token);
+    if (origin.token !== undefined) this.registry.settled(url, origin.token, token);
+    else if (origin.restore) this.registry.written(url, token);
+    if (result.changed) this.net.noteLanded(routes);
     if (result.changed)
       this.net.publish(
         {
@@ -360,13 +398,14 @@ class Replica {
   /** a restart: recoverFromState */
   recover() {
     this.routes = {};
-    this.registry = this.newRegistry();
+    this.registry = new RouteRegistry();
     this.applied.clear();
     this.copy = clone(this.net.rows);
     for (const entry of this.net.state.routes) {
       this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
     }
     // a started router announces itself (Router.start), after recovery
+    this.net.faulted = true;
     this.net.announce();
   }
 
@@ -379,7 +418,7 @@ class Replica {
       for (const route of this.routes[url]) {
         const key = routeKey(route.options.action, route.options.path);
         const rows = this.rowsFor(key);
-        const base = this.registry.base.get(key);
+        const base = this.registry.chainOf(url, key);
         if (rows.length === 0 && !base) continue;
         const chain = effectiveChain(base ?? route.options.middlewares, rows, undefined);
         if (isDeepStrictEqual(chain, route.options.middlewares)) continue;
@@ -411,37 +450,40 @@ class Replica {
   }
 
   expected(forState: boolean) {
-    const expected = new Map<string, string[]>();
-    for (const routes of Object.values(this.routes)) {
+    const expected = new Map<string, Map<string, string[]>>();
+    for (const [url, routes] of Object.entries(this.routes)) {
       for (const route of routes) {
         const key = routeKey(route.options.action, route.options.path);
-        const declared = this.registry.base.get(key);
+        const declared = this.registry.chainOf(url, key);
         if (!declared) continue;
         const rows = this.rowsFor(key);
-        expected.set(
-          key,
-          effectiveChain(
-            declared,
-            forState ? rows : rows.filter(r => this.has(r.middleware)),
-            undefined,
-          ),
-        );
+        if (!expected.has(url)) expected.set(url, new Map());
+        expected
+          .get(url)!
+          .set(
+            key,
+            effectiveChain(
+              declared,
+              forState ? rows : rows.filter(r => this.has(r.middleware)),
+              undefined,
+            ),
+          );
       }
     }
     return expected;
   }
 
-  private staleByUrl(state: { routes: Entry[] }) {
+  private staleByUrl(state: { routes: Entry[]; highWater?: number }) {
     const byUrl = new Map<string, StateChain[]>();
     const expected = this.expected(true);
     if (expected.size === 0) return byUrl;
     for (const entry of state.routes) {
       const held = this.routes[entry.url];
       if (!held) continue;
-      const differs = this.registry.entryDiffers(held, entry, sameRoutes);
+      const differs = this.registry.entryDiffers(entry.url, held, entry, sameRoutes);
       const ours = !!entry.declared && !differs;
       const found = staleStateChains([entry], () =>
-        ours ? key => expected.get(key) : undefined,
+        ours ? key => expected.get(entry.url)?.get(key) : undefined,
       );
       if (found.length > 0) byUrl.set(entry.url, found);
     }
@@ -462,6 +504,20 @@ class Replica {
     gap?.();
     // the urls the modules are registered at
     const registered = new Set(Object.keys(net.modules));
+    // dropRoutesOfLeftUrls: the old address of a module that moved
+    for (const { url, keys } of this.registry.pruneStale(
+      u => registered.has(u),
+      this.routes,
+    )) {
+      const kept = this.routes[url].filter(
+        r => !keys.includes(routeKey(r.options.action, r.options.path)),
+      );
+      if (kept.length === 0) {
+        delete this.routes[url];
+        this.registry.forget(url);
+      } else this.routes[url] = kept;
+      this.applied.delete(url);
+    }
     // state -> memory: a bus message of another replica's registration may have been lost
     for (const entry of state.routes) {
       if (
@@ -481,23 +537,29 @@ class Replica {
         unsettled.add(entry.url);
         continue;
       }
-      const differs = this.registry.entryDiffers(held, entry, sameRoutes);
+      const differs = this.registry.entryDiffers(entry.url, held, entry, sameRoutes);
       const action = this.registry.reconcile(entry.url, entryToken(entry), differs);
       if (action === 'take') {
         this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
         net.log.push(`${this.name} took ${entry.url} from the state`);
       } else if (action === 'restore') {
         unsettled.add(entry.url);
+        // never an older copy over a newer entry, and only over a numbered one
+        assert.equal(typeof entry.generation, 'number', 'a numbered entry only');
+        assert.ok(
+          net.newness(held) >= (net.landedAt.get(maskedRoutes(entry.routes)) ?? 0),
+          `${this.name} restored an older copy of ${entry.url} over a newer entry`,
+        );
         net.log.push(`${this.name} restored ${entry.url} into the state`);
-        this.updateState(held, entry.url, this.registry.declaredOf(held), {
+        this.updateState(held, entry.url, this.registry.declaredOf(held, entry.url), {
           restore: true,
           expect: entryToken(entry),
         });
         this.requestAnnounce();
       } else if (action === 'clear') {
-        this.registry.cleared(entry.url, entryToken(entry));
+        this.registry.written(entry.url, entryToken(entry));
       } else if (action === 'retry') {
-        this.updateState(held, entry.url, this.registry.declaredOf(held), {
+        this.updateState(held, entry.url, this.registry.declaredOf(held, entry.url), {
           token: this.registry.tokenOf(entry.url),
           expect: this.registry.pendingOn(entry.url),
         });
@@ -507,9 +569,11 @@ class Replica {
     // reconcileChains
     if (refreshed) {
       const served = this.expected(false);
-      for (const routes of Object.values(this.routes)) {
+      for (const [url, routes] of Object.entries(this.routes)) {
         for (const route of routes) {
-          const chain = served.get(routeKey(route.options.action, route.options.path));
+          const chain = served
+            .get(url)
+            ?.get(routeKey(route.options.action, route.options.path));
           if (chain && !isDeepStrictEqual(route.options.middlewares, chain)) {
             net.log.push(
               `${this.name} corrected a served chain to ${JSON.stringify(chain)}`,
@@ -520,7 +584,7 @@ class Replica {
       }
       if (this.staleByUrl(net.state).size > 0) {
         net.modify(this, 'state chain', state => {
-          let next: { routes: Entry[] } = state;
+          let next: { routes: Entry[]; highWater?: number } = state;
           for (const [url, chains] of this.staleByUrl(state)) {
             next = applyStateChains(next, url, chains).state;
           }
@@ -543,13 +607,15 @@ class Replica {
         generations = {};
         for (const url of missing) {
           if (s.routes.some(e => e.url === url)) continue;
-          const declared = this.registry.declaredOf(this.routes[url]);
+          const declared = this.registry.declaredOf(this.routes[url], url);
           const result = upsertGenerated(
             s.routes,
             { url, routes: clone(this.routes[url]), ...(declared ? { declared } : {}) },
             () => false,
+            { floor: Math.max(s.highWater ?? 0, this.registry.highestSeen(url)) },
           );
           s.routes = result.entries;
+          if (result.generation !== undefined) s.highWater = result.generation;
           added.push(url);
           generations[url] = result.generation;
         }
@@ -608,13 +674,13 @@ function assertConverged(net: Net, where: string) {
         maskedRoutes(entry.routes),
         `${where}: ${r.name} routes`,
       );
-      const mine = r.registry.declaredOf(held);
+      const mine = r.registry.declaredOf(held, entry.url);
       const theirs =
         entry.declared && Object.keys(entry.declared).length ? entry.declared : undefined;
       assert.deepEqual(mine, theirs, `${where}: ${r.name} declared chains`);
       for (const route of held) {
         const key = routeKey(route.options.action, route.options.path);
-        const declared = r.registry.base.get(key);
+        const declared = r.registry.chainOf(entry.url, key);
         const served = route.options.middlewares;
         if (declared) {
           const floor = effectiveChain(
@@ -630,7 +696,7 @@ function assertConverged(net: Net, where: string) {
         } else {
           // no declared chain: never less than what the sender served, nor than what the
           // state has that is still stored
-          for (const name of r.asSent.get(key) ?? []) {
+          for (const name of r.asSent.get(`${entry.url} ${key}`) ?? []) {
             assert.ok(
               served.includes(name),
               `${where}: ${r.name} serves ${key} without ${name} (legacy): ${JSON.stringify(served)}`,
@@ -1183,9 +1249,9 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     net.deaf.clear();
     const announced = net.announces;
     a.cycle();
-    // the retry was refused: the registration is dropped, and the modules are asked
+    // the retry was refused: the registration is dropped for the state's, nobody is asked
     assert.equal(a.registry.isPending('m'), false);
-    assert.ok(net.announces > announced, 'a dropped registration is announced');
+    assert.equal(net.announces, announced);
     assert.notEqual(observed, net.state.routes[0].generation);
     settle(net, 5);
     for (const r of [a, b])
@@ -1195,7 +1261,7 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     assertIdle(net, 's4');
   });
 
-  it('B2: a pending registration taken over by a bus message is announced', () => {
+  it('B2: a pending registration taken over by a bus message is dropped without asking the modules', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1204,11 +1270,12 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     net.failWrites = true;
     a.grpcRegister('m', [R(['old', 'x'])]);
     net.failWrites = false;
-    const announced = net.announces;
     b.grpcRegister('m', [R(['authMiddleware', 'x'])]);
-    assert.ok(net.announces > announced);
+    assert.equal(a.registry.isPending('m'), false);
     settle(net, 4);
-    assertCurrent(net, 'bus take');
+    assert.equal(net.announces, 0);
+    assert.deepEqual(a.served('m'), [['authMiddleware', 'x']]);
+    assertIdle(net, 'bus take');
   });
 
   it('S3/s5: a module that moved to another address leaves no routes under the old one', () => {
@@ -1281,6 +1348,185 @@ describe('route registration wiring, the state is not trusted to be newer', () =
   });
 });
 
+describe('route registration wiring, announcements are rare', () => {
+  const v1 = () => [R(['x'])];
+  const v2 = () => [R(['x']), R(['auth'], '/new')];
+
+  it('r11/s1: two releases of a module alive at once cause no announcement, whichever router each uses', () => {
+    for (const routers of [1, 2, 3]) {
+      for (let seed = 0; seed < 20; seed++) {
+        const net = new Net();
+        const rs = Array.from({ length: routers }, (_, i) => new Replica(`r${i}`, net));
+        rs[0].grpcRegister('m', v1());
+        settle(net, 2);
+        // the new pod registers its release while the old one is alive and replays
+        net.oldPods['m'] = v1();
+        rs[(seed + 1) % routers].grpcRegister('m', v2());
+        settle(net, 1);
+        rs[seed % routers].grpcRegister('m', v1(), false);
+        settle(net, 6);
+        assert.equal(net.announces, 0, `${routers} routers, seed ${seed}`);
+        assertConverged(net, 's1');
+        assertIdle(net, 's1');
+      }
+    }
+  });
+
+  it('r11/s5: only a router start, a rollback and entries lost from the state announce', () => {
+    const count = (name: string, change: (net: Net, rs: Replica[]) => void) => {
+      const net = new Net();
+      const rs = ['a', 'b', 'c'].map(n => new Replica(n, net));
+      rs[0].grpcRegister('m', v1());
+      rs[1].grpcRegister('n', [R(['y'], '/n')]);
+      settle(net, 3);
+      const before = net.announces;
+      change(net, rs);
+      settle(net, 10);
+      assertIdle(net, name);
+      return net.announces - before;
+    };
+    assert.equal(
+      count('idle', () => {}),
+      0,
+    );
+    assert.equal(
+      count('new release', (_, rs) => rs[2].grpcRegister('m', v2())),
+      0,
+    );
+    assert.equal(
+      count('a replayed release', (_, rs) => rs[2].grpcRegister('m', v1())),
+      0,
+    );
+    assert.equal(
+      count('address change', (net, rs) => net.moveModule('m', 'm2', rs[1])),
+      0,
+    );
+    assert.equal(
+      count('release, then a failover loses it', (net, rs) => {
+        rs[2].grpcRegister('m', v2());
+        net.loseLastWrite();
+      }),
+      1,
+    );
+    assert.equal(
+      count('FLUSHALL', net => net.flushall()),
+      1,
+    );
+  });
+
+  it('r11/s2: two modules that register one action and path both keep it, and nothing churns', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['x'], '/shared'), R(['x'], '/m-only')]);
+    b.grpcRegister('n', [R(['y'], '/shared'), R(['y'], '/n-only')]);
+    settle(net, 3);
+    const writes = net.total();
+    const takes = net.log.filter(line => line.includes('took')).length;
+    settle(net, 10);
+    assert.equal(net.total(), writes);
+    assert.equal(net.log.filter(line => line.includes('took')).length, takes);
+    assert.equal(net.announces, 0);
+    for (const r of [a, b]) {
+      assert.deepEqual(Object.keys(r.routes).sort(), ['m', 'n'], r.name);
+      assert.deepEqual(r.served('m'), [['x'], ['x']]);
+      assert.deepEqual(r.served('n'), [['y'], ['y']]);
+    }
+    assertConverged(net, 'shared');
+    assertCurrent(net, 'shared');
+  });
+
+  it('r11/s2b: the modules replay unchanged after a router start: no write, no announcement', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    const m = [R(['x'], '/shared'), R(['x'], '/m-only')];
+    const n = [R(['y'], '/shared'), R(['y'], '/n-only')];
+    a.grpcRegister('m', m);
+    b.grpcRegister('n', n);
+    settle(net, 2);
+    const announced = net.announces;
+    const state = JSON.stringify(net.state);
+    a.grpcRegister('m', m);
+    b.grpcRegister('n', n);
+    const replayed = net.total();
+    settle(net, 10);
+    assert.equal(net.announces, announced);
+    assert.equal(net.total(), replayed, 'nothing written after the replay');
+    assert.equal(JSON.stringify(net.state), state, 'the state is unchanged');
+  });
+
+  it("r11/s3: a numbering that the state lost is not mistaken for the module's newest registration", () => {
+    for (const answers of [true, false]) {
+      const net = new Net();
+      net.answers = answers;
+      const a = new Replica('a', net);
+      const b = new Replica('b', net);
+      a.grpcRegister('m', [R(['x'])]);
+      settle(net, 2);
+      const snapshot = clone(net.state);
+      a.grpcRegister('m', [R(['y'])]);
+      a.grpcRegister('m', [R(['auth', 'y'])]);
+      // the failover goes back to the first write, and b misses the next registration
+      net.state = snapshot;
+      net.deaf.add('b');
+      a.grpcRegister('m', [R(['auth', 'z'])]);
+      net.deaf.clear();
+      settle(net, 8);
+      for (const r of [a, b])
+        assert.deepEqual(r.served('m'), [['auth', 'z']], `${r.name} answers ${answers}`);
+      assert.deepEqual(stateChain(net), ['auth', 'z']);
+      assertIdle(net, 's3');
+    }
+  });
+
+  it('r11/s4: an entry written by a router that does not number is taken, never overwritten', () => {
+    for (const answers of [true, false]) {
+      const net = new Net();
+      net.answers = answers;
+      const old = new Replica('old', net, () => true, true);
+      const fresh = new Replica('new', net);
+      const fresh2 = new Replica('new2', net);
+      fresh.grpcRegister('m', [R(['x'])]);
+      old.routes['m'] = [R(['x'])];
+      settle(net, 2);
+      net.deaf.add('new');
+      net.deaf.add('new2');
+      old.grpcRegister('m', [R(['authMiddleware', 'x'])]);
+      net.deaf.clear();
+      settle(net, 4);
+      for (const r of [fresh, fresh2, old])
+        assert.deepEqual(
+          r.served('m'),
+          [['authMiddleware', 'x']],
+          `${r.name} ${answers}`,
+        );
+      assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
+      assert.equal(net.announces, 0);
+    }
+  });
+
+  it('a numbering restarted by a router that dropped the token is not taken for a rollback', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    const old = new Replica('old', net, () => true, true);
+    a.grpcRegister('m', [R(['x'])]);
+    a.grpcRegister('m', [R(['y', 'x'])]);
+    a.grpcRegister('m', [R(['z', 'x'])]);
+    settle(net, 2);
+    // an older router rewrites the entry without its token, a new one registers after it
+    old.grpcRegister('m', [R(['old', 'x'])]);
+    net.deaf.add('b');
+    a.grpcRegister('m', [R(['authMiddleware', 'x'])]);
+    net.deaf.clear();
+    settle(net, 6);
+    assert.deepEqual(b.served('m'), [['authMiddleware', 'x']]);
+    assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
+    assert.equal(net.announces, 0);
+  });
+});
+
 describe('route registration wiring, random faults', () => {
   const releases = [
     [R(['x'])],
@@ -1290,7 +1536,7 @@ describe('route registration wiring, random faults', () => {
     [R(['authMiddleware', 'y', 'x'])],
   ];
 
-  function run(seed: number, legacy: boolean, stateLoss: boolean) {
+  function run(seed: number, legacy: boolean, stateLoss: boolean, answers: boolean) {
     let s = seed;
     const rnd = () => {
       s = (s * 1103515245 + 12345) & 0x7fffffff;
@@ -1298,21 +1544,27 @@ describe('route registration wiring, random faults', () => {
     };
     const pick = <T>(list: T[]) => list[Math.floor(rnd() * list.length)];
     const net = new Net();
+    net.answers = answers;
     const reps = [
       new Replica('a', net),
       new Replica('b', net, m => m !== 'm2'),
       new Replica('c', net),
     ];
     if (legacy) reps.push(new Replica('old', net, () => true, true));
+    const current = reps.filter(r => !r.legacy);
     let url = 'm';
     const steps = 6 + Math.floor(rnd() * 12);
     for (let i = 0; i < steps; i++) {
       const op = rnd();
       if (op < 0.3) pick(reps).grpcRegister(url, clone(pick(releases)));
       else if (op < 0.38) net.rows = rnd() < 0.5 ? [] : [row(pick(['m2', 'm3']))];
-      else if (op < 0.46) net.failWrites = !net.failWrites;
-      else if (op < 0.5) net.queueWrites = !net.queueWrites;
-      else if (op < 0.56) {
+      else if (op < 0.46) {
+        net.failWrites = !net.failWrites;
+        if (net.failWrites) net.faulted = true;
+      } else if (op < 0.5) {
+        net.queueWrites = !net.queueWrites;
+        if (net.queueWrites) net.faulted = true;
+      } else if (op < 0.56) {
         const r = pick(reps);
         if (!r.legacy) r.recover();
       } else if (op < 0.62) {
@@ -1330,7 +1582,12 @@ describe('route registration wiring, random faults', () => {
         net.moveModule(url, next, pick(reps));
         url = next;
       } else if (op < 0.77) net.answer();
-      else if (op < 0.83 && stateLoss) {
+      else if (op < 0.8 && net.modules[url]) {
+        // a rolling update: the old release stays alive while the new one registers
+        net.oldPods[url] = clone(net.modules[url]);
+        pick(reps).grpcRegister(url, clone(pick(releases)));
+      } else if (op < 0.83) delete net.oldPods[url];
+      else if (op < 0.88 && stateLoss) {
         // a registration lands while a sync awaits
         const r = pick(reps);
         r.apply();
@@ -1352,10 +1609,10 @@ describe('route registration wiring, random faults', () => {
     net.deaf.clear();
     for (const r of reps) r.cannotRefresh = false;
     // the modules answer the announcements within a few cycles
-    settle(net, 8);
-    const where = `seed ${seed} legacy ${legacy} loss ${stateLoss}`;
+    const where = `seed ${seed} legacy ${legacy} loss ${stateLoss} answers ${answers}`;
     try {
-      check(net, where);
+      settle(net, 8);
+      check(net, where, answers, current);
     } catch (err) {
       (err as Error).message +=
         `\n${net.log.join('\n')}\nstate ${JSON.stringify(net.state)}\nmodules ${JSON.stringify(net.modules)}\n${reps
@@ -1368,19 +1625,38 @@ describe('route registration wiring, random faults', () => {
     }
   }
 
-  function check(net: Net, where: string) {
+  function check(net: Net, where: string, answers: boolean, current: Replica[]) {
     assertConverged(net, where);
-    // (b) every live module's current release, not whatever reached the lock last
-    assertCurrent(net, where);
+    // without a fault nobody is asked to register again: announcements are for a router
+    // that started, a state that went back, and entries the state lost
+    if (!net.faulted) assert.equal(net.announces, 0, `${where}: announcements`);
+    // (b) every live module's current release, not whatever reached the lock last: once
+    // the old release is gone and the new one registered once more. Not asserted where
+    // nobody could be asked after a loss, or where two registrations were pending at once
+    // (the one that reaches the lock first wins, and nobody is told)
+    if (!net.unsure && (answers || !net.faulted)) {
+      net.oldPods = {};
+      let i = 0;
+      for (const url of Object.keys(net.modules)) {
+        current[i++ % current.length].grpcRegister(url, clone(net.modules[url]));
+      }
+      settle(net, 8);
+      assertConverged(net, where);
+      assertCurrent(net, where);
+    }
     assertIdle(net, where);
   }
 
-  it('converge after faults stop, keep the last registration, and are quiet while idle', () => {
+  it('converge after faults stop, keep the current release, and are quiet while idle', () => {
     const seeds = Number(process.env['WIRING_SEEDS'] ?? 150);
     for (let seed = 1; seed <= seeds; seed++) {
-      run(seed, false, false);
-      run(seed + 100000, true, false);
-      run(seed + 200000, false, true);
+      // modules that never answer an announcement are run too
+      for (const answers of IS_CORE ? [false] : [true, false]) {
+        run(seed, false, false, answers);
+        run(seed + 100000, true, false, answers);
+        run(seed + 200000, false, true, answers);
+        run(seed + 300000, true, true, answers);
+      }
     }
   });
 });

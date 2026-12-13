@@ -143,6 +143,15 @@ export function upsertAdminRoute<T>(
   if (index === -1) existing.push(stored);
   else existing[index] = stored;
   next.routes = existing;
+  // the highest token handed out stays with the state when an older core drops the token
+  // from an entry it rewrites (see stateHighWater)
+  if (entry.generation !== undefined) {
+    const high = (next as { highWater?: unknown }).highWater;
+    (next as { highWater?: number }).highWater = Math.max(
+      typeof high === 'number' ? high : 0,
+      entry.generation,
+    );
+  }
   return next;
 }
 
@@ -238,6 +247,7 @@ export function addMissingAdminRoutes<T>(
   generate: (
     stored: PersistedAdminRoutes<T>[],
     entry: PersistedAdminRoutes<T>,
+    state: AdminRouteState,
   ) => number | undefined = () => undefined,
 ): { state: AdminRouteState; added: PersistedAdminRoutes<T>[] } {
   let next: AdminRouteState = state && typeof state === 'object' ? state : {};
@@ -245,7 +255,7 @@ export function addMissingAdminRoutes<T>(
   for (const entry of entries) {
     const stored = adminRoutesFromState<T>(next);
     if (hasStoredEntry(stored, entry)) continue;
-    const generation = generate(stored, entry);
+    const generation = generate(stored, entry, next);
     const written = generation === undefined ? entry : { ...entry, generation };
     next = upsertAdminRoute(next, written);
     added.push(written);

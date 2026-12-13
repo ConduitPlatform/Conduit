@@ -154,16 +154,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   // What is known about the registrations this replica holds: the chain each route was
   // registered with (before stored patches), which came from the module's own
   // registration here, the registrations whose state write is pending. See RouteRegistry.
-  private _registry = new RouteRegistry(url => {
-    // the module was told this registration succeeded, and it is gone: ask for it again
-    ConduitGrpcSdk.Logger.warn(
-      `The registration of ${url} made here was replaced before it reached the shared state`,
-    );
-    this.requestAnnounce();
-  });
+  private _registry = new RouteRegistry();
   private _announce = new AnnounceLimiter(this.stateSyncIntervalMs());
-  // whether the last read of the stored rows replaced the copy (not skipped for a patch)
-  private _refreshApplied = false;
   private get _registeredBase() {
     return this._registry.base;
   }
@@ -348,7 +340,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       // another replica may have patched routes since: keep the copy close to the database
       this.refreshStoredMiddleware()
         .then(
-          () => this._refreshApplied,
+          applied => applied,
           err => {
             ConduitGrpcSdk.Logger.warn(
               `Refreshing stored middleware failed: ${(err as Error)?.message}`,
@@ -406,6 +398,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     const raw = await this.grpcSdk.state!.getState();
     const stateRaw = parseRouterState(raw);
     const registered = await this.registeredModuleUrls();
+    this.dropRoutesOfLeftUrls(registered);
     // state -> memory: a bus message of another replica's registration may have been lost
     for (const entry of stateEntriesMissingFromMemory(
       stateRaw,
@@ -445,6 +438,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             this._grpcRoutes,
             registered,
             url => this.declaredOfUrl(url),
+            url => this._registry.highestSeen(url),
           );
           added = result.added;
           generations = result.generations;
@@ -499,6 +493,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         const shared = normalizeDeclared(entry.declared);
         const held = this._grpcRoutes[url];
         const differs = this._registry.entryDiffers(
+          url,
           held,
           { routes: entry.routes, declared: shared },
           sameRoutes,
@@ -537,7 +532,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           );
           this.requestAnnounce();
         } else if (action === 'clear') {
-          this._registry.cleared(url, entryToken(entry));
+          this._registry.written(url, entryToken(entry));
         } else if (action === 'retry') {
           this.updateState(
             held as unknown as RegisterConduitRouteRequest_PathDefinition[],
@@ -565,26 +560,30 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
    * in: the shared chain is the same on every replica, what a replica serves is not.
    */
   private expectedChains(forState: boolean) {
-    const expected = new Map<string, string[]>();
+    // by url: two modules may register the same action and path
+    const expected = new Map<string, Map<string, string[]>>();
     if (!this._storedMiddleware || !this._storedChains) return expected;
-    for (const routes of Object.values(this._grpcRoutes)) {
+    for (const [url, routes] of Object.entries(this._grpcRoutes)) {
       for (const route of routes) {
         const options = route.options;
         if (!options?.path || !options.action) continue;
         const key = routeKey(options.action, options.path);
-        const declared = this._registeredBase.get(key);
+        const declared = this._registry.chainOf(url, key);
         if (!declared) continue;
         const rows = this._storedMiddleware.get(key) ?? [];
-        expected.set(
-          key,
-          effectiveChain(
-            declared,
-            forState
-              ? rows
-              : rows.filter(row => this._internalRouter.hasMiddleware(row.middleware)),
-            this._storedChains.get(key),
-          ),
-        );
+        if (!expected.has(url)) expected.set(url, new Map());
+        expected
+          .get(url)!
+          .set(
+            key,
+            effectiveChain(
+              declared,
+              forState
+                ? rows
+                : rows.filter(row => this._internalRouter.hasMiddleware(row.middleware)),
+              this._storedChains.get(key),
+            ),
+          );
       }
     }
     return expected;
@@ -601,7 +600,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       for (const route of routes) {
         const options = route.options;
         if (!options?.path || !options.action) continue;
-        const chain = served.get(routeKey(options.action, options.path));
+        const chain = served.get(url)?.get(routeKey(options.action, options.path));
         if (!chain || isDeepStrictEqual(options.middlewares ?? [], chain)) continue;
         try {
           ConduitGrpcSdk.Logger.warn(
@@ -649,13 +648,14 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       const url = entry?.url;
       if (typeof url !== 'string' || !this._grpcRoutes[url]) continue;
       const differs = this._registry.entryDiffers(
+        url,
         this._grpcRoutes[url],
         { routes: entry.routes, declared: normalizeDeclared(entry.declared) },
         sameRoutes,
       );
       const ours = !!normalizeDeclared(entry.declared) && !differs;
       const stale = staleStateChains([entry], () =>
-        ours ? key => expected.get(key) : undefined,
+        ours ? key => expected.get(url)?.get(key) : undefined,
       );
       if (stale.length > 0) byUrl.set(url, stale);
     }
@@ -755,6 +755,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             sameRoutes,
             declared,
             origin.expect,
+            this._registry.highestSeen(url),
           );
           // decided under the lock: a write that is refused but never reports back (the
           // bound passed) must not leave the registration pending on a moved entry
@@ -773,9 +774,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           return;
         }
         const token = result.generation ?? 'unnumbered';
-        if (origin.token !== undefined)
-          this._registry.settled(url, origin.token, token, result.changed);
-        else if (origin.restore) this._registry.wrote(url, token);
+        if (origin.token !== undefined) this._registry.settled(url, origin.token, token);
+        else if (origin.restore) this._registry.written(url, token);
         if (result.changed) {
           this.publishRouteData(routes, url, declared, token);
           ConduitGrpcSdk.Logger.log('Updated routes state');
@@ -889,9 +889,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       trusted,
       declared,
       token,
-      replaces: !sameRoutes(this._grpcRoutes[url] ?? [], incoming),
     });
-    this.dropSupersededRoutes();
     if (!plan.changed) return plan;
     const routes = plan.routes;
     // the patches could not be applied to these definitions: the next run must retry the url
@@ -921,27 +919,29 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   /**
-   * A module that moved to another address registers the same routes there: what the
-   * old address held of them is dropped, or the two would be told apart by every cycle.
+   * A module that moved to another address registers the same routes there, and nothing
+   * removes what the old address held: what a url no module is registered at holds of
+   * routes another url has is dropped, or the two would be told apart by every cycle.
+   * Two urls that are both registered keep what they share.
    */
-  private dropSupersededRoutes() {
-    const superseded = this._registry.takeSuperseded();
-    if (superseded.length === 0) return;
-    for (const { url, keys } of superseded) {
-      const routes = this._grpcRoutes[url];
-      if (!routes) continue;
-      const lost = new Set(keys);
-      const kept = routes.filter(
+  private dropRoutesOfLeftUrls(registered: ReadonlySet<string>) {
+    const lost = this._registry.pruneStale(url => registered.has(url), this._grpcRoutes);
+    if (lost.length === 0) return;
+    for (const { url, keys } of lost) {
+      const gone = new Set(keys);
+      const kept = this._grpcRoutes[url].filter(
         route =>
           !route.options?.path ||
           !route.options.action ||
-          !lost.has(routeKey(route.options.action, route.options.path)),
+          !gone.has(routeKey(route.options.action, route.options.path)),
       );
-      if (kept.length === 0) delete this._grpcRoutes[url];
-      else this._grpcRoutes[url] = kept;
+      if (kept.length === 0) {
+        delete this._grpcRoutes[url];
+        this._registry.forget(url);
+      } else this._grpcRoutes[url] = kept;
       this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
     }
-    // the routes themselves are replaced by the registration that follows
+    this.cleanupRoutes();
   }
 
   async socketPush(
@@ -1283,15 +1283,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
 
   /** The declared chains of the routes held for a url, as this replica knows them. */
   private declaredOfUrl(url: string): DeclaredChains | undefined {
-    const declared: DeclaredChains = {};
-    for (const route of this._grpcRoutes[url] ?? []) {
-      const options = route.options;
-      if (!options?.path || !options.action) continue;
-      const key = routeKey(options.action, options.path);
-      const chain = this._registeredBase.get(key);
-      if (chain) declared[key] = [...chain];
-    }
-    return Object.keys(declared).length > 0 ? declared : undefined;
+    return this._registry.declaredOf(this._grpcRoutes[url] ?? [], url);
   }
 
   private tryFindGrpcRoute(path: string, action: string) {
@@ -1578,10 +1570,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       (this._patchesInFlight > 0 || epoch !== this._patchEpoch)
     ) {
       // not a refresh: the copy stays as it was
-      this._refreshApplied = false;
-      return;
+      return false;
     }
-    this._refreshApplied = true;
     const previous = this._storedMiddleware;
     const previousChains = this._storedChains;
     const next = indexStoredMiddleware(rows);
@@ -1597,6 +1587,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         nextChains.get(key),
       );
     }
+    return true;
   }
 
   private reapplyStoredRoute(
