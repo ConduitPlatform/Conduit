@@ -30,6 +30,7 @@
     "src/routeStateSync.logic.test.ts",
     "src/middlewarePatch.logic.ts",
     "src/middlewarePatch.logic.test.ts",
+    "src/middlewareChain.logic.test.ts",
     "src/singleFlight.ts",
     "src/singleFlight.test.ts",
     "src/security/rateLimit.logic.ts",
