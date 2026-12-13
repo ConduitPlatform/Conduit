@@ -81,6 +81,7 @@ import {
   applyStateChains,
   declaredFromRoutes,
   entryToken,
+  readGeneration,
   type EntryToken,
   chainIntoEntry,
   RouteRegistry,
@@ -133,7 +134,14 @@ export default class AdminModule {
   // What is known about the registrations this core holds: the chain each route was
   // registered with (before stored patches), which came from the module's own
   // registration here, the registrations whose state write is pending. See RouteRegistry.
-  private _registry = new RouteRegistry();
+  private _registry = new RouteRegistry(url => {
+    // The module was told this registration succeeded, and it is gone. A module replays
+    // its admin routes only when core's instance id changes (grpc-sdk's re-registration);
+    // core has no way to ask for it, so the copy in the state is what is left.
+    ConduitGrpcSdk.Logger.warn(
+      `The registration of ${url} made here was replaced before it reached the shared state; the module registers it again with its next registration`,
+    );
+  });
   private get _registeredBase() {
     return this._registry.base;
   }
@@ -411,6 +419,8 @@ export default class AdminModule {
     trusted = false,
     // what the sender says the module declared (bus, state); absent in older entries
     declared?: DeclaredChains,
+    // the change token of the entry or message the routes came with
+    token?: EntryToken,
   ): RegistrationPlan<RegisterAdminRouteRequest_PathDefinition> {
     // Modules announce their routes again whenever core may have lost them (a core
     // rollout, for every replica): identical routes must not rebuild the router. The
@@ -434,7 +444,10 @@ export default class AdminModule {
       routes: originalRoutes,
       trusted,
       declared,
+      token,
+      replaces: !sameAdminRoutes(this._grpcRoutes[url] ?? [], originalRoutes),
     });
+    this.dropSupersededRoutes();
     if (!plan.changed) return plan;
     routes = plan.routes;
     if (plan.needsApply) {
@@ -481,6 +494,7 @@ export default class AdminModule {
       if (previousUrl !== undefined && previousUrl !== url) {
         // Module moved: let cleanupRoutes drop paths registered at the old url.
         delete this._grpcRoutes[previousUrl];
+        this._registry.forget(previousUrl);
       }
       this._moduleUrls.set(moduleName, url);
     }
@@ -488,6 +502,27 @@ export default class AdminModule {
     this._grpcRoutes[url] = routes;
     this.cleanupRoutes();
     return plan;
+  }
+
+  /**
+   * A module that registers routes another url held (it moved, and the old address was
+   * not pruned) takes them over: the old address keeps the rest, if any.
+   */
+  private dropSupersededRoutes() {
+    for (const { url, keys } of this._registry.takeSuperseded()) {
+      const routes = this._grpcRoutes[url];
+      if (!routes) continue;
+      const lost = new Set(keys);
+      const kept = routes.filter(
+        (route: any) =>
+          !route.options?.path ||
+          !route.options.action ||
+          !lost.has(routeKey(route.options.action, route.options.path)),
+      );
+      if (kept.length === 0) delete this._grpcRoutes[url];
+      else this._grpcRoutes[url] = kept;
+      this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
+    }
   }
 
   async setConfig(moduleConfig: any) {
@@ -613,6 +648,7 @@ export default class AdminModule {
           entry.moduleName,
           true,
           entry.declared,
+          entryToken(entry),
         );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
@@ -646,15 +682,22 @@ export default class AdminModule {
   private async reconcileHeldRoutes(
     state: unknown,
     refreshed: boolean | Promise<boolean>,
+    mark: ReadonlyMap<string, number> = this._registry.mark(),
   ) {
     const entries = adminRoutesFromState<RegisterAdminRouteRequest_PathDefinition>(state);
-    this._registry.sawState(entries, Object.keys(this._grpcRoutes));
+    // urls whose seen token must not be overwritten by this read
+    const unsettled = new Set<string>();
     const urlToModule = new Map<string, string>();
     for (const [moduleName, url] of this._moduleUrls) urlToModule.set(url, moduleName);
     for (const entry of entries) {
       const url = entry.url;
       const held = this._grpcRoutes[url];
       if (!held) continue;
+      // read before a registration of this url
+      if (this._registry.moved(mark, url)) {
+        unsettled.add(url);
+        continue;
+      }
       try {
         const differs = this._registry.entryDiffers(held, entry, sameAdminRoutes);
         const action = this._registry.reconcile(url, entryToken(entry), differs);
@@ -665,6 +708,7 @@ export default class AdminModule {
             entry.moduleName,
             true,
             entry.declared,
+            entryToken(entry),
           );
           this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
             key => key !== url,
@@ -672,8 +716,21 @@ export default class AdminModule {
           if (this.databaseHandled) this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
           if (plan.changed) this.cleanupRoutes();
           ConduitGrpcSdk.Logger.warn(`Took the registration of ${url} from the state`);
+        } else if (action === 'restore') {
+          // The state went back (a failover lost its last write, a backup was restored):
+          // what this core holds is newer than the entry, and the module may not
+          // register it again (core cannot ask it to). Written back where the entry
+          // still is as read; cores holding the same copy write it once.
+          unsettled.add(url);
+          ConduitGrpcSdk.Logger.warn(
+            `The shared state of ${url} went back, restoring it from the routes held`,
+          );
+          this.updateState(held, url, urlToModule.get(url), this.declaredOfUrl(url), {
+            restore: true,
+            expect: entryToken(entry),
+          });
         } else if (action === 'clear') {
-          this._registry.written(url, entryToken(entry));
+          this._registry.cleared(url, entryToken(entry));
         } else if (action === 'retry') {
           this.updateState(held, url, urlToModule.get(url), this.declaredOfUrl(url), {
             token: this._registry.tokenOf(url),
@@ -684,6 +741,8 @@ export default class AdminModule {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
+    // after the decisions: the token seen is what rollbacks are measured against
+    this._registry.sawState(entries, Object.keys(this._grpcRoutes), unsettled);
     // the snapshot is current for the decisions above; chains are written from the rows
     await this.reconcileChains(state, await refreshed);
   }
@@ -794,13 +853,54 @@ export default class AdminModule {
    * modules only announce them again after a rollout or restart). Writes back what is
    * missing, under the state lock and re-checked inside it. Never replaces an entry.
    */
-  repairRoutesInState(state: unknown, refreshed: boolean | Promise<boolean> = true) {
+  repairRoutesInState(snapshot: unknown, refreshed: boolean | Promise<boolean> = true) {
     if (this.stopped || this.routeRepairRunning) return;
-    this.reconcileHeldRoutes(state, refreshed).catch(err =>
+    this.routeRepairRunning = true;
+    // Registrations after this point make the state read below stale for their url. The
+    // listener's snapshot was read before the sync's own writes: it is read again.
+    const mark = this._registry.mark();
+    this.readStateFresh(snapshot)
+      .then(async state => {
+        if (state === undefined) return;
+        await this.reconcileHeldRoutes(state, refreshed, mark).catch(err =>
+          ConduitGrpcSdk.Logger.warn(
+            `Admin routes: reconciling held routes failed: ${(err as Error)?.message}`,
+          ),
+        );
+        await this.restoreMissingRoutes(state);
+      })
+      .catch(err => {
+        ConduitGrpcSdk.Logger.error(
+          `Admin routes: could not restore state entries: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      })
+      .finally(() => {
+        this.routeRepairRunning = false;
+      });
+  }
+
+  /**
+   * The state as it is now, within the write bound. Without a state client the snapshot
+   * given is used; a read that fails or does not parse leaves nothing to decide on.
+   */
+  private async readStateFresh(snapshot: unknown): Promise<unknown | undefined> {
+    const state = this.grpcSdk.state;
+    if (!state || typeof state.getState !== 'function') return snapshot;
+    try {
+      const raw = (await this.writeBounded(() => state.getState())) as string | undefined;
+      if (!raw || raw.length === 0) return {};
+      return JSON.parse(raw);
+    } catch (err) {
       ConduitGrpcSdk.Logger.warn(
-        `Admin routes: reconciling held routes failed: ${(err as Error)?.message}`,
-      ),
-    );
+        `Admin routes: could not read the state again: ${(err as Error)?.message}`,
+      );
+      return undefined;
+    }
+  }
+
+  private async restoreMissingRoutes(state: unknown) {
     const urlToModule = new Map<string, string>();
     for (const [moduleName, url] of this._moduleUrls) urlToModule.set(url, moduleName);
     const memory = Object.entries(this._grpcRoutes).flatMap(([url, routes]) => {
@@ -822,9 +922,8 @@ export default class AdminModule {
       moduleName => this.configManager.getModuleUrlByName(moduleName) !== undefined,
     );
     if (missing.length === 0) return;
-    this.routeRepairRunning = true;
     let added: { url: string; moduleName?: string; generation?: number }[] = [];
-    this.writeBounded(live =>
+    await this.writeBounded(live =>
       this.grpcSdk.state!.modifyState(
         unlessExpired(live, async (existingState: Indexable) => {
           // numbered like any other write
@@ -838,29 +937,17 @@ export default class AdminModule {
           return result.state;
         }),
       ),
-    )
-      .then(() => {
-        for (const entry of added) {
-          this._registry.written(entry.url, entry.generation ?? 'unnumbered');
-        }
-        if (added.length > 0) {
-          ConduitGrpcSdk.Logger.warn(
-            `Admin routes: restored missing state entries for ${added
-              .map(entry => entry.moduleName)
-              .join(', ')}`,
-          );
-        }
-      })
-      .catch(err => {
-        ConduitGrpcSdk.Logger.error(
-          `Admin routes: could not restore state entries: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      })
-      .finally(() => {
-        this.routeRepairRunning = false;
-      });
+    );
+    for (const entry of added) {
+      this._registry.written(entry.url, entry.generation ?? 'unnumbered');
+    }
+    if (added.length > 0) {
+      ConduitGrpcSdk.Logger.warn(
+        `Admin routes: restored missing state entries for ${added
+          .map(entry => entry.moduleName)
+          .join(', ')}`,
+      );
+    }
   }
 
   private async highAvailability() {
@@ -920,6 +1007,7 @@ export default class AdminModule {
           entry.moduleName,
           true,
           entry.declared,
+          entryToken(entry),
         );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
@@ -928,7 +1016,6 @@ export default class AdminModule {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
-    this._registry.sawState(entries, Object.keys(this._grpcRoutes));
     if (entries.length > 0 && this.databaseHandled) {
       this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
     }
@@ -959,6 +1046,7 @@ export default class AdminModule {
         parsed.entry.moduleName,
         true,
         parsed.entry.declared,
+        readGeneration(parsed.entry.generation) ?? 'unnumbered',
       );
       this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
         key => key !== parsed.entry!.url,
@@ -984,7 +1072,7 @@ export default class AdminModule {
     url: string,
     moduleName?: string,
     declared?: DeclaredChains,
-    origin: { token?: number; expect?: EntryToken } = {},
+    origin: { token?: number; expect?: EntryToken; restore?: boolean } = {},
   ) {
     if (!this.grpcSdk.state) return;
     let result: { changed: boolean; refused: boolean; generation?: number } | undefined;
@@ -993,7 +1081,9 @@ export default class AdminModule {
         unlessExpired(live, async (existingState: Indexable) => {
           const entries = adminRoutesFromState(existingState);
           const stored = entries.find(e => e.url === url);
-          if (origin.token !== undefined) {
+          // the first look is what the registration was made on: a retry sees an entry
+          // that may have moved since, which is what it is compared against
+          if (origin.token !== undefined && origin.expect === undefined) {
             this._registry.observe(url, origin.token, entryToken(stored));
           }
           const upsert = upsertGenerated(
@@ -1005,6 +1095,11 @@ export default class AdminModule {
             { expect: origin.expect },
           );
           result = upsert;
+          // decided under the lock: a write that is refused but never reports back (the
+          // bound passed) must not leave the registration pending on a moved entry
+          if (upsert.refused && origin.token !== undefined) {
+            this._registry.abandon(url, origin.token);
+          }
           return upsert.changed
             ? upsertAdminRoute(existingState, {
                 routes,
@@ -1025,9 +1120,11 @@ export default class AdminModule {
           return;
         }
         const token = result.generation ?? 'unnumbered';
-        if (origin.token !== undefined) this._registry.settled(url, origin.token, token);
+        if (origin.token !== undefined)
+          this._registry.settled(url, origin.token, token, result.changed);
+        else if (origin.restore) this._registry.wrote(url, token);
         if (result.changed) {
-          this.publishAdminRouteData(routes, url, moduleName, declared);
+          this.publishAdminRouteData(routes, url, moduleName, declared, token);
         }
         ConduitGrpcSdk.Logger.log('Updated state');
       })
@@ -1041,6 +1138,8 @@ export default class AdminModule {
     url: string,
     moduleName?: string,
     declared?: DeclaredChains,
+    // the entry's change token; a core that takes the message has seen it
+    generation?: EntryToken,
   ) {
     this.grpcSdk.bus!.publish(
       'admin',
@@ -1049,6 +1148,7 @@ export default class AdminModule {
         url,
         moduleName,
         declared,
+        generation: typeof generation === 'number' ? generation : undefined,
       }),
     );
   }
@@ -1178,7 +1278,9 @@ export default class AdminModule {
     );
     // State first: when it fails nothing was patched in memory, so this core never
     // serves a middleware chain the caller was told failed
-    await this.updateStateForMiddlewarePatch(middlewares, path, action);
+    await this.writeBounded(live =>
+      this.updateStateForMiddlewarePatch(middlewares, path, action, live),
+    );
     // The chain was built before that await. A refresh may have changed the stored rows
     // (and re-applied the route in memory) meanwhile: it is built again from what is
     // held now, so that a middleware removed meanwhile is not put back.
@@ -1599,7 +1701,7 @@ export default class AdminModule {
   refreshStoredMiddlewareCopy(): Promise<boolean> {
     if (this.stopped || !this.databaseHandled) return Promise.resolve(false);
     return this.refreshStoredMiddleware().then(
-      () => true,
+      () => this._refreshApplied,
       err => {
         ConduitGrpcSdk.Logger.warn(
           `Refreshing stored middleware failed: ${(err as Error)?.message}`,
@@ -1611,6 +1713,8 @@ export default class AdminModule {
 
   private _patchesInFlight = 0;
   private _patchEpoch = 0;
+  // whether the last read of the stored rows replaced the copy (not skipped for a patch)
+  private _refreshApplied = false;
 
   /**
    * Reads the rows and re-applies every route whose stored chain was added, changed or
@@ -1634,8 +1738,11 @@ export default class AdminModule {
       this._storedMiddleware &&
       (this._patchesInFlight > 0 || epoch !== this._patchEpoch)
     ) {
+      // not a refresh: the copy stays as it was
+      this._refreshApplied = false;
       return;
     }
+    this._refreshApplied = true;
     const previous = this._storedMiddleware;
     const previousChains = this._storedChains;
     const next = indexStoredMiddleware(rows);

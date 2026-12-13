@@ -66,7 +66,9 @@ import {
   applyStateChains,
   changedStoredKeys,
   effectiveChain,
+  AnnounceLimiter,
   entryToken,
+  readGeneration,
   type EntryToken,
   chainIntoEntry,
   RouteRegistry,
@@ -152,7 +154,16 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   // What is known about the registrations this replica holds: the chain each route was
   // registered with (before stored patches), which came from the module's own
   // registration here, the registrations whose state write is pending. See RouteRegistry.
-  private _registry = new RouteRegistry();
+  private _registry = new RouteRegistry(url => {
+    // the module was told this registration succeeded, and it is gone: ask for it again
+    ConduitGrpcSdk.Logger.warn(
+      `The registration of ${url} made here was replaced before it reached the shared state`,
+    );
+    this.requestAnnounce();
+  });
+  private _announce = new AnnounceLimiter(this.stateSyncIntervalMs());
+  // whether the last read of the stored rows replaced the copy (not skipped for a patch)
+  private _refreshApplied = false;
   private get _registeredBase() {
     return this._registry.base;
   }
@@ -316,6 +327,15 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
   }
 
+  /**
+   * Asks the modules to register again, when this replica cannot tell which copy of a
+   * registration is the newer: they know. At most once per sync interval, and a request
+   * made in between is made at the end of the next sync.
+   */
+  private requestAnnounce() {
+    if (this._announce.request(Date.now())) this.announceStarted();
+  }
+
   private stateSyncIntervalMs() {
     const value = parseInt(process.env.ROUTER_STATE_SYNC_INTERVAL_MS ?? '', 10);
     return Number.isFinite(value) && value > 0 ? value : DEFAULT_STATE_SYNC_INTERVAL_MS;
@@ -328,7 +348,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       // another replica may have patched routes since: keep the copy close to the database
       this.refreshStoredMiddleware()
         .then(
-          () => true,
+          () => this._refreshApplied,
           err => {
             ConduitGrpcSdk.Logger.warn(
               `Refreshing stored middleware failed: ${(err as Error)?.message}`,
@@ -342,7 +362,11 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         .catch(err =>
           ConduitGrpcSdk.Logger.warn(`Routes state anti-entropy failed: ${err}`),
         )
-        .finally(() => this.scheduleStateSync());
+        .finally(() => {
+          // a request made within the interval of the last announcement is made now
+          if (this._announce.flush(Date.now())) this.announceStarted();
+          this.scheduleStateSync();
+        });
     }, this.stateSyncIntervalMs());
     this._stateSyncTimer.unref();
   }
@@ -376,6 +400,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
    * rising edge would not register them again.
    */
   private async syncRoutesToState(refreshed = true) {
+    // Registrations that happen while this run awaits (the state read, the module urls
+    // from core) make what was read stale for their url: it is neither taken nor written
+    const mark = this._registry.mark();
     const raw = await this.grpcSdk.state!.getState();
     const stateRaw = parseRouterState(raw);
     const registered = await this.registeredModuleUrls();
@@ -392,6 +419,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           undefined,
           true,
           normalizeDeclared(entry.declared),
+          entryToken(entry),
         );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
@@ -402,7 +430,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
-    await this.reconcileHeldRoutes(stateRaw, refreshed);
+    await this.reconcileHeldRoutes(stateRaw, refreshed, mark, registered);
     const held = this._grpcRoutes;
     if (Object.keys(held).length === 0) return;
     if (urlsMissingFromState(held, stateRaw, registered).length === 0) return;
@@ -431,8 +459,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     ConduitGrpcSdk.Logger.warn(
       `Wrote ${added.length} route entries missing from the shared state back: ${added.join(', ')}`,
     );
-    // an empty state means Redis lost its data: other routers' routes are gone as well
-    if (!stateRaw) this.announceStarted();
+    // The state lost entries (Redis lost data, or was restored from a backup): the copy
+    // written back is the first one to arrive, not necessarily the module's newest. The
+    // modules know which is, and register again.
+    this.requestAnnounce();
   }
 
   /**
@@ -447,12 +477,24 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
    * cannot undo each other, and a bus message taken out of order is put right here.
    * `refreshed`: the copy of the stored rows was just read, see reconcileChains.
    */
-  private async reconcileHeldRoutes(stateRaw: RouterState | null, refreshed = true) {
-    this._registry.sawState(stateRaw?.routes ?? [], Object.keys(this._grpcRoutes));
-    for (const entry of stateRaw?.routes ?? []) {
+  private async reconcileHeldRoutes(
+    stateRaw: RouterState | null,
+    refreshed = true,
+    mark: ReadonlyMap<string, number> = this._registry.mark(),
+    registered?: ReadonlySet<string>,
+  ) {
+    // urls whose seen token must not be overwritten by this read
+    const unsettled = new Set<string>();
+    const entries = Array.isArray(stateRaw?.routes) ? stateRaw!.routes! : [];
+    for (const entry of entries) {
       if (!entry || typeof entry.url !== 'string' || !this._grpcRoutes[entry.url])
         continue;
       const url = entry.url;
+      // read before a registration of this url, or for a url its module left
+      if (this._registry.moved(mark, url) || (registered && !registered.has(url))) {
+        unsettled.add(url);
+        continue;
+      }
       try {
         const shared = normalizeDeclared(entry.declared);
         const held = this._grpcRoutes[url];
@@ -469,6 +511,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             undefined,
             true,
             shared,
+            entryToken(entry),
           );
           this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
             key => key !== url,
@@ -477,8 +520,24 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           ConduitGrpcSdk.Logger.warn(
             `Took the registration of ${url} from the shared state`,
           );
+        } else if (action === 'restore') {
+          // The state went back (a failover lost its last write, a backup was restored):
+          // what this replica holds is newer than the entry, and the module may not
+          // register again. Written back where the entry still is as read (replicas
+          // holding the same copy write it once), and the modules are asked.
+          unsettled.add(url);
+          ConduitGrpcSdk.Logger.warn(
+            `The shared state of ${url} went back, restoring it from the routes held`,
+          );
+          this.updateState(
+            held as unknown as RegisterConduitRouteRequest_PathDefinition[],
+            url,
+            this.declaredOfUrl(url),
+            { restore: true, expect: entryToken(entry) },
+          );
+          this.requestAnnounce();
         } else if (action === 'clear') {
-          this._registry.written(url, entryToken(entry));
+          this._registry.cleared(url, entryToken(entry));
         } else if (action === 'retry') {
           this.updateState(
             held as unknown as RegisterConduitRouteRequest_PathDefinition[],
@@ -494,6 +553,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
+    // after the decisions: the token seen is what rollbacks are measured against
+    this._registry.sawState(entries, Object.keys(this._grpcRoutes), unsettled);
     // a pending registration whose entry is gone is written like any missing entry
     await this.reconcileChains(stateRaw, refreshed);
   }
@@ -627,6 +688,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             undefined,
             true,
             normalizeDeclared(messageParsed.declared),
+            readGeneration(messageParsed.generation) ?? 'unnumbered',
           );
           this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
             key => key !== messageParsed.url,
@@ -672,7 +734,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     routes: RegisterConduitRouteRequest_PathDefinition[],
     url: string,
     declared?: DeclaredChains,
-    origin: { token?: number; expect?: EntryToken } = {},
+    origin: { token?: number; expect?: EntryToken; restore?: boolean } = {},
   ) {
     let result: ReturnType<typeof upsertRouteEntry> | undefined;
     this.writeBounded(live =>
@@ -681,7 +743,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           const stored = (
             existingState?.routes as { url?: string; generation?: number }[] | undefined
           )?.find(e => e?.url === url);
-          if (origin.token !== undefined) {
+          // the first look is what the registration was made on: a retry sees an entry
+          // that may have moved since, which is what it is compared against
+          if (origin.token !== undefined && origin.expect === undefined) {
             this._registry.observe(url, origin.token, entryToken(stored));
           }
           result = upsertRouteEntry(
@@ -692,6 +756,11 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             declared,
             origin.expect,
           );
+          // decided under the lock: a write that is refused but never reports back (the
+          // bound passed) must not leave the registration pending on a moved entry
+          if (result.refused && origin.token !== undefined) {
+            this._registry.abandon(url, origin.token);
+          }
           return result.state;
         }),
       ),
@@ -704,9 +773,11 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           return;
         }
         const token = result.generation ?? 'unnumbered';
-        if (origin.token !== undefined) this._registry.settled(url, origin.token, token);
+        if (origin.token !== undefined)
+          this._registry.settled(url, origin.token, token, result.changed);
+        else if (origin.restore) this._registry.wrote(url, token);
         if (result.changed) {
-          this.publishRouteData(routes, url, declared);
+          this.publishRouteData(routes, url, declared, token);
           ConduitGrpcSdk.Logger.log('Updated routes state');
         }
       })
@@ -720,6 +791,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     routes: RegisterConduitRouteRequest_PathDefinition[],
     url: string,
     declared?: DeclaredChains,
+    // the entry's change token; a replica that takes the message has seen it
+    generation?: EntryToken,
   ) {
     this.grpcSdk.bus!.publish(
       'router',
@@ -727,6 +800,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         routes,
         url,
         declared,
+        generation: typeof generation === 'number' ? generation : undefined,
       }),
     );
   }
@@ -797,6 +871,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     trusted = false,
     // what the sender says the module declared (bus, state); absent in older entries
     declared?: DeclaredChains,
+    // the change token of the entry or message the routes came with
+    token?: EntryToken,
   ): RegistrationPlan<RouteT> {
     const plan = trusted
       ? planTrustedRegistration(this._grpcRoutes[url], incoming)
@@ -812,7 +888,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       routes: incoming,
       trusted,
       declared,
+      token,
+      replaces: !sameRoutes(this._grpcRoutes[url] ?? [], incoming),
     });
+    this.dropSupersededRoutes();
     if (!plan.changed) return plan;
     const routes = plan.routes;
     // the patches could not be applied to these definitions: the next run must retry the url
@@ -839,6 +918,30 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     this._internalRouter.registerRoutes(processedRoutes, url);
     this.cleanupRoutes();
     return plan;
+  }
+
+  /**
+   * A module that moved to another address registers the same routes there: what the
+   * old address held of them is dropped, or the two would be told apart by every cycle.
+   */
+  private dropSupersededRoutes() {
+    const superseded = this._registry.takeSuperseded();
+    if (superseded.length === 0) return;
+    for (const { url, keys } of superseded) {
+      const routes = this._grpcRoutes[url];
+      if (!routes) continue;
+      const lost = new Set(keys);
+      const kept = routes.filter(
+        route =>
+          !route.options?.path ||
+          !route.options.action ||
+          !lost.has(routeKey(route.options.action, route.options.path)),
+      );
+      if (kept.length === 0) delete this._grpcRoutes[url];
+      else this._grpcRoutes[url] = kept;
+      this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
+    }
+    // the routes themselves are replaced by the registration that follows
   }
 
   async socketPush(
@@ -988,25 +1091,22 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private async recoverFromState() {
     const r = await this.grpcSdk.state!.getState();
     if (!r || r.length === 0) return;
-    if (r) {
-      const state = JSON.parse(r);
-      if (state.routes) {
-        state.routes.forEach((r: any) => {
-          try {
-            this.internalRegisterRoute(
-              r.routes,
-              r.url,
-              undefined,
-              true,
-              normalizeDeclared(r.declared),
-            );
-          } catch (err) {
-            ConduitGrpcSdk.Logger.error(err as Error);
-          }
-        });
+    const state = parseRouterState(r);
+    const entries = Array.isArray(state?.routes) ? state!.routes! : [];
+    entries.forEach(entry => {
+      try {
+        this.internalRegisterRoute(
+          entry.routes as RouteT[],
+          entry.url,
+          undefined,
+          true,
+          normalizeDeclared(entry.declared),
+          entryToken(entry),
+        );
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
       }
-    }
-    this._registry.sawState(JSON.parse(r).routes ?? [], Object.keys(this._grpcRoutes));
+    });
     ConduitGrpcSdk.Logger.log('Recovered routes');
   }
 
@@ -1058,7 +1158,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     );
     // State first: when it fails nothing was patched in memory, so this replica never
     // serves a middleware chain the caller was told failed
-    await this.updateStateForMiddlewarePatch(middlewares, path, action);
+    await this.writeBounded(live =>
+      this.updateStateForMiddlewarePatch(middlewares, path, action, live),
+    );
     // The chain was built before that await. A refresh may have changed the stored rows
     // (and re-applied the route in memory) meanwhile: it is built again from what is
     // held now, so that a middleware removed meanwhile is not put back.
@@ -1475,8 +1577,11 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       this._storedMiddleware &&
       (this._patchesInFlight > 0 || epoch !== this._patchEpoch)
     ) {
+      // not a refresh: the copy stays as it was
+      this._refreshApplied = false;
       return;
     }
+    this._refreshApplied = true;
     const previous = this._storedMiddleware;
     const previousChains = this._storedChains;
     const next = indexStoredMiddleware(rows);

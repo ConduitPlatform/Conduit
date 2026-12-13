@@ -1096,15 +1096,33 @@ export type ReconcileAction =
   /** the registration pending here is written (compare-and-swap) */
   | 'retry'
   /** the registration pending here is what the state holds: nothing left to write */
-  | 'clear';
+  | 'clear'
+  /** the state went back to an older entry: write the held copy back, ask for registrations */
+  | 'restore';
+
+/**
+ * Whether the state's entry is older than what this replica has seen of it: its token is
+ * lower than the one last seen, or it has none where one was seen. Tokens only grow in a
+ * state that keeps its data, so this says the state lost a write (a failover, a restart
+ * without the last writes, a restored backup), not that someone registered.
+ */
+export function rolledBack(seen: EntryToken | undefined, entry: EntryToken): boolean {
+  if (typeof seen !== 'number') return false;
+  if (entry === 'unnumbered') return true;
+  return typeof entry === 'number' && entry < seen;
+}
 
 /**
  * What a replica does about a held url, given the entry the state has for it (`entry`:
- * its token, `absent` when there is none), whether the contents `differs`, and `pending`:
- * the token the replica's own registration was made on, when its state write has not
- * succeeded (undefined otherwise). The state decides, never a replica's own count:
- *  - without a pending registration a differing entry is taken, and a missing one is
- *    restored by the repair of missing entries (the first writer wins)
+ * its token, `absent` when there is none), whether the contents `differs`, `seen`: the
+ * token it last saw for the url, and `pending`: the token the replica's own registration
+ * was made on, when its state write has not succeeded (undefined otherwise). The state
+ * decides, never a replica's own count, except that a replica never silently takes an
+ * entry that is older than one it has seen (the module is the source of truth, and the
+ * module's newest registration may exist only here):
+ *  - without a pending registration a differing entry is taken, unless the state went
+ *    back: then the held copy is written back and the modules are asked to register again
+ *  - a missing entry is restored by the repair of missing entries (first writer wins)
  *  - a pending registration is written if the state still is as it was when the module
  *    registered (or the entry is gone); if the token moved someone registered after it:
  *    it is dropped and the state taken; if the state equals it, it is done
@@ -1113,12 +1131,44 @@ export function reconcileAction(args: {
   entry: EntryToken;
   differs: boolean;
   pending: EntryToken | undefined;
+  seen?: EntryToken;
 }): ReconcileAction {
-  const { entry, differs, pending } = args;
-  if (pending === undefined) return entry !== 'absent' && differs ? 'take' : 'none';
+  const { entry, differs, pending, seen } = args;
+  if (pending === undefined) {
+    if (entry === 'absent' || !differs) return 'none';
+    return rolledBack(seen, entry) ? 'restore' : 'take';
+  }
   if (entry === 'absent') return 'retry';
   if (!differs) return 'clear';
   return entry === pending ? 'retry' : 'take';
+}
+
+/**
+ * Lets a request to announce (ask the modules to register again) through at most once
+ * per interval; a request made while the interval is running is kept and let through by
+ * the next `flush`, so that it is never lost, only delayed.
+ */
+export class AnnounceLimiter {
+  private wanted = false;
+  private last = Number.NEGATIVE_INFINITY;
+  private readonly interval: number;
+
+  constructor(intervalMs: number) {
+    this.interval = intervalMs;
+  }
+
+  /** @returns true when the announcement is to be made now */
+  request(now: number): boolean {
+    this.wanted = true;
+    return this.flush(now);
+  }
+
+  flush(now: number): boolean {
+    if (!this.wanted || now - this.last < this.interval) return false;
+    this.wanted = false;
+    this.last = now;
+    return true;
+  }
 }
 
 /**
@@ -1135,11 +1185,35 @@ export class RouteRegistry {
   private keys = new Map<string, Set<string>>();
   private seq = new Map<string, number>();
   private pending = new Map<string, { token: number; observed: EntryToken }>();
+  // urls whose held routes are a registration of the module made here, not yet replaced
+  // by anything that came from the state or the bus
+  private own = new Set<string>();
   private seen = new Map<string, EntryToken>();
+  private superseded: { url: string; keys: string[] }[] = [];
+  private readonly onDrop?: (url: string) => void;
+
+  /**
+   * `onDrop`: called when a registration of the module made here is given up (taken
+   * over by an entry or a message, or refused). The module was told it succeeded, so
+   * whoever owns this registry asks the modules to register again.
+   */
+  constructor(onDrop?: (url: string) => void) {
+    this.onDrop = onDrop;
+  }
 
   /** Identifies the latest registration of a url, for `settled`, `observe` and `abandon`. */
   tokenOf(url: string): number {
     return this.seq.get(url) ?? 0;
+  }
+
+  /** The registrations of every url now, to tell later which moved (see `moved`). */
+  mark(): Map<string, number> {
+    return new Map(this.seq);
+  }
+
+  /** The url was registered or taken since `mark`: a state read before is stale for it. */
+  moved(mark: ReadonlyMap<string, number>, url: string): boolean {
+    return (mark.get(url) ?? 0) !== (this.seq.get(url) ?? 0);
   }
 
   /** The token of the state entry the pending registration was made on, if pending. */
@@ -1151,24 +1225,45 @@ export class RouteRegistry {
     return this.pending.has(url);
   }
 
+  /** The token last seen in the state for the url. */
+  seenOf(url: string): EntryToken | undefined {
+    return this.seen.get(url);
+  }
+
   /**
    * Records a registration. `routes` are the definitions as received; `declared` is
-   * what a bus message or state entry says the module declared. A registration of the
-   * module here (not trusted) is pending until its state write succeeds; it carries
-   * the token last seen in the state. A route without a declared chain has none: it is
-   * served as it came, and patches are measured against what is served.
+   * what a bus message or state entry says the module declared; `token` the change token
+   * it carried (the entry's, or the bus message's), which is what this replica has seen
+   * of the state then. A registration of the module here (not trusted) is pending until
+   * its state write succeeds; it carries the token last seen in the state. A route
+   * without a declared chain has none: it is served as it came, and patches are
+   * measured against what is served. Routes another url held under the same keys are
+   * the module's old address: they are handed out by `takeSuperseded`.
    */
   register(args: {
     url: string;
     routes: readonly RouteLike[];
     trusted: boolean;
     declared?: DeclaredChains;
+    token?: EntryToken;
+    /** a trusted registration that is not what is held (default: it is) */
+    replaces?: boolean;
   }): number {
     const { url, routes, trusted, declared } = args;
     const token = (this.seq.get(url) ?? 0) + 1;
     this.seq.set(url, token);
-    if (trusted) this.pending.delete(url);
-    else this.pending.set(url, { token, observed: this.seen.get(url) ?? 'absent' });
+    if (trusted) {
+      // A registration of the module made here, replaced by one that is not it: the module
+      // was told it succeeded, and whether the replacement is the newer is not known
+      // here (a registration that changed nothing leaves no token to compare)
+      const pending = this.pending.delete(url);
+      const own = this.own.delete(url);
+      if ((pending || own) && args.replaces !== false) this.onDrop?.(url);
+      this.seen.set(url, args.token ?? 'unnumbered');
+    } else {
+      this.own.add(url);
+      this.pending.set(url, { token, observed: this.seen.get(url) ?? 'absent' });
+    }
     const present = new Set<string>();
     for (const route of routes) {
       const options = route?.options;
@@ -1184,43 +1279,104 @@ export class RouteRegistry {
       if (!present.has(key)) this.base.delete(key);
     }
     this.keys.set(url, present);
+    // the module's old address: another url that held the same routes
+    for (const [other, held] of this.keys) {
+      if (other === url) continue;
+      const taken = [...held].filter(key => present.has(key));
+      if (taken.length === 0) continue;
+      for (const key of taken) held.delete(key);
+      this.superseded.push({ url: other, keys: taken });
+      if (held.size === 0) this.forget(other);
+    }
     return token;
   }
 
-  /** The state write of the registration `token` ran under the lock and saw `entry`. */
+  /** The urls that lost routes to a registration since the last call, with the routes. */
+  takeSuperseded(): { url: string; keys: string[] }[] {
+    const out = this.superseded;
+    this.superseded = [];
+    return out;
+  }
+
+  /** The url is gone (its module moved): nothing about it is remembered. */
+  forget(url: string) {
+    for (const key of this.keys.get(url) ?? []) this.base.delete(key);
+    this.keys.delete(url);
+    this.pending.delete(url);
+    this.own.delete(url);
+    this.seen.delete(url);
+  }
+
+  /**
+   * The state write of the registration `token` ran under the lock for the first time
+   * and saw `entry`. Retries do not observe: the first look is what the module's
+   * registration was made on.
+   */
   observe(url: string, token: number, entry: EntryToken) {
     const pending = this.pending.get(url);
     if (pending && pending.token === token) pending.observed = entry;
   }
 
   /** The state write of the registration succeeded (or the state already had it). */
-  settled(url: string, token: number, written: EntryToken) {
-    if (this.seq.get(url) === token) this.pending.delete(url);
+  settled(url: string, token: number, written: EntryToken, changed = true) {
+    if (this.seq.get(url) === token) {
+      this.pending.delete(url);
+      // a write took its place in the order of the state; one that changed nothing left
+      // no token behind, so a registration that was pending elsewhere may still follow it
+      if (changed) this.own.delete(url);
+    }
     this.seen.set(url, written);
   }
 
   /** The state moved on since the registration was made: someone registered after it. */
   abandon(url: string, token: number) {
-    if (this.seq.get(url) === token) this.pending.delete(url);
+    if (this.seq.get(url) === token && this.pending.delete(url)) this.onDrop?.(url);
   }
 
   /** The registration is in the state (a repair wrote it): nothing is pending. */
   written(url: string, written: EntryToken) {
     this.pending.delete(url);
+    this.own.delete(url);
     this.seen.set(url, written);
   }
 
-  /** Remembers what the state holds for the urls held, as read now. */
+  /**
+   * The state already has what the pending registration says: nothing is written, so no
+   * token says that it came after another registration made on the same entry.
+   */
+  cleared(url: string, entry: EntryToken) {
+    this.pending.delete(url);
+    this.seen.set(url, entry);
+  }
+
+  /** A write of the held copy (no registration of the module) succeeded. */
+  wrote(url: string, written: EntryToken) {
+    this.own.delete(url);
+    this.seen.set(url, written);
+  }
+
+  /**
+   * Remembers what the state holds for the urls held, as read now, except for `skip`
+   * (urls that were registered meanwhile, or whose handling is not settled).
+   */
   sawState(
     entries: readonly { url?: string; generation?: unknown }[],
     held: Iterable<string>,
+    skip?: ReadonlySet<string>,
   ) {
     const byUrl = new Map(entries.map(entry => [entry?.url, entry]));
-    for (const url of held) this.seen.set(url, entryToken(byUrl.get(url)));
+    for (const url of held) {
+      if (!skip?.has(url)) this.seen.set(url, entryToken(byUrl.get(url)));
+    }
   }
 
   reconcile(url: string, entry: EntryToken, differs: boolean): ReconcileAction {
-    return reconcileAction({ entry, differs, pending: this.pending.get(url)?.observed });
+    return reconcileAction({
+      entry,
+      differs,
+      pending: this.pending.get(url)?.observed,
+      seen: this.seen.get(url),
+    });
   }
 
   /**

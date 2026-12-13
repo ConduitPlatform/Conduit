@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  AnnounceLimiter,
   applyStateChains,
   chainIntoEntry,
   declaredFromRoutes,
@@ -10,6 +11,7 @@ import {
   indexStoredMiddleware,
   planRegistration,
   planTrustedRegistration,
+  readGeneration,
   routeKey,
   RouteRegistry,
   sameRoutes,
@@ -39,7 +41,12 @@ type Entry = {
   declared?: Record<string, string[]>;
   generation?: number;
 };
-type Message = { url: string; routes: Route[]; declared?: Record<string, string[]> };
+type Message = {
+  url: string;
+  routes: Route[];
+  declared?: Record<string, string[]>;
+  generation?: number;
+};
 
 const R = (mw: string[], path = '/r'): Route => ({
   options: { path, action: 'GET', middlewares: [...mw] },
@@ -70,8 +77,44 @@ class Net {
   held: { message: Message; from: Replica }[] | null = null;
   /** replicas that do not receive bus messages */
   deaf = new Set<string>();
-  /** what the last registration that reached the state's lock said */
-  lastReached: Route[] | null = null;
+  /** each live module's current release by url: what it was last told succeeded */
+  modules: Record<string, Route[]> = {};
+  /** the states before each change, for a failover that loses the last write */
+  undo: string[] = [];
+  /** announcements ('router:started') made, and whether the modules have yet to answer */
+  announces = 0;
+  announcePending = false;
+  private rotate = 0;
+
+  announce() {
+    this.log.push('ANNOUNCE');
+    this.announces++;
+    this.announcePending = true;
+  }
+
+  /** the modules that are alive register their current release again, through a replica */
+  answer() {
+    if (!this.announcePending) return;
+    this.announcePending = false;
+    this.log.push('ANSWER');
+    const live = this.replicas.filter(r => !r.legacy);
+    for (const url of Object.keys(this.modules)) {
+      live[this.rotate++ % live.length].grpcRegister(url, clone(this.modules[url]));
+    }
+  }
+
+  /** Sentinel failover, AOF everysec, a restored backup: the last state change is gone */
+  loseLastWrite() {
+    const previous = this.undo.pop();
+    if (previous !== undefined) this.state = JSON.parse(previous);
+  }
+
+  /** the module's address changed: it registers its release at the new url */
+  moveModule(from: string, to: string, via: Replica) {
+    const routes = this.modules[from];
+    delete this.modules[from];
+    via.grpcRegister(to, clone(routes));
+  }
 
   total() {
     return Object.values(this.writes).reduce((a, b) => a + b, 0);
@@ -118,6 +161,7 @@ class Net {
     }
     // unlessExpired is async: the modifier runs synchronously up to its first await
     const result = run(() => true);
+    if (result.changed) this.undo.push(JSON.stringify(this.state));
     this.state = result.next;
     if (result.changed) this.log.push(`${from.name} WROTE ${what}`);
     return true;
@@ -134,7 +178,10 @@ class Replica {
   readonly has: (middleware: string) => boolean;
   readonly legacy: boolean;
   routes: Record<string, Route[]> = {};
-  registry = new RouteRegistry();
+  registry: RouteRegistry;
+  limiter = new AnnounceLimiter(1);
+  /** the sync runs so far: the clock of the announce limiter, one run per interval */
+  runs = 0;
   /** this replica's copy of the stored rows (_storedMiddleware) */
   copy: StoredMiddleware[] = [];
   /** the database cannot be read: the copy stays as it was */
@@ -154,7 +201,20 @@ class Replica {
     this.has = has;
     this.legacy = legacy;
     this.copy = clone(net.rows);
+    this.registry = this.newRegistry();
     net.replicas.push(this);
+  }
+
+  private newRegistry() {
+    return new RouteRegistry(url => {
+      this.net.log.push(`${this.name} dropped its registration of ${url}`);
+      this.requestAnnounce();
+    });
+  }
+
+  requestAnnounce() {
+    this.net.log.push(`${this.name} requests an announce (run ${this.runs})`);
+    if (this.limiter.request(this.runs)) this.net.announce();
   }
 
   refresh() {
@@ -175,13 +235,30 @@ class Replica {
     incoming: Route[],
     trusted: boolean,
     declared?: Record<string, string[]>,
+    token?: EntryToken,
   ) {
     const plan = trusted
       ? planTrustedRegistration(this.routes[url], incoming)
       : planRegistration(this.routes[url], incoming, indexStoredMiddleware(this.copy), {
           isRegistered: name => this.has(name),
         });
-    this.registry.register({ url, routes: incoming, trusted, declared });
+    this.registry.register({
+      url,
+      routes: incoming,
+      trusted,
+      declared,
+      token,
+      replaces: !sameRoutes(this.routes[url] ?? [], incoming),
+    });
+    // dropSupersededRoutes: the module's old address
+    for (const { url: old, keys } of this.registry.takeSuperseded()) {
+      const kept = (this.routes[old] ?? []).filter(
+        r => !keys.includes(routeKey(r.options.action, r.options.path)),
+      );
+      if (kept.length === 0) delete this.routes[old];
+      else this.routes[old] = kept;
+      this.applied.delete(old);
+    }
     for (const route of incoming) {
       const key = routeKey(route.options.action, route.options.path);
       if (trusted && !declared?.[key])
@@ -198,11 +275,20 @@ class Replica {
       this.routes[message.url] = clone(message.routes);
       return;
     }
-    this.register(message.url, message.routes, true, message.declared);
+    this.register(
+      message.url,
+      message.routes,
+      true,
+      message.declared,
+      readGeneration(message.generation) ?? 'unnumbered',
+    );
   }
 
   /** registerGrpcRoute */
   grpcRegister(url: string, routes: Route[]) {
+    // the module was told this succeeded, whatever the state write does
+    const previous = this.net.modules[url];
+    this.net.modules[url] = clone(routes);
     if (this.legacy) {
       this.routes[url] = clone(routes);
       const ok = this.net.modify(this, `legacy ${url}`, state => {
@@ -211,10 +297,11 @@ class Replica {
         if (at === -1) state.routes.push(entry);
         else state.routes[at] = entry;
       });
-      if (ok) {
-        this.net.lastReached = clone(routes);
-        this.net.publish({ routes, url }, this);
-      }
+      if (ok) this.net.publish({ routes, url }, this);
+      // A router of the previous release keeps no registration whose write failed and
+      // never asks again: not covered. The module's release is what the state has.
+      else if (previous) this.net.modules[url] = previous;
+      else delete this.net.modules[url];
       return;
     }
     this.register(url, routes, false);
@@ -228,7 +315,7 @@ class Replica {
     routes: Route[],
     url: string,
     declared: Record<string, string[]> | undefined,
-    origin: { token?: number; expect?: EntryToken },
+    origin: { token?: number; expect?: EntryToken; restore?: boolean },
   ) {
     let result: ReturnType<typeof upsertGenerated<Entry>> | undefined;
     const ok = this.net.modify(
@@ -236,7 +323,7 @@ class Replica {
       `${url} ${JSON.stringify(routes.map(r => r.options.middlewares))}`,
       state => {
         const stored = state.routes.find(e => e.url === url);
-        if (origin.token !== undefined)
+        if (origin.token !== undefined && origin.expect === undefined)
           this.registry.observe(url, origin.token, entryToken(stored));
         result = upsertGenerated(
           state.routes,
@@ -245,7 +332,8 @@ class Replica {
           { expect: origin.expect },
         );
         state.routes = result.entries;
-        if (result.changed && !result.refused) this.net.lastReached = clone(routes);
+        if (result.refused && origin.token !== undefined)
+          this.registry.abandon(url, origin.token);
       },
     );
     if (!ok || !result) return;
@@ -254,20 +342,32 @@ class Replica {
       return;
     }
     const token = result.generation ?? 'unnumbered';
-    if (origin.token !== undefined) this.registry.settled(url, origin.token, token);
-    if (result.changed) this.net.publish({ routes, url, declared }, this);
+    if (origin.token !== undefined)
+      this.registry.settled(url, origin.token, token, result.changed);
+    else if (origin.restore) this.registry.wrote(url, token);
+    if (result.changed)
+      this.net.publish(
+        {
+          routes,
+          url,
+          declared,
+          ...(typeof token === 'number' ? { generation: token } : {}),
+        },
+        this,
+      );
   }
 
   /** a restart: recoverFromState */
   recover() {
     this.routes = {};
-    this.registry = new RouteRegistry();
+    this.registry = this.newRegistry();
     this.applied.clear();
     this.copy = clone(this.net.rows);
     for (const entry of this.net.state.routes) {
-      this.register(entry.url, entry.routes, true, entry.declared);
+      this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
     }
-    this.registry.sawState(this.net.state.routes, Object.keys(this.routes));
+    // a started router announces itself (Router.start), after recovery
+    this.net.announce();
   }
 
   /** applyStoredMiddleware (a run per url that has not been applied) */
@@ -348,16 +448,20 @@ class Replica {
     return byUrl;
   }
 
-  /** the scheduled sync: the read of the rows, then syncRoutesToState */
-  cycle() {
+  /**
+   * the scheduled sync: the read of the rows, then syncRoutesToState. `gap` runs between
+   * the state read and the decisions made on it (the awaits of registeredModuleUrls).
+   */
+  cycle(gap?: () => void) {
     if (this.legacy) return;
+    this.runs++;
     const refreshed = this.refresh();
     const net = this.net;
+    const mark = this.registry.mark();
     const state = clone(net.state);
-    const registered = new Set([
-      ...state.routes.map(e => e.url),
-      ...Object.keys(this.routes),
-    ]);
+    gap?.();
+    // the urls the modules are registered at
+    const registered = new Set(Object.keys(net.modules));
     // state -> memory: a bus message of another replica's registration may have been lost
     for (const entry of state.routes) {
       if (
@@ -365,21 +469,33 @@ class Replica {
         registered.has(entry.url) &&
         entry.routes.length > 0
       ) {
-        this.register(entry.url, entry.routes, true, entry.declared);
+        this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
       }
     }
     // reconcileHeldRoutes
-    this.registry.sawState(state.routes, Object.keys(this.routes));
+    const unsettled = new Set<string>();
     for (const entry of state.routes) {
       const held = this.routes[entry.url];
       if (!held) continue;
+      if (this.registry.moved(mark, entry.url) || !registered.has(entry.url)) {
+        unsettled.add(entry.url);
+        continue;
+      }
       const differs = this.registry.entryDiffers(held, entry, sameRoutes);
       const action = this.registry.reconcile(entry.url, entryToken(entry), differs);
       if (action === 'take') {
-        this.register(entry.url, entry.routes, true, entry.declared);
+        this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
         net.log.push(`${this.name} took ${entry.url} from the state`);
+      } else if (action === 'restore') {
+        unsettled.add(entry.url);
+        net.log.push(`${this.name} restored ${entry.url} into the state`);
+        this.updateState(held, entry.url, this.registry.declaredOf(held), {
+          restore: true,
+          expect: entryToken(entry),
+        });
+        this.requestAnnounce();
       } else if (action === 'clear') {
-        this.registry.written(entry.url, entryToken(entry));
+        this.registry.cleared(entry.url, entryToken(entry));
       } else if (action === 'retry') {
         this.updateState(held, entry.url, this.registry.declaredOf(held), {
           token: this.registry.tokenOf(entry.url),
@@ -387,6 +503,7 @@ class Replica {
         });
       }
     }
+    this.registry.sawState(state.routes, Object.keys(this.routes), unsettled);
     // reconcileChains
     if (refreshed) {
       const served = this.expected(false);
@@ -413,7 +530,10 @@ class Replica {
     }
     // the repair of entries missing from the state: the first replica to find one writes it
     const missing = Object.keys(this.routes).filter(
-      url => this.routes[url].length > 0 && !state.routes.some(e => e.url === url),
+      url =>
+        registered.has(url) &&
+        this.routes[url].length > 0 &&
+        !state.routes.some(e => e.url === url),
     );
     if (missing.length > 0) {
       let added: string[] = [];
@@ -434,10 +554,15 @@ class Replica {
           generations[url] = result.generation;
         }
       });
-      if (ok)
+      if (ok) {
         for (const url of added)
           this.registry.written(url, generations[url] ?? 'unnumbered');
+        // the copy written back is the first to arrive, not the module's newest
+        if (added.length > 0) this.requestAnnounce();
+      }
     }
+    // a request made within the interval of the last announcement is made now
+    if (this.limiter.flush(this.runs)) net.announce();
   }
 
   served(url = 'm') {
@@ -451,6 +576,8 @@ const stateChain = (net: Net, url = 'm', index = 0) =>
 /** every replica runs its stored-row apply and its sync, `n` times */
 function settle(net: Net, n = 3) {
   for (let i = 0; i < n; i++) {
+    // the modules that were asked to register again do, before the next round
+    net.answer();
     for (const r of net.replicas) {
       r.apply();
       r.cycle();
@@ -470,6 +597,8 @@ const maskedRoutes = (routes: Route[] | undefined) =>
  */
 function assertConverged(net: Net, where: string) {
   for (const entry of net.state.routes) {
+    // the entry a module left when it moved to another address is nobody's anymore
+    if (!(entry.url in net.modules)) continue;
     for (const r of net.replicas) {
       if (r.legacy) continue;
       const held = r.routes[entry.url];
@@ -524,15 +653,41 @@ function assertConverged(net: Net, where: string) {
   }
 }
 
-/** (d): nothing is written while idle */
+/**
+ * (b) the state and every replica hold each live module's current release: the last
+ * registration the module was told succeeded, not the last that reached the state
+ */
+function assertCurrent(net: Net, where: string) {
+  for (const [url, release] of Object.entries(net.modules)) {
+    const entry = net.state.routes.find(e => e.url === url);
+    assert.ok(entry, `${where}: the state has ${url}`);
+    assert.equal(
+      maskedRoutes(entry.routes),
+      maskedRoutes(release),
+      `${where}: the state holds the module's current release of ${url}`,
+    );
+    for (const r of net.replicas) {
+      if (r.legacy) continue;
+      assert.equal(
+        maskedRoutes(r.routes[url]),
+        maskedRoutes(release),
+        `${where}: ${r.name} holds the module's current release of ${url}`,
+      );
+    }
+  }
+}
+
+/** (d): nothing is written, and nobody is asked to register again, while idle */
 function assertIdle(net: Net, where: string, cycles = 10) {
   const before = net.total();
+  const announced = net.announces;
   settle(net, cycles);
   assert.equal(
     net.total(),
     before,
     `${where}: state writes while idle: ${net.log.slice(-4).join(' | ')}`,
   );
+  assert.equal(net.announces, announced, `${where}: announcements while idle`);
 }
 
 describe('route registration wiring', () => {
@@ -736,12 +891,12 @@ describe('route registration wiring', () => {
     a.grpcRegister('m', [R(['z', 'x'])]);
     settle(net, 3);
     net.state = snapshot;
-    a.grpcRegister('m', [R(['authMiddleware', 'x'])]);
-    settle(net, 3);
-    for (const r of [a, b])
-      assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
-    assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
+    // no registration follows: the replicas hold what the module registered last
+    settle(net, 5);
+    for (const r of [a, b]) assert.deepEqual(r.served('m'), [['z', 'x']], r.name);
+    assert.deepEqual(stateChain(net), ['z', 'x']);
     assertConverged(net, 'snapshot');
+    assertCurrent(net, 'snapshot');
     assertIdle(net, 'snapshot');
   });
 
@@ -798,7 +953,8 @@ describe('route registration wiring', () => {
         // the late commands changed nothing
         assert.deepEqual(stateChain(net), ['x']);
         const reps = cycles === 'ab' ? [a, b] : [b, a];
-        for (let i = 0; i < 4; i++) {
+        for (let i = 0; i < 8; i++) {
+          net.answer();
           for (const r of reps) {
             r.apply();
             r.cycle();
@@ -912,6 +1068,219 @@ describe('route registration wiring', () => {
   });
 });
 
+describe('route registration wiring, the state is not trusted to be newer', () => {
+  it('B1/s1: a failover that loses the last write is written back, not taken, and the modules are asked', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    const c = new Replica('c', net);
+    a.grpcRegister('m', [R(['x'])]);
+    settle(net, 2);
+    b.grpcRegister('m', [R(['authMiddleware', 'x'])]);
+    settle(net, 2);
+    const announced = net.announces;
+    net.loseLastWrite();
+    assert.deepEqual(stateChain(net), ['x']);
+    settle(net, 4);
+    for (const r of [a, b, c])
+      assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
+    assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
+    assert.ok(net.announces > announced, 'the modules were asked to register again');
+    assertConverged(net, 's1');
+    assertCurrent(net, 's1');
+    assertIdle(net, 's1');
+  });
+
+  it('B1: the release is written back once, by a compare-and-swap, whoever cycles first', () => {
+    const net = new Net();
+    const reps = ['a', 'b', 'c'].map(name => new Replica(name, net));
+    reps[0].grpcRegister('m', [R(['x'])]);
+    settle(net, 2);
+    reps[1].grpcRegister('m', [R(['authMiddleware', 'x'])]);
+    settle(net, 2);
+    net.loseLastWrite();
+    const before = net.total();
+    for (const r of reps) r.cycle();
+    assert.equal(net.total() - before, 1, 'one write: the others were refused');
+    settle(net, 3);
+    assertConverged(net, 'cas');
+    assertIdle(net, 'cas');
+  });
+
+  it('B1: a state that lost its first write is restored too', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['authMiddleware', 'x'])]);
+    net.loseLastWrite();
+    assert.equal(net.state.routes.length, 0);
+    settle(net, 4);
+    assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
+    assert.deepEqual(b.served('m'), [['authMiddleware', 'x']]);
+    assertCurrent(net, 'first');
+    assertIdle(net, 'first');
+  });
+
+  it("S2/s2: two replicas pending for one url settle on the module's current release", () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['x'])]);
+    settle(net, 2);
+    net.failWrites = true;
+    a.grpcRegister('m', [R(['v1', 'x'])]);
+    b.grpcRegister('m', [R(['v2', 'x'])]);
+    net.failWrites = false;
+    net.deaf.add('a');
+    net.deaf.add('b');
+    // the one that cycles first wins the state, whatever the order of the registrations
+    b.cycle();
+    a.cycle();
+    net.deaf.clear();
+    settle(net, 6);
+    assert.deepEqual(a.served('m'), [stateChain(net)]);
+    assert.deepEqual(b.served('m'), [stateChain(net)]);
+    assert.deepEqual(stateChain(net), ['v2', 'x'], "the module's current release");
+    assertConverged(net, 's2');
+    assertCurrent(net, 's2');
+    assertIdle(net, 's2');
+  });
+
+  it('B2/s3: a bus message moves the token a pending registration is compared against', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['x'])]);
+    settle(net, 2);
+    b.grpcRegister('m', [R(['y', 'x'])]);
+    assert.deepEqual(a.served('m'), [['y', 'x']]);
+    net.failWrites = true;
+    a.grpcRegister('m', [R(['authMiddleware', 'y', 'x'])]);
+    net.failWrites = false;
+    // observed on the entry b wrote, not on the one a saw at its last cycle
+    assert.equal(a.registry.pendingOn('m'), net.state.routes[0].generation);
+    settle(net, 5);
+    for (const r of [a, b])
+      assert.deepEqual(r.served('m'), [['authMiddleware', 'y', 'x']], r.name);
+    assert.deepEqual(stateChain(net), ['authMiddleware', 'y', 'x']);
+    assertCurrent(net, 's3');
+    assertIdle(net, 's3');
+  });
+
+  it('B2/s4: a refused retry does not move the token it is compared against', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['x'])]);
+    settle(net, 2);
+    net.failWrites = true;
+    a.grpcRegister('m', [R(['old', 'x'])]);
+    net.failWrites = false;
+    const observed = a.registry.pendingOn('m');
+    // the module's newer registration lands through b before a retries
+    net.deaf.add('a');
+    b.grpcRegister('m', [R(['authMiddleware', 'x'])]);
+    net.deaf.clear();
+    const announced = net.announces;
+    a.cycle();
+    // the retry was refused: the registration is dropped, and the modules are asked
+    assert.equal(a.registry.isPending('m'), false);
+    assert.ok(net.announces > announced, 'a dropped registration is announced');
+    assert.notEqual(observed, net.state.routes[0].generation);
+    settle(net, 5);
+    for (const r of [a, b])
+      assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
+    assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
+    assertCurrent(net, 's4');
+    assertIdle(net, 's4');
+  });
+
+  it('B2: a pending registration taken over by a bus message is announced', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['x'])]);
+    settle(net, 2);
+    net.failWrites = true;
+    a.grpcRegister('m', [R(['old', 'x'])]);
+    net.failWrites = false;
+    const announced = net.announces;
+    b.grpcRegister('m', [R(['authMiddleware', 'x'])]);
+    assert.ok(net.announces > announced);
+    settle(net, 4);
+    assertCurrent(net, 'bus take');
+  });
+
+  it('S3/s5: a module that moved to another address leaves no routes under the old one', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('u1', [R(['x'])]);
+    settle(net, 2);
+    net.moveModule('u1', 'u2', a);
+    settle(net, 2);
+    const before = net.total();
+    const takes = net.log.filter(l => l.includes('took')).length;
+    settle(net, 10);
+    assert.equal(net.total(), before, 'no writes while idle');
+    assert.equal(net.log.filter(l => l.includes('took')).length, takes, 'no takes');
+    for (const r of [a, b]) {
+      assert.equal(r.routes['u1'], undefined, `${r.name} dropped the old address`);
+      assert.deepEqual(r.served('u2'), [['x']]);
+    }
+    assertConverged(net, 's5');
+    assertCurrent(net, 's5');
+    assertIdle(net, 's5');
+  });
+
+  it('S3: a module that moved and changed its release keeps the release', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('u1', [R(['x'])]);
+    settle(net, 2);
+    a.grpcRegister('u2', [R(['authMiddleware', 'x'])]);
+    net.modules = { u2: net.modules['u2'] };
+    settle(net, 6);
+    for (const r of [a, b]) assert.deepEqual(r.served('u2'), [['authMiddleware', 'x']]);
+    assertConverged(net, 's5b');
+    assertCurrent(net, 's5b');
+    assertIdle(net, 's5b');
+  });
+
+  it('S1/s6: a registration that lands while the sync awaits is not undone by the state it read', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['x'])]);
+    settle(net, 2);
+    a.cycle(() => a.grpcRegister('m', [R(['authMiddleware', 'x'])]));
+    assert.deepEqual(a.served('m'), [['authMiddleware', 'x']]);
+    assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
+    settle(net, 3);
+    for (const r of [a, b])
+      assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
+    assertCurrent(net, 's6');
+    assertIdle(net, 's6');
+  });
+
+  it('S4: entries missing from the state ask the modules, once per interval, not every cycle', () => {
+    const net = new Net();
+    const a = new Replica('a', net);
+    const b = new Replica('b', net);
+    a.grpcRegister('m', [R(['x'])]);
+    b.grpcRegister('n', [R(['y'], '/n')]);
+    settle(net, 2);
+    const announced = net.announces;
+    net.state.routes = net.state.routes.filter(e => e.url === 'n');
+    settle(net, 4);
+    assert.ok(net.announces > announced, 'asked');
+    assert.ok(net.announces - announced <= 2, 'not on every cycle');
+    assertCurrent(net, 'missing');
+    assertIdle(net, 'missing');
+  });
+});
+
 describe('route registration wiring, random faults', () => {
   const releases = [
     [R(['x'])],
@@ -935,10 +1304,11 @@ describe('route registration wiring, random faults', () => {
       new Replica('c', net),
     ];
     if (legacy) reps.push(new Replica('old', net, () => true, true));
+    let url = 'm';
     const steps = 6 + Math.floor(rnd() * 12);
     for (let i = 0; i < steps; i++) {
       const op = rnd();
-      if (op < 0.3) pick(reps).grpcRegister('m', clone(pick(releases)));
+      if (op < 0.3) pick(reps).grpcRegister(url, clone(pick(releases)));
       else if (op < 0.38) net.rows = rnd() < 0.5 ? [] : [row(pick(['m2', 'm3']))];
       else if (op < 0.46) net.failWrites = !net.failWrites;
       else if (op < 0.5) net.queueWrites = !net.queueWrites;
@@ -950,8 +1320,21 @@ describe('route registration wiring, random faults', () => {
         if (rnd() < 0.5) net.deaf.add(pick(reps).name);
       } else if (op < 0.66) pick(reps).cannotRefresh = rnd() < 0.5;
       else if (op < 0.7 && stateLoss) {
-        net.flushall();
-        net.log.push('FLUSH');
+        if (rnd() < 0.5) {
+          net.flushall();
+          net.log.push('FLUSH');
+        } else net.loseLastWrite();
+      } else if (op < 0.73 && net.modules[url]) {
+        // the module changes its address
+        const next = url === 'm' ? 'm-moved' : 'm';
+        net.moveModule(url, next, pick(reps));
+        url = next;
+      } else if (op < 0.77) net.answer();
+      else if (op < 0.83 && stateLoss) {
+        // a registration lands while a sync awaits
+        const r = pick(reps);
+        r.apply();
+        r.cycle(() => pick(reps).grpcRegister(url, clone(pick(releases))));
       } else {
         const r = pick(reps);
         r.apply();
@@ -968,29 +1351,27 @@ describe('route registration wiring, random faults', () => {
     net.queued = [];
     net.deaf.clear();
     for (const r of reps) r.cannotRefresh = false;
-    settle(net, 3);
+    // the modules answer the announcements within a few cycles
+    settle(net, 8);
     const where = `seed ${seed} legacy ${legacy} loss ${stateLoss}`;
     try {
       check(net, where);
     } catch (err) {
-      (err as Error).message += `\n${net.log.join('\n')}`;
+      (err as Error).message +=
+        `\n${net.log.join('\n')}\nstate ${JSON.stringify(net.state)}\nmodules ${JSON.stringify(net.modules)}\n${reps
+          .map(
+            r =>
+              `${r.name} ${JSON.stringify(r.routes)} pending ${r.registry.isPending('m')} seen ${r.registry.seenOf('m')}`,
+          )
+          .join('\n')}`;
       throw err;
     }
   }
 
   function check(net: Net, where: string) {
-    const lost = net.log.some(line => line === 'FLUSH');
     assertConverged(net, where);
-    // (b) the state holds the last registration that reached the lock, unless the state
-    // lost its data since (then some replica's copy, until the module registers again)
-    const entry = net.state.routes.find(e => e.url === 'm');
-    if (!lost && net.lastReached && entry) {
-      assert.equal(
-        maskedRoutes(entry.routes),
-        maskedRoutes(net.lastReached),
-        `${where}: last registration`,
-      );
-    }
+    // (b) every live module's current release, not whatever reached the lock last
+    assertCurrent(net, where);
     assertIdle(net, where);
   }
 

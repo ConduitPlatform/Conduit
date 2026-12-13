@@ -6,7 +6,9 @@ import {
   declaredFromRoutes,
   applyStateChains,
   entryToken,
+  AnnounceLimiter,
   reconcileAction,
+  rolledBack,
   RouteRegistry,
   unlessExpired,
   upsertGenerated,
@@ -545,6 +547,35 @@ describe('registrations and the shared state', () => {
     );
   });
 
+  it('an entry older than one seen is not taken: the held copy is restored', () => {
+    assert.equal(rolledBack(5, 3), true);
+    assert.equal(rolledBack(5, 'unnumbered'), true);
+    assert.equal(rolledBack(5, 5), false);
+    assert.equal(rolledBack(5, 6), false);
+    // nothing numbered was seen: nothing to compare with
+    assert.equal(rolledBack('unnumbered', 3), false);
+    assert.equal(rolledBack('absent', 3), false);
+    assert.equal(rolledBack(undefined, 3), false);
+    assert.equal(
+      reconcileAction({ entry: 3, differs: true, pending: undefined, seen: 5 }),
+      'restore',
+    );
+    assert.equal(
+      reconcileAction({ entry: 6, differs: true, pending: undefined, seen: 5 }),
+      'take',
+    );
+    // the same content under a lower token only resets what was seen
+    assert.equal(
+      reconcileAction({ entry: 3, differs: false, pending: undefined, seen: 5 }),
+      'none',
+    );
+    // a pending registration is decided by its own rule
+    assert.equal(
+      reconcileAction({ entry: 3, differs: true, pending: 3, seen: 5 }),
+      'retry',
+    );
+  });
+
   it('a pending registration is written while the state is as it was, else the state is taken', () => {
     assert.equal(reconcileAction({ entry: 4, differs: true, pending: 4 }), 'retry');
     assert.equal(reconcileAction({ entry: 5, differs: true, pending: 4 }), 'take');
@@ -736,6 +767,154 @@ describe('the registry of declared chains', () => {
     registry.register({ url: 'u', routes: [route('/a', [])], trusted: false });
     registry.register({ url: 'u', routes: [route('/a', [])], trusted: true });
     assert.equal(registry.isPending('u'), false);
+  });
+});
+
+describe('announcing', () => {
+  it('lets one request through per interval and keeps the ones made meanwhile', () => {
+    const limiter = new AnnounceLimiter(10);
+    assert.equal(limiter.request(0), true);
+    assert.equal(limiter.request(3), false);
+    assert.equal(limiter.flush(5), false);
+    assert.equal(limiter.flush(10), true, 'the request made at 3 is let through');
+    assert.equal(limiter.flush(30), false, 'nothing wanted, nothing announced');
+    assert.equal(limiter.request(31), true);
+  });
+});
+
+describe('the registry: what changed while a sync awaited, and moved modules', () => {
+  const route = (path: string, mw: string[]) => ({
+    options: { path, action: 'GET', middlewares: mw },
+  });
+
+  it('a registration since the mark moves the url, and only that one', () => {
+    const registry = new RouteRegistry();
+    registry.register({ url: 'u', routes: [route('/a', [])], trusted: false });
+    const mark = registry.mark();
+    assert.equal(registry.moved(mark, 'u'), false);
+    registry.register({ url: 'u', routes: [route('/a', [])], trusted: true });
+    assert.equal(registry.moved(mark, 'u'), true);
+    assert.equal(registry.moved(mark, 'other'), false);
+    registry.register({ url: 'new', routes: [route('/n', [])], trusted: false });
+    assert.equal(registry.moved(mark, 'new'), true);
+  });
+
+  it('routes registered under another url leave the old one, which is forgotten when empty', () => {
+    const registry = new RouteRegistry();
+    registry.register({
+      url: 'old',
+      routes: [route('/a', ['x']), route('/b', ['y'])],
+      trusted: false,
+    });
+    registry.register({ url: 'new', routes: [route('/a', ['x'])], trusted: false });
+    assert.deepEqual(registry.takeSuperseded(), [{ url: 'old', keys: ['GET /a'] }]);
+    assert.deepEqual(registry.takeSuperseded(), []);
+    // the chain of /a is the new registration's, /b stays with the old url
+    assert.deepEqual(registry.base.get('GET /a'), ['x']);
+    assert.deepEqual(registry.base.get('GET /b'), ['y']);
+    registry.register({
+      url: 'new',
+      routes: [route('/a', ['x']), route('/b', [])],
+      trusted: false,
+    });
+    assert.deepEqual(registry.takeSuperseded(), [{ url: 'old', keys: ['GET /b'] }]);
+    assert.equal(registry.isPending('old'), false);
+    assert.equal(registry.seenOf('old'), undefined);
+  });
+
+  it('tokens stay increasing when a url is forgotten and registered again', () => {
+    const registry = new RouteRegistry();
+    const first = registry.register({
+      url: 'u',
+      routes: [route('/a', [])],
+      trusted: false,
+    });
+    registry.forget('u');
+    assert.ok(
+      registry.register({ url: 'u', routes: [route('/a', [])], trusted: false }) > first,
+    );
+  });
+
+  it('the state read before is not what seen is set from for the urls skipped', () => {
+    const registry = new RouteRegistry();
+    registry.sawState([{ url: 'u', generation: 4 }], ['u']);
+    registry.sawState([{ url: 'u', generation: 2 }], ['u'], new Set(['u']));
+    assert.equal(registry.seenOf('u'), 4);
+    registry.sawState([{ url: 'u', generation: 2 }], ['u']);
+    assert.equal(registry.seenOf('u'), 2);
+  });
+
+  it('a registration made here that is replaced by another is reported, once, as dropped', () => {
+    const dropped: string[] = [];
+    const registry = new RouteRegistry(url => dropped.push(url));
+    // pending: taken over by a message
+    registry.register({ url: 'u', routes: [route('/a', ['x'])], trusted: false });
+    registry.register({ url: 'u', routes: [route('/a', ['y'])], trusted: true });
+    assert.deepEqual(dropped, ['u']);
+    registry.register({ url: 'u', routes: [route('/a', ['z'])], trusted: true });
+    assert.deepEqual(dropped, ['u'], "what came from the bus is not the module's");
+    // pending: refused by the state
+    const token = registry.register({
+      url: 'u',
+      routes: [route('/a', ['x'])],
+      trusted: false,
+    });
+    registry.abandon('u', token);
+    registry.abandon('u', token);
+    assert.deepEqual(dropped, ['u', 'u']);
+    // written: it took its place in the order of the state, a later entry is a later one
+    const written = registry.register({
+      url: 'u',
+      routes: [route('/a', ['x'])],
+      trusted: false,
+    });
+    registry.settled('u', written, 3, true);
+    registry.register({ url: 'u', routes: [route('/a', ['y'])], trusted: true });
+    assert.deepEqual(dropped, ['u', 'u']);
+    // unchanged (the entry already had it): no token says what came after, so it is reported
+    const noop = registry.register({
+      url: 'u',
+      routes: [route('/a', ['x'])],
+      trusted: false,
+    });
+    registry.settled('u', noop, 3, false);
+    registry.register({ url: 'u', routes: [route('/a', ['y'])], trusted: true });
+    assert.deepEqual(dropped, ['u', 'u', 'u']);
+    // an entry or message that holds the same routes replaces nothing
+    registry.register({ url: 'u', routes: [route('/a', ['x'])], trusted: false });
+    registry.register({
+      url: 'u',
+      routes: [route('/a', ['x'])],
+      trusted: true,
+      replaces: false,
+    });
+    assert.deepEqual(dropped, ['u', 'u', 'u']);
+  });
+
+  it('a pending registration cleared because the entry has it is still a registration to report if replaced', () => {
+    const dropped: string[] = [];
+    const registry = new RouteRegistry(url => dropped.push(url));
+    registry.register({ url: 'u', routes: [route('/a', ['x'])], trusted: false });
+    registry.cleared('u', 3);
+    assert.equal(registry.isPending('u'), false);
+    registry.register({ url: 'u', routes: [route('/a', ['y'])], trusted: true });
+    assert.deepEqual(dropped, ['u']);
+  });
+
+  it('a retry does not move the token the registration was made on', () => {
+    const registry = new RouteRegistry();
+    registry.sawState([{ url: 'u', generation: 1 }], ['u']);
+    const token = registry.register({
+      url: 'u',
+      routes: [route('/a', [])],
+      trusted: false,
+    });
+    registry.observe('u', token, 1);
+    assert.equal(registry.pendingOn('u'), 1);
+    // the first look is the one that counts: callers do not observe on a retry
+    registry.wrote('u', 2);
+    assert.equal(registry.seenOf('u'), 2);
+    assert.equal(registry.pendingOn('u'), 1);
   });
 });
 
