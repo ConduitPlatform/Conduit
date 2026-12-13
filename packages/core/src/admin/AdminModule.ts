@@ -78,6 +78,9 @@ import {
 } from './adminRouteRecovery.js';
 import {
   changedStoredKeys,
+  declaredFromRoutes,
+  declaredToAdopt,
+  type DeclaredChains,
   effectiveChain,
   indexStoredChains,
   indexStoredMiddleware,
@@ -99,6 +102,7 @@ import { createSingleFlight } from '../utils/singleFlight.js';
 
 // after routes arrive by bus: the sender's database write has landed by then
 const BUS_APPLY_DELAY_MS = 3000;
+const STATE_WRITE_BOUND_MS = 5000;
 export const MIDDLEWARE_PATCHED_EVENT = 'admin:middleware-patched';
 
 export default class AdminModule {
@@ -121,6 +125,8 @@ export default class AdminModule {
   // The chain each route was registered with (before stored patches), by `routeKey`.
   // Absent for routes that arrived by the bus or the state: those carry a patched chain.
   private _registeredBase = new Map<string, string[]>();
+  // urls whose base came from the module's own registration here: newer than the state
+  private _declaredHere = new Set<string>();
   private _refreshTimeout: NodeJS.Timeout | null = null;
   private stopped = false;
   readonly configManager: any;
@@ -318,7 +324,12 @@ export default class AdminModule {
       );
       // always: Redis may have lost the entry that memory still has. The routes with
       // their stored patches, so that a replay never writes the unpatched ones.
-      this.updateState(plan.routes, call.request.routerUrl!, moduleName as string);
+      this.updateState(
+        plan.routes,
+        call.request.routerUrl!,
+        moduleName as string,
+        declaredFromRoutes(call.request.routes),
+      );
       if (plan.changed && this.databaseHandled) {
         this.scheduleMiddlewareApply(plan.needsApply ? 0 : undefined);
       }
@@ -387,6 +398,8 @@ export default class AdminModule {
     moduleName?: string,
     // bus and state: taken as sent, see planTrustedRegistration
     trusted = false,
+    // what the sender says the module declared (bus, state); absent in older entries
+    declared?: DeclaredChains,
   ): RegistrationPlan<RegisterAdminRouteRequest_PathDefinition> {
     // Modules announce their routes again whenever core may have lost them (a core
     // rollout, for every replica): identical routes must not rebuild the router. The
@@ -405,12 +418,15 @@ export default class AdminModule {
         });
     // what the module declares, not what the patches made of it: it tells a middleware
     // the module declares from one an admin injected, whose removal is its own to make
+    if (trusted) this._declaredHere.delete(url);
+    else this._declaredHere.add(url);
     for (const incoming of originalRoutes) {
       const options = incoming.options;
       if (!options?.path || !options.action) continue;
       const key = routeKey(options.action, options.path);
-      if (trusted) this._registeredBase.delete(key);
-      else this._registeredBase.set(key, [...(options.middlewares ?? [])]);
+      const known = trusted ? declared?.[key] : options.middlewares;
+      if (known) this._registeredBase.set(key, [...known]);
+      else this._registeredBase.delete(key);
     }
     if (!plan.changed) return plan;
     routes = plan.routes;
@@ -584,7 +600,13 @@ export default class AdminModule {
       },
     )) {
       try {
-        this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName, true);
+        this.internalRegisterRoute(
+          entry.routes,
+          entry.url,
+          entry.moduleName,
+          true,
+          entry.declared,
+        );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
         );
@@ -592,6 +614,15 @@ export default class AdminModule {
       } catch (err) {
         applied = false;
         ConduitGrpcSdk.Logger.error(err as Error);
+      }
+    }
+    // For urls held already: the declared chains the sharing core knows. Memory only, so
+    // a core that agrees stays silent; a url registered here is newer than the state.
+    for (const entry of adminRoutesFromState(state)) {
+      if (!this._grpcRoutes[entry.url] || this._declaredHere.has(entry.url)) continue;
+      const adopt = declaredToAdopt(entry.declared, key => this._registeredBase.get(key));
+      for (const [key, chain] of Object.entries(adopt)) {
+        this._registeredBase.set(key, chain);
       }
     }
     // a failed entry is retried by the next sync
@@ -614,7 +645,9 @@ export default class AdminModule {
     for (const [moduleName, url] of this._moduleUrls) urlToModule.set(url, moduleName);
     const memory = Object.entries(this._grpcRoutes).flatMap(([url, routes]) => {
       const moduleName = urlToModule.get(url);
-      return moduleName ? [{ url, moduleName, routes }] : [];
+      return moduleName
+        ? [{ url, moduleName, routes, declared: this.declaredOfUrl(url) }]
+        : [];
     });
     const missing = adminRoutesToRepair(
       state,
@@ -702,7 +735,13 @@ export default class AdminModule {
     const entries = adminRoutesFromState<RegisterAdminRouteRequest_PathDefinition>(state);
     for (const entry of entries) {
       try {
-        this.internalRegisterRoute(entry.routes, entry.url, entry.moduleName, true);
+        this.internalRegisterRoute(
+          entry.routes,
+          entry.url,
+          entry.moduleName,
+          true,
+          entry.declared,
+        );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
         );
@@ -737,6 +776,7 @@ export default class AdminModule {
         parsed.entry.url,
         parsed.entry.moduleName,
         true,
+        parsed.entry.declared,
       );
       this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
         key => key !== parsed.entry!.url,
@@ -753,18 +793,24 @@ export default class AdminModule {
     routes: RegisterAdminRouteRequest_PathDefinition[],
     url: string,
     moduleName?: string,
+    declared?: DeclaredChains,
   ) {
     let unchanged = false;
     this.grpcSdk.state
       ?.modifyState(async (existingState: Indexable) => {
         // a replay of what is already stored: nothing to write or tell the other cores
-        unchanged = isAdminRouteStored(existingState, { routes, url, moduleName });
+        unchanged = isAdminRouteStored(existingState, {
+          routes,
+          url,
+          moduleName,
+          declared,
+        });
         return unchanged
           ? existingState
-          : upsertAdminRoute(existingState, { routes, url, moduleName });
+          : upsertAdminRoute(existingState, { routes, url, moduleName, declared });
       })
       .then(() => {
-        if (!unchanged) this.publishAdminRouteData(routes, url, moduleName);
+        if (!unchanged) this.publishAdminRouteData(routes, url, moduleName, declared);
         ConduitGrpcSdk.Logger.log('Updated state');
       })
       .catch(() => {
@@ -776,6 +822,7 @@ export default class AdminModule {
     routes: RegisterAdminRouteRequest_PathDefinition[],
     url: string,
     moduleName?: string,
+    declared?: DeclaredChains,
   ) {
     this.grpcSdk.bus!.publish(
       'admin',
@@ -783,6 +830,7 @@ export default class AdminModule {
         routes,
         url,
         moduleName,
+        declared,
       }),
     );
   }
@@ -949,8 +997,10 @@ export default class AdminModule {
     this._patchesInFlight++;
     this._patchEpoch++;
     let failure: unknown;
+    let patchResult!: { patched: string[]; kept: string[] };
     try {
       const plan = await this.storeMiddlewarePatch(path, action, middlewares, moduleUrl);
+      patchResult = plan;
       // nothing awaits from here to the end of the block
       this._storedMiddleware?.set(key, plan.rows);
       if (plan.chain) this._storedChains?.set(key, plan.chain);
@@ -970,6 +1020,16 @@ export default class AdminModule {
       this._patchesInFlight--;
       this._patchEpoch++;
     }
+    if (!failure) {
+      // After the commit and bounded. When it fails the patch stays stored and served:
+      // a replica that recovers from the state applies the stored rows, and the others
+      // read them on the announcement below.
+      await this.writeStateBounded(patchResult.patched, path, action).catch(err =>
+        ConduitGrpcSdk.Logger.warn(
+          `Shared state of ${action} ${path} not updated (${(err as Error)?.message}); the stored patch is applied from the database`,
+        ),
+      );
+    }
     if (failure) {
       await this.convergeAfterFailedPatch(path, action, failure);
       throw failure;
@@ -985,6 +1045,39 @@ export default class AdminModule {
         `Could not announce the middleware patch of ${action} ${path}: ${(err as Error)?.message}`,
       );
     }
+    return { chain: patchResult.patched, kept: patchResult.kept };
+  }
+
+  /**
+   * The state write of a patch, given up on after STATE_WRITE_BOUND_MS: with Redis down
+   * its client queues the command without a timeout. The write itself stays queued and
+   * lands when Redis is back (it is the chain that was stored, so late is harmless).
+   */
+  private writeStateBounded(chain: string[], path: string, action: string) {
+    const write = this.updateStateForMiddlewarePatch(chain, path, action);
+    write.catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('timed out waiting for the shared state')),
+        STATE_WRITE_BOUND_MS,
+      );
+      timer.unref();
+    });
+    return Promise.race([write, bound]).finally(() => clearTimeout(timer));
+  }
+
+  /** The declared chains of the routes held for a url, as this core knows them. */
+  private declaredOfUrl(url: string): DeclaredChains | undefined {
+    const declared: DeclaredChains = {};
+    for (const route of this._grpcRoutes[url] ?? []) {
+      const options = route.options;
+      if (!options?.path || !options.action) continue;
+      const key = routeKey(options.action, options.path);
+      const chain = this._registeredBase.get(key);
+      if (chain) declared[key] = [...chain];
+    }
+    return Object.keys(declared).length > 0 ? declared : undefined;
   }
 
   private tryFindGrpcRoute(path: string, action: string) {
@@ -1008,7 +1101,7 @@ export default class AdminModule {
       await this.refreshStoredMiddleware();
       const found = this.tryFindGrpcRoute(path, action);
       if (found) {
-        await this.updateStateForMiddlewarePatch(
+        await this.writeStateBounded(
           this.getGrpcRoute(found.url, found.routeIndex)!.options!.middlewares ?? [],
           path,
           action,
@@ -1066,8 +1159,9 @@ export default class AdminModule {
    * Reads, decides and writes in one transaction. Permission checks and the registration
    * check run before the first write; the writes are ordered so that a failure part-way
    * (no transaction on standalone MongoDB) never leaves less enforcement than the old
-   * chain and the patch have in common, see `patchWrites`. The state is written last,
-   * inside the transaction: when it fails the database write is rolled back where it can be.
+   * chain and the patch have in common, see `patchWrites`. The shared state is
+   * not touched here: a Redis outage must not hold a database transaction open (its
+   * client queues commands without a timeout), see `writeStateBounded`.
    */
   private async storeMiddlewarePatch(
     path: string,
@@ -1158,7 +1252,6 @@ export default class AdminModule {
             break;
         }
       }
-      await this.updateStateForMiddlewarePatch(plan.patched, path, action);
       return plan;
     });
   }

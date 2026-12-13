@@ -1,6 +1,10 @@
+import type { DeclaredChains } from './middlewarePatch.logic.js';
+
 export interface StateRouteEntry {
   url: string;
   routes: unknown[];
+  /** The chains the module declared, by route; absent in entries older than the field. */
+  declared?: DeclaredChains;
 }
 
 export interface RouterState {
@@ -44,12 +48,14 @@ export function addMissingRoutes(
   state: RouterState,
   held: Readonly<Record<string, readonly unknown[]>>,
   registeredUrls: ReadonlySet<string>,
+  declaredOf?: (url: string) => DeclaredChains | undefined,
 ): { state: RouterState; added: string[] } {
   const added = urlsMissingFromState(held, state, registeredUrls);
   if (added.length === 0) return { state, added };
   const routes = Array.isArray(state.routes) ? [...state.routes] : [];
   for (const url of added) {
-    routes.push({ url, routes: [...held[url]] });
+    const declared = declaredOf?.(url);
+    routes.push({ url, routes: [...held[url]], ...(declared ? { declared } : {}) });
   }
   return { state: { ...state, routes }, added };
 }
@@ -64,15 +70,23 @@ export function upsertRouteEntry(
   url: string,
   routes: unknown[],
   same: (a: unknown, b: unknown) => boolean,
+  declared?: DeclaredChains,
 ): { state: RouterState; changed: boolean } {
   const base: RouterState = state && typeof state === 'object' ? state : {};
   const entries = Array.isArray(base.routes) ? [...base.routes] : [];
   const index = entries.findIndex(entry => entry.url === url);
-  if (index !== -1 && same(entries[index].routes, routes)) {
+  // a different `declared` is a difference too: an entry from before the field is
+  // upgraded by the module's next registration, and a replay of the same is silent
+  if (
+    index !== -1 &&
+    same(entries[index].routes, routes) &&
+    (declared === undefined || same(entries[index].declared, declared))
+  ) {
     return { state: base, changed: false };
   }
-  if (index !== -1) entries[index] = { routes, url };
-  else entries.push({ routes, url });
+  const entry = { routes, url, ...(declared ? { declared } : {}) };
+  if (index !== -1) entries[index] = entry;
+  else entries.push(entry);
   return { state: { ...base, routes: entries }, changed: true };
 }
 

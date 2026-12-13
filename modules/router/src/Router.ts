@@ -64,7 +64,11 @@ import {
 import {
   changedStoredKeys,
   effectiveChain,
+  declaredFromRoutes,
+  declaredToAdopt,
+  type DeclaredChains,
   indexStoredChains,
+  normalizeDeclared,
   indexStoredMiddleware,
   parseMiddlewarePatchedEvent,
   patchWrites,
@@ -97,6 +101,7 @@ const MIDDLEWARE_APPLY_RETRY_MS = 15000;
 const MIDDLEWARE_APPLY_MAX_RETRIES = 20;
 // after routes arrive by bus: the sender's database write has landed by then
 const BUS_APPLY_DELAY_MS = 3000;
+const STATE_WRITE_BOUND_MS = 5000;
 export const MIDDLEWARE_PATCHED_EVENT = 'router:middleware-patched';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -139,6 +144,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   // The chain each route was registered with (before stored patches), by `routeKey`.
   // Absent for routes that arrived by the bus or the state: those carry a patched chain.
   private _registeredBase = new Map<string, string[]>();
+  // urls whose base came from the module's own registration here: newer than the state
+  private _declaredHere = new Set<string>();
   private _refreshTimeout: NodeJS.Timeout | null = null;
   private _middlewareRetries = 0;
   private _stateSyncTimer: NodeJS.Timeout | null = null;
@@ -363,7 +370,13 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       registered,
     )) {
       try {
-        this.internalRegisterRoute(entry.routes as RouteT[], entry.url, undefined, true);
+        this.internalRegisterRoute(
+          entry.routes as RouteT[],
+          entry.url,
+          undefined,
+          true,
+          normalizeDeclared(entry.declared),
+        );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
         );
@@ -373,13 +386,29 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
+    // state -> memory, for what is held: the declared chains the sharing replica knows.
+    // Memory only, so that a replica that agrees stays silent; the registering replica
+    // writes them with the routes, and a replica that took the route from a bus message
+    // without them (a lost message, an older sender) learns them here.
+    for (const entry of stateRaw?.routes ?? []) {
+      if (!entry || typeof entry.url !== 'string' || !this._grpcRoutes[entry.url])
+        continue;
+      const adopt = declaredToAdopt(normalizeDeclared(entry.declared), key =>
+        this._registeredBase.get(key),
+      );
+      for (const [key, chain] of Object.entries(adopt)) {
+        this._registeredBase.set(key, chain);
+      }
+    }
     const held = this._grpcRoutes;
     if (Object.keys(held).length === 0) return;
     if (urlsMissingFromState(held, stateRaw, registered).length === 0) return;
     let added: string[] = [];
     await this.grpcSdk.state!.modifyState(async (existing: Indexable) => {
       // re-checked under the lock: an entry written meanwhile is never replaced
-      const result = addMissingRoutes(existing ?? {}, this._grpcRoutes, registered);
+      const result = addMissingRoutes(existing ?? {}, this._grpcRoutes, registered, url =>
+        this.declaredOfUrl(url),
+      );
       added = result.added;
       return result.state;
     });
@@ -414,6 +443,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             messageParsed.url,
             undefined,
             true,
+            normalizeDeclared(messageParsed.declared),
           );
           this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
             key => key !== messageParsed.url,
@@ -446,17 +476,21 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     this.scheduleStateSync();
   }
 
-  updateState(routes: RegisterConduitRouteRequest_PathDefinition[], url: string) {
+  updateState(
+    routes: RegisterConduitRouteRequest_PathDefinition[],
+    url: string,
+    declared?: DeclaredChains,
+  ) {
     let changed = true;
     this.grpcSdk
       .state!.modifyState(async (existingState: Indexable) => {
-        const result = upsertRouteEntry(existingState, url, routes, sameRoutes);
+        const result = upsertRouteEntry(existingState, url, routes, sameRoutes, declared);
         changed = result.changed;
         return result.state;
       })
       .then(() => {
         if (changed) {
-          this.publishRouteData(routes, url);
+          this.publishRouteData(routes, url, declared);
           ConduitGrpcSdk.Logger.log('Updated routes state');
         }
       })
@@ -466,12 +500,17 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       });
   }
 
-  publishRouteData(routes: RegisterConduitRouteRequest_PathDefinition[], url: string) {
+  publishRouteData(
+    routes: RegisterConduitRouteRequest_PathDefinition[],
+    url: string,
+    declared?: DeclaredChains,
+  ) {
     this.grpcSdk.bus!.publish(
       'router',
       JSON.stringify({
         routes,
         url,
+        declared,
       }),
     );
   }
@@ -518,6 +557,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       this.updateState(
         plan.routes as unknown as RegisterConduitRouteRequest_PathDefinition[],
         call.request.routerUrl,
+        declaredFromRoutes(call.request.routes as RouteT[]),
       );
       if (plan.changed) {
         this.scheduleMiddlewareApply(false, plan.needsApply ? 0 : undefined);
@@ -538,6 +578,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     moduleName?: string,
     // bus and state: taken as sent, see planTrustedRegistration
     trusted = false,
+    // what the sender says the module declared (bus, state); absent in older entries
+    declared?: DeclaredChains,
   ): RegistrationPlan<RouteT> {
     const plan = trusted
       ? planTrustedRegistration(this._grpcRoutes[url], incoming)
@@ -548,12 +590,15 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         });
     // what the module declares, not what the patches made of it: it tells a middleware
     // the module declares from one an admin injected, whose removal is its own to make
+    if (trusted) this._declaredHere.delete(url);
+    else this._declaredHere.add(url);
     for (const route of incoming) {
       const options = route.options;
       if (!options?.path || !options.action) continue;
       const key = routeKey(options.action, options.path);
-      if (trusted) this._registeredBase.delete(key);
-      else this._registeredBase.set(key, [...(options.middlewares ?? [])]);
+      const known = trusted ? declared?.[key] : options.middlewares;
+      if (known) this._registeredBase.set(key, [...known]);
+      else this._registeredBase.delete(key);
     }
     if (!plan.changed) return plan;
     const routes = plan.routes;
@@ -735,7 +780,13 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       if (state.routes) {
         state.routes.forEach((r: any) => {
           try {
-            this.internalRegisterRoute(r.routes, r.url, undefined, true);
+            this.internalRegisterRoute(
+              r.routes,
+              r.url,
+              undefined,
+              true,
+              normalizeDeclared(r.declared),
+            );
           } catch (err) {
             ConduitGrpcSdk.Logger.error(err as Error);
           }
@@ -830,8 +881,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     this._patchesInFlight++;
     this._patchEpoch++;
     let failure: unknown;
+    let patchResult!: { patched: string[]; kept: string[] };
     try {
       const plan = await this.storeMiddlewarePatch(path, action, middlewares, moduleUrl);
+      patchResult = plan;
       // nothing awaits from here to the end of the block
       this._storedMiddleware?.set(key, plan.rows);
       if (plan.chain) this._storedChains?.set(key, plan.chain);
@@ -851,6 +904,16 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       this._patchesInFlight--;
       this._patchEpoch++;
     }
+    if (!failure) {
+      // After the commit and bounded. When it fails the patch stays stored and served:
+      // a replica that recovers from the state applies the stored rows, and the others
+      // read them on the announcement below.
+      await this.writeStateBounded(patchResult.patched, path, action).catch(err =>
+        ConduitGrpcSdk.Logger.warn(
+          `Shared state of ${action} ${path} not updated (${(err as Error)?.message}); the stored patch is applied from the database`,
+        ),
+      );
+    }
     if (failure) {
       await this.convergeAfterFailedPatch(path, action, failure);
       throw failure;
@@ -866,6 +929,39 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         `Could not announce the middleware patch of ${action} ${path}: ${(err as Error)?.message}`,
       );
     }
+    return { chain: patchResult.patched, kept: patchResult.kept };
+  }
+
+  /**
+   * The state write of a patch, given up on after STATE_WRITE_BOUND_MS: with Redis down
+   * its client queues the command without a timeout. The write itself stays queued and
+   * lands when Redis is back (it is the chain that was stored, so late is harmless).
+   */
+  private writeStateBounded(chain: string[], path: string, action: string) {
+    const write = this.updateStateForMiddlewarePatch(chain, path, action);
+    write.catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('timed out waiting for the shared state')),
+        STATE_WRITE_BOUND_MS,
+      );
+      timer.unref();
+    });
+    return Promise.race([write, bound]).finally(() => clearTimeout(timer));
+  }
+
+  /** The declared chains of the routes held for a url, as this replica knows them. */
+  private declaredOfUrl(url: string): DeclaredChains | undefined {
+    const declared: DeclaredChains = {};
+    for (const route of this._grpcRoutes[url] ?? []) {
+      const options = route.options;
+      if (!options?.path || !options.action) continue;
+      const key = routeKey(options.action, options.path);
+      const chain = this._registeredBase.get(key);
+      if (chain) declared[key] = [...chain];
+    }
+    return Object.keys(declared).length > 0 ? declared : undefined;
   }
 
   private tryFindGrpcRoute(path: string, action: string) {
@@ -889,7 +985,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       await this.refreshStoredMiddleware();
       const found = this.tryFindGrpcRoute(path, action);
       if (found) {
-        await this.updateStateForMiddlewarePatch(
+        await this.writeStateBounded(
           this.getGrpcRoute(found.url, found.routeIndex).options!.middlewares ?? [],
           path,
           action,
@@ -947,8 +1043,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
    * Reads, decides and writes in one transaction. Permission checks and the registration
    * check run before the first write; the writes are ordered so that a failure part-way
    * (no transaction on standalone MongoDB) never leaves less enforcement than the old
-   * chain and the patch have in common, see `patchWrites`. The state is written last,
-   * inside the transaction: when it fails the database write is rolled back where it can be.
+   * chain and the patch have in common, see `patchWrites`. The shared state is
+   * not touched here: a Redis outage must not hold a database transaction open (its
+   * client queues commands without a timeout), see `writeStateBounded`.
    */
   private async storeMiddlewarePatch(
     path: string,
@@ -1039,7 +1136,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             break;
         }
       }
-      await this.updateStateForMiddlewarePatch(plan.patched, path, action);
       return plan;
     });
   }

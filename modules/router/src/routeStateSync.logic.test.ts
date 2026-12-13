@@ -144,3 +144,45 @@ describe('stateEntriesMissingFromMemory', () => {
     );
   });
 });
+
+describe('declared chains in route entries', () => {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const declared = { 'GET /a': ['auth', 'x'] };
+
+  it('writes them with the routes and stays silent on a replay', () => {
+    const first = upsertRouteEntry(null, 'a:1', [r('a')], same, declared);
+    assert.equal(first.changed, true);
+    assert.deepEqual(first.state.routes, [{ routes: [r('a')], url: 'a:1', declared }]);
+    assert.equal(
+      upsertRouteEntry(first.state, 'a:1', [r('a')], same, declared).changed,
+      false,
+    );
+  });
+
+  it('a different declared chain is a difference, a missing one in the entry too', () => {
+    const legacy = upsertRouteEntry(null, 'a:1', [r('a')], same).state;
+    assert.equal(legacy.routes![0].declared, undefined);
+    const upgraded = upsertRouteEntry(legacy, 'a:1', [r('a')], same, declared);
+    assert.equal(upgraded.changed, true);
+    assert.deepEqual(upgraded.state.routes![0].declared, declared);
+    const changed = upsertRouteEntry(upgraded.state, 'a:1', [r('a')], same, {
+      'GET /a': ['x'],
+    });
+    assert.equal(changed.changed, true);
+  });
+
+  it('a caller without declared chains does not make a difference', () => {
+    const stored = upsertRouteEntry(null, 'a:1', [r('a')], same, declared).state;
+    assert.equal(upsertRouteEntry(stored, 'a:1', [r('a')], same).changed, false);
+  });
+
+  it('are written back with the routes that were missing', () => {
+    const result = addMissingRoutes(
+      { routes: [] },
+      { 'a:1': [r('a')] },
+      registered,
+      url => (url === 'a:1' ? declared : undefined),
+    );
+    assert.deepEqual(result.state.routes, [{ url: 'a:1', routes: [r('a')], declared }]);
+  });
+});

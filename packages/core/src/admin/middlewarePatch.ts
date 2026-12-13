@@ -324,6 +324,23 @@ export function reappliedChain(
   let base = declared
     ? unique(declared)
     : reconstructBase(current, [...patched, ...usable.map(row => row.middleware)], hint);
+  // A deleted row whose name the newest record's base declares was the module's all
+  // along (it only hid behind the row): it stays on the route.
+  if (!declared && chains?.next?.base?.length) {
+    const kept = new Set(usable.map(row => row.middleware));
+    const nextRemoved = chains.next.removed ?? [];
+    for (const row of previous ?? []) {
+      const name = row.middleware;
+      if (
+        !kept.has(name) &&
+        !base.includes(name) &&
+        chains.next.base.includes(name) &&
+        !nextRemoved.includes(name)
+      ) {
+        placeAfterAnchor(base, name, chains.next.base);
+      }
+    }
+  }
   // a removed name that the next rows put back is placed by its row, not by the record
   if (!declared) {
     const rowNames = usable.map(row => row.middleware);
@@ -554,8 +571,11 @@ export function patchedRoute(args: {
   // is replaced, not deleted: replicas that cannot see the registered chain read the
   // base off the newest record, and a missing one would read as their removal undone.
   const rebased = !!chain && !isDeepStrictEqual(chain.base, base);
+  // The same for a row deleted for a name the module declares: it stays on the route, and
+  // the record's base is how replicas that cannot see the registered chain know it.
+  const hidden = removedRows.some(name => base.includes(name) && patched.includes(name));
   const record: StoredChain | null =
-    removedBase.length === 0 && !rebased && isDeepStrictEqual(plain, patched)
+    removedBase.length === 0 && !rebased && !hidden && isDeepStrictEqual(plain, patched)
       ? null
       : { path, action, base, removed: removedBase, order: [...patched] };
   return { rows: after, injectedRows, deletedRows: unique(removedRows), chain: record };
@@ -585,8 +605,10 @@ export function splitOwnRemovals(
 }
 
 export interface MiddlewarePatchPlan extends PatchedRoute {
-  /** The chain the patch asked for, which is what is served once it is stored. */
+  /** The chain served once the patch is stored: the one asked for, plus `kept`. */
   patched: string[];
+  /** Names left out of the request that stay: the caller's row went, the module's stays. */
+  kept: string[];
   /** The chain the patch was measured against: what the stored data serves right now. */
   current: string[];
   injected: string[];
@@ -633,22 +655,47 @@ export function planMiddlewarePatch(args: {
   // the copy agrees with the database: the served chain stands as it is
   const current = isDeepStrictEqual(fromHeld, fromStored) ? [...served] : fromStored;
   const split = splitOwnRemovals(current, patch, stored.rows, caller, base);
-  const [injected, removedOthers] = args.check(split.route, patch, caller);
+  // A caller's own injection of a name the module declares too: leaving it out of the
+  // chain undoes the injection (its row goes) and the name stays where the module put
+  // it, unless the caller may take the module's occurrence off the route as well.
+  const mayRemove = (name: string) => {
+    try {
+      args.check([name], [], caller);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const kept = current.filter(
+    name =>
+      !patch.includes(name) &&
+      base.includes(name) &&
+      stored.rows.some(row => row.middleware === name && row.owner === caller) &&
+      !mayRemove(name),
+  );
+  const patched = [...patch];
+  for (const name of kept) placeAfterAnchor(patched, name, current);
+  const [injected, removedOthers] = args.check(
+    split.route.filter(name => !kept.includes(name)),
+    patch,
+    caller,
+  );
   const removed = [...removedOthers, ...split.own];
   const planned = patchedRoute({
     path,
     action,
     current,
-    patched: patch,
+    patched,
     injected,
-    removed,
+    // the kept names' rows are deleted; the names are in `patched`, so they are no removal
+    removed: [...removed, ...kept],
     rows: stored.rows,
     chain: stored.record,
     owner: caller,
     // the base the decision above used, so that deciding and writing agree
     declared: base,
   });
-  return { ...planned, patched: patch, current, injected, removed };
+  return { ...planned, patched, kept, current, injected, removed };
 }
 
 /** What the middleware-patched bus event carries: the route, never the chain. */
@@ -740,4 +787,50 @@ export function patchWrites(
     for (const doc of duplicates) writes.push({ op: 'deleteRecord', id: doc._id });
   }
   return writes;
+}
+
+/**
+ * The chains modules declared for their routes, by `routeKey`, before any stored patch.
+ * Set by the replica that receives a module's registration and carried with the routes
+ * on the bus and in the shared state, so that every replica can tell a middleware the
+ * module declares from one an admin injected.
+ */
+export type DeclaredChains = Record<string, string[]>;
+
+export function declaredFromRoutes(routes: readonly RouteLike[]): DeclaredChains {
+  const declared: DeclaredChains = {};
+  for (const route of routes) {
+    const options = route?.options;
+    if (!options?.path || !options.action) continue;
+    declared[routeKey(options.action, options.path)] = [...(options.middlewares ?? [])];
+  }
+  return declared;
+}
+
+/** Entries written before the field existed, or damaged ones, read as absent. */
+export function normalizeDeclared(raw: unknown): DeclaredChains | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const declared: DeclaredChains = {};
+  for (const [key, chain] of Object.entries(raw)) {
+    if (Array.isArray(chain) && chain.every(name => typeof name === 'string')) {
+      declared[key] = [...chain];
+    }
+  }
+  return declared;
+}
+
+/**
+ * The declared chains a replica has to take over from a shared entry: those that differ
+ * from what it holds, none when it holds the same (or the entry has none). Memory only:
+ * nothing is written, so a settled replica stays silent.
+ */
+export function declaredToAdopt(
+  entry: DeclaredChains | undefined,
+  held: (key: string) => readonly string[] | undefined,
+): DeclaredChains {
+  const adopt: DeclaredChains = {};
+  for (const [key, chain] of Object.entries(entry ?? {})) {
+    if (!isDeepStrictEqual(held(key), chain)) adopt[key] = chain;
+  }
+  return adopt;
 }

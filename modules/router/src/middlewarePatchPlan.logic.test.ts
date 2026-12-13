@@ -2,12 +2,14 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyStoredChain,
+  declaredFromRoutes,
+  declaredToAdopt,
+  normalizeDeclared,
   effectiveChain,
   patchedRoute,
   patchWrites,
   planMiddlewarePatch,
   reappliedChain,
-  splitOwnRemovals,
   withStoredPatch,
   indexStoredChains,
   indexStoredMiddleware,
@@ -138,14 +140,49 @@ describe('reviewer case A: own removal of a name the module declares', () => {
     return { db, replica, base };
   };
 
-  it('denies the admin removal when the registered chain declares the name', () => {
+  it('removing its own injection keeps the name the module declares', () => {
     const { db, replica, base } = setup();
-    assert.throws(
-      () => patchOn(db, replica, base, ['x'], ROUTER, owners),
-      /PERMISSION_DENIED authMiddleware/,
-    );
-    // nothing was written: the route still serves auth
+    const plan = patchOn(db, replica, base, ['x'], ROUTER, owners);
+    // the row (the admin's injection) is gone, the module's declaration stays in place
+    assert.deepEqual(plan.kept, ['authMiddleware']);
+    assert.deepEqual(plan.patched, ['authMiddleware', 'x']);
+    assert.deepEqual(plan.removed, []);
+    assert.deepEqual(db.rows, []);
+    // a record without removals carries the module's base for replicas that cannot see it
+    assert.deepEqual(db.record?.removed, []);
+    assert.deepEqual(db.record?.base, ['authMiddleware', 'x']);
     assert.deepEqual(effectiveChain(base, db.rows, db.record), ['authMiddleware', 'x']);
+  });
+
+  it('keeps the name at its base position, wherever the patch put the rest', () => {
+    const db = new Db();
+    const base = ['a', 'authMiddleware', 'x'];
+    db.rows.push({
+      _id: 'r',
+      path: P,
+      action: 'GET',
+      middleware: 'authMiddleware',
+      position: 1,
+      owner: ROUTER,
+    });
+    const replica = snapshot(db, base);
+    const plan = patchOn(db, replica, base, ['x', 'a'], ROUTER, owners);
+    assert.ok(plan.patched.includes('authMiddleware'));
+    assert.equal(
+      plan.patched.indexOf('authMiddleware') > plan.patched.indexOf('a'),
+      true,
+    );
+    assert.deepEqual(effectiveChain(base, db.rows, db.record), plan.patched);
+  });
+
+  it('a request that really removes the module occurrence is still permission-checked', () => {
+    const { db, replica, base } = setup();
+    // x is another module's: removing it as the router is denied, whatever else is asked
+    assert.throws(
+      () => patchOn(db, replica, base, ['authMiddleware'], ROUTER, owners),
+      /PERMISSION_DENIED x/,
+    );
+    assert.equal(db.rows.length, 1);
   });
 
   it('still lets the module remove its own declaration', () => {
@@ -156,24 +193,31 @@ describe('reviewer case A: own removal of a name the module declares', () => {
     assert.deepEqual(effectiveChain(base, db.rows, db.record), ['x']);
   });
 
-  it('is denied on a replica that only knows the record (no registration)', () => {
+  it('a replica that took the route from the bus knows the declared chain', () => {
+    const { db, base } = setup();
+    // the registering replica publishes the routes with their declared chains
+    const declared = declaredFromRoutes([
+      { options: { path: P, action: 'GET', middlewares: base } },
+    ]);
+    const message = JSON.parse(JSON.stringify({ declared }));
+    const known = normalizeDeclared(message.declared)![`GET ${P}`];
+    // this replica holds only the served chain
+    const bus: Replica = { served: ['authMiddleware', 'x'], rows: [], record: undefined };
+    const plan = patchOn(db, bus, known, ['x'], ROUTER, owners);
+    assert.deepEqual(plan.kept, ['authMiddleware']);
+    assert.deepEqual(effectiveChain(base, db.rows, db.record), ['authMiddleware', 'x']);
+  });
+
+  it('a legacy entry (no declared chains) keeps the reconstructed base', () => {
     const { db, replica } = setup();
-    // base reconstructed from the served chain: the row hides the module's declaration,
-    // so the decision falls back to the row owner; it must still not strip the route
-    // when the record says the module declares it
-    db.records.push({
-      _id: 'c',
-      path: P,
-      action: 'GET',
-      base: ['authMiddleware', 'x'],
-      removed: [],
-      order: ['authMiddleware', 'x'],
+    assert.equal(normalizeDeclared(undefined), undefined);
+    assert.equal(normalizeDeclared([1, 2]), undefined);
+    assert.deepEqual(normalizeDeclared({ 'GET /p': ['a'], bad: [1] }), {
+      'GET /p': ['a'],
     });
-    const held = { ...replica, record: db.record };
-    // documents the limit: without the registered chain the name reads as injected
-    const own = splitOwnRemovals(replica.served, ['x'], db.rows, ROUTER, []);
-    assert.deepEqual(own.own, ['authMiddleware']);
-    assert.ok(held.record);
+    // without it the row hides the module's declaration: the old own-removal decision
+    const plan = patchOn(db, replica, undefined, ['x'], ROUTER, owners);
+    assert.deepEqual(plan.removed, ['authMiddleware']);
   });
 
   it('own removal of a name the module does not declare still works', () => {
@@ -368,6 +412,25 @@ describe('record of another module', () => {
   });
 });
 
+describe('declared chains in shared entries', () => {
+  it('are adopted only where they differ, never written', () => {
+    const held = new Map([['GET /a', ['x']]]);
+    const entry = { 'GET /a': ['x'], 'GET /b': ['y', 'z'] };
+    assert.deepEqual(
+      declaredToAdopt(entry, key => held.get(key)),
+      { 'GET /b': ['y', 'z'] },
+    );
+    assert.deepEqual(
+      declaredToAdopt(undefined, key => held.get(key)),
+      {},
+    );
+    assert.deepEqual(
+      declaredToAdopt({ 'GET /a': ['x'] }, key => held.get(key)),
+      {},
+    );
+  });
+});
+
 describe('patchWrites', () => {
   const docs = (names: [string, number][]) =>
     names.map(([middleware, position], i) => ({ _id: `r${i}`, middleware, position }));
@@ -423,6 +486,11 @@ interface World {
   served: string[];
   owners: Record<string, string>;
   rnd: () => number;
+  /**
+   * An entry from before `declared` existed: the replica that got the registration
+   * plans with it, the others only refresh and cannot see the registered chain.
+   */
+  legacy: boolean;
 }
 
 const pickBase = (rnd: () => number) => {
@@ -448,7 +516,15 @@ function runWorld(seed: number, onStep: (w: World, before: string[], op: Op) => 
   const rnd = lcg(seed);
   const owners: Record<string, string> = {};
   for (const name of NAMES) owners[name] = CALLERS[Math.floor(rnd() * CALLERS.length)];
-  const world: World = { db: new Db(), base: pickBase(rnd), served: [], owners, rnd };
+  const legacy = seed % 4 === 0;
+  const world: World = {
+    db: new Db(),
+    base: pickBase(rnd),
+    served: [],
+    owners,
+    rnd,
+    legacy,
+  };
   world.served = effectiveChain(world.base, [], undefined);
   for (let step = 0; step < STEPS; step++) {
     const before = [...world.served];
@@ -502,24 +578,40 @@ describe('fuzz: stored patches (fixed seeds)', () => {
   });
 
   it('(ii) a caller that does not own a name never takes it off the route', () => {
+    let rowOnly = 0;
     for (let seed = 1; seed <= SEEDS; seed++) {
       runWorld(seed, (w, before, op) => {
-        if (op.kind === 'denied') return;
         if (op.kind !== 'patch') return;
         for (const name of before) {
-          if (w.served.includes(name)) continue;
-          const own =
-            w.db.rows.length >= 0 &&
-            op.dbBefore.rows.some(r => r.middleware === name && r.owner === op.caller);
-          const declared = w.base.includes(name);
-          // gone from the route: the owner did it, or it was the caller's own injection
-          assert.ok(
-            w.owners[name] === op.caller || (own && !declared),
-            `seed ${seed}: ${op.caller} removed ${name} (owner ${w.owners[name]}, declared ${declared})`,
+          const ownRow = op.dbBefore.rows.some(
+            r => r.middleware === name && r.owner === op.caller,
           );
+          const declared = w.base.includes(name);
+          if (!w.served.includes(name)) {
+            // gone from the route: the owner did it, or it was the caller's own
+            // injection of a name the module does not declare
+            assert.ok(
+              w.owners[name] === op.caller || (ownRow && !declared),
+              `seed ${seed}: ${op.caller} removed ${name} (owner ${w.owners[name]}, declared ${declared})`,
+            );
+          } else if (
+            declared &&
+            ownRow &&
+            !op.patch.includes(name) &&
+            w.owners[name] !== op.caller
+          ) {
+            // the caller undid its injection of a declared name: row gone, name kept
+            rowOnly++;
+            assert.ok(
+              !w.db.rows.some(r => r.middleware === name && r.owner === op.caller),
+              `seed ${seed}: row of ${name} left`,
+            );
+            assert.ok(op.plan.kept.includes(name));
+          }
         }
       });
     }
+    assert.ok(rowOnly > 0, 'the fuzz never reached a row-only removal');
   });
 
   it('(iii) planning the served chain again changes nothing', () => {
@@ -603,27 +695,30 @@ describe('fuzz: stored patches (fixed seeds)', () => {
             { previous: from.record, next: w.db.record },
             declared,
           ) ?? served;
+        // A replica that cannot see the registered chain exists only for legacy entries
+        // (written before `declared`): every other replica has it from the bus or state.
+        const declared = w.legacy ? undefined : w.base;
+        const detail = (label: string) =>
+          `seed ${seed} ${label} ${JSON.stringify([before, op.replica, w.base, w.served, w.db.rows, w.db.record, op.plan])}`;
         // the replica that held the copy the patch started from
         assert.deepEqual(
-          refreshed(before, op.replica),
+          refreshed(before, op.replica, declared),
           expected,
-          `seed ${seed} old copy ${JSON.stringify({ before, replica: op.replica, db: { rows: w.db.rows, rec: w.db.record }, served: w.served, base: w.base, patch: op.patch })}`,
-        );
-        // the same, when it knows the registered chain
-        assert.deepEqual(
-          refreshed(before, op.replica, w.base),
-          expected,
-          `seed ${seed} old copy, registered chain`,
+          detail('old copy'),
         );
         // a replica that already got the chain over the bus
         assert.deepEqual(
-          refreshed(w.served, op.replica),
+          refreshed(w.served, op.replica, declared),
           expected,
-          `seed ${seed} bus ${JSON.stringify({ before, replica: op.replica, db: { rows: w.db.rows, rec: w.db.record }, served: w.served, base: w.base, patch: op.patch })}`,
+          detail('bus'),
         );
         // a replica with the new copy
         const fresh = snapshot(w.db, w.served);
-        assert.deepEqual(refreshed(w.served, fresh), expected, `seed ${seed} new copy`);
+        assert.deepEqual(
+          refreshed(w.served, fresh, declared),
+          expected,
+          detail('new copy'),
+        );
       });
     }
   });

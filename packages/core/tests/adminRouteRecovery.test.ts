@@ -4,6 +4,7 @@ import {
   adminRouteFromBusMessage,
   adminRoutesFromState,
   adminRoutesToAdd,
+  isAdminRouteStored,
   upsertAdminRoute,
   type PersistedAdminRoutes,
 } from '../src/admin/adminRouteRecovery.ts';
@@ -205,5 +206,40 @@ describe('admin route sync from state only adds', () => {
     assert.deepEqual(adminRoutesToAdd(undefined, memory([], [])), []);
     assert.deepEqual(adminRoutesToAdd({}, memory([], [])), []);
     assert.deepEqual(adminRoutesToAdd({ routes: [] }, memory([], [])), []);
+  });
+});
+
+describe('declared chains in admin route entries', () => {
+  const declared = { 'GET /a': ['authMiddleware', 'x'] };
+  const base = (): PersistedAdminRoutes<Route> =>
+    entry(authenticationUrl, 'authentication', ['/a']);
+
+  it('are stored with the routes and read back; damaged ones read as absent', () => {
+    const state = upsertAdminRoute(null, { ...base(), declared });
+    assert.deepEqual(adminRoutesFromState(state)[0].declared, declared);
+    const damaged = { routes: [{ ...base(), declared: { 'GET /a': [1] } }] };
+    assert.deepEqual(adminRoutesFromState(damaged)[0].declared, {});
+    const legacy = { routes: [base()] };
+    assert.equal(adminRoutesFromState(legacy)[0].declared, undefined);
+    const garbage = { routes: [{ ...base(), declared: 'x' }] };
+    assert.equal(adminRoutesFromState(garbage)[0].declared, undefined);
+  });
+
+  it('reach a core through the bus message', () => {
+    const parsed = adminRouteFromBusMessage(JSON.stringify({ ...base(), declared }));
+    assert.ok(parsed.ok && parsed.entry?.declared);
+    assert.deepEqual(parsed.ok && parsed.entry?.declared, declared);
+  });
+
+  it('a different declared chain is a difference; a replay and a legacy caller are not', () => {
+    const state = upsertAdminRoute(null, { ...base(), declared });
+    assert.equal(isAdminRouteStored(state, { ...base(), declared }), true);
+    assert.equal(isAdminRouteStored(state, base()), true);
+    assert.equal(
+      isAdminRouteStored(state, { ...base(), declared: { 'GET /a': ['x'] } }),
+      false,
+    );
+    const legacy = upsertAdminRoute(null, base());
+    assert.equal(isAdminRouteStored(legacy, { ...base(), declared }), false);
   });
 });

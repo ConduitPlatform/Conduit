@@ -1,10 +1,27 @@
 import { isDeepStrictEqual } from 'node:util';
 
+/** The chains modules declared for their routes, by route key; see middlewarePatch. */
+export type DeclaredChains = Record<string, string[]>;
+
 export type PersistedAdminRoutes<T = unknown> = {
   routes: T[];
   url: string;
   moduleName?: string;
+  /** Absent in entries written before the field existed. */
+  declared?: DeclaredChains;
 };
+
+/** Entries without the field, or with a damaged one, read as absent. */
+export function readDeclaredChains(raw: unknown): DeclaredChains | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const declared: DeclaredChains = {};
+  for (const [key, chain] of Object.entries(raw)) {
+    if (Array.isArray(chain) && chain.every(name => typeof name === 'string')) {
+      declared[key] = [...chain];
+    }
+  }
+  return declared;
+}
 
 export type AdminRouteState = {
   [key: string]: unknown;
@@ -25,10 +42,12 @@ export function readPersistedAdminRoutes<T = unknown>(
   }
   const moduleName =
     typeof record.moduleName === 'string' ? record.moduleName : undefined;
+  const declared = readDeclaredChains(record.declared);
   return {
     routes: record.routes as T[],
     url: record.url,
     moduleName,
+    ...(declared ? { declared } : {}),
   };
 }
 
@@ -108,6 +127,7 @@ export function upsertAdminRoute<T>(
     routes: entry.routes,
     url: entry.url,
     moduleName: entry.moduleName,
+    ...(entry.declared ? { declared: entry.declared } : {}),
   };
   if (index === -1) existing.push(stored);
   else existing[index] = stored;
@@ -158,7 +178,9 @@ export function isAdminRouteStored<T>(
   return (
     !!stored &&
     (entry.moduleName === undefined || stored.moduleName === entry.moduleName) &&
-    sameAdminRoutes(stored.routes, entry.routes)
+    sameAdminRoutes(stored.routes, entry.routes) &&
+    // a different `declared` is a difference too; a replay of the same stays silent
+    (entry.declared === undefined || sameAdminRoutes(stored.declared, entry.declared))
   );
 }
 
