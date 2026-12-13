@@ -35,11 +35,15 @@ import type {
 import { isEqual, isNil } from 'lodash-es';
 import ObjectHash from 'object-hash';
 import { DATABASE_SYSTEM_SCHEMA_NAME_SET } from '../models/systemSchemas.js';
-import { isStaleSchemaSync, shouldPublishSchema } from '../utils/schemaPublishing.js';
+import {
+  isStaleSchemaSync,
+  reconcilePeerSchema,
+  shouldPublishSchema,
+} from '../utils/schemaPublishing.js';
+import { mayStoreOverDeclaredSchema } from '../utils/schemaOwnership.js';
 import { KeyedMutex } from '../utils/keyedMutex.js';
 import { isUniqueViolationError } from '../utils/concurrentDdl.js';
 import { AuthorizationDefinitionSync } from '../utils/authorizationDefinitionSync.js';
-import { migratingComms } from '../permissions/index.js';
 import { errors } from '../errors.js';
 
 // a create or delete queued behind another for one schema name this long is worth a line
@@ -64,6 +68,9 @@ export abstract class DatabaseAdapter<T extends Schema> {
   };
   private legacyDeployment = false; // unprefixed declared schema collection
   private readonly _systemSchemas: Set<string> = new Set();
+  // schemas whose row had to be written again because a peer deleted it mid-save
+  private _resurrectedSchemas?: Set<string>;
+  private declaredLookupWarned = false;
   private viewAccessTimestamps: Map<string, number> = new Map();
   // A model is compiled at one point and only recorded in registeredSchemas after several
   // awaits, so two concurrent calls for one name would both compile it (mongoose throws
@@ -82,6 +89,10 @@ export abstract class DatabaseAdapter<T extends Schema> {
       isNaN(this.maxConnTimeoutMs) || this.maxConnTimeoutMs < 0
         ? 5000
         : this.maxConnTimeoutMs;
+  }
+
+  private get resurrected(): Set<string> {
+    return (this._resurrectedSchemas ??= new Set());
   }
 
   get systemSchemas() {
@@ -169,14 +180,27 @@ export abstract class DatabaseAdapter<T extends Schema> {
    * whatever local work was queued before it.
    */
   applyPeerSchema(schema: ConduitSchema): Promise<Schema | undefined> {
+    // set by a peer that had to re-create the row of a schema deleted under it
+    const resync = (schema as { resync?: unknown }).resync === true;
+    delete (schema as { resync?: unknown }).resync;
     return this.runSchemaExclusive(schema.name, async () => {
-      if (isStaleSchemaSync('create', await this.isSchemaDeclared(schema.name))) {
+      // one read serves both the staleness check and the version to compile
+      const row = await this.declaredSchemaLookup(schema.name);
+      if (isStaleSchemaSync('create', row === undefined ? undefined : !!row)) {
         ConduitGrpcSdk.Logger.warn(
           `Ignoring creation of ${schema.name} announced by another instance: it was deleted since`,
         );
         return undefined;
       }
-      return this.createSchemaLocked(schema, false, false, true, true);
+      const created = await this.createSchemaLocked(
+        reconcilePeerSchema(schema, row),
+        false,
+        false,
+        true,
+        true,
+      );
+      if (resync) await this.ensureSchemaStorage(schema.name, true);
+      return created;
     });
   }
 
@@ -187,6 +211,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
     instanceSync: boolean,
     publish: boolean,
   ): Promise<Schema> {
+    this.resurrected.delete(schema.name);
     this.models = this.models || {};
     this.assignFields(schema);
     await this.updateCollectionName(schema, imported);
@@ -479,19 +504,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
       { name: schema.name },
       { readPreference: 'primary' },
     );
-    if (model && model.parentSchema) return false;
-    if (model && model.ownerModule === schema.ownerModule) {
-      return true;
-    } else if (model && migratingComms(model.ownerModule, schema.ownerModule)) {
-      // Legacy (<= 0.16) email/sms/push-notifications schema being claimed by
-      // communications. The coms migration normally reassigns these on database
-      // startup, but it is skipped on replicas (e.g. during rolling upgrades), so
-      // allow the takeover here; storing the schema updates its ownerModule.
-      return true;
-    } else if (model) {
-      return false;
-    }
-    return true;
+    return mayStoreOverDeclaredSchema(model, schema.ownerModule);
   }
 
   async compareAndStoreMigratedSchema(schema: ConduitSchema) {
@@ -724,6 +737,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
       JSON.stringify({
         ...schema,
         fieldHash: this.models[schema.name].fieldHash,
+        // peers must make sure the storage is there, see saveSchemaToDatabase
+        ...(this.resurrected.delete(schema.name) ? { resync: true } : {}),
       }),
     );
   }
@@ -743,6 +758,16 @@ export abstract class DatabaseAdapter<T extends Schema> {
       }),
     );
   }
+
+  /**
+   * Makes sure the table/collection (and the indexes the adapter creates with it) of a
+   * registered schema exists, without touching `_DeclaredSchema`. Idempotent.
+   * `withIndexes: false` is for callers that create the declared indexes themselves next.
+   */
+  protected abstract ensureSchemaStorage(
+    schemaName: string,
+    withIndexes: boolean,
+  ): Promise<void>;
 
   protected abstract connect(): void;
 
@@ -816,6 +841,11 @@ export abstract class DatabaseAdapter<T extends Schema> {
         collectionName: schema.collectionName,
       };
       if (model) {
+        // The ownership check ran before the row necessarily existed; a peer may have
+        // stored it since (lost create race), so it applies to what is there now.
+        if (!mayStoreOverDeclaredSchema(model, schema.ownerModule)) {
+          throw new ModuleError(errors.SCHEMA_NOT_OWNED);
+        }
         schema.modelOptions.indexes = keepDeclaredIndexExtras(
           schema.modelOptions.indexes ?? [],
           model.modelOptions?.indexes,
@@ -838,7 +868,12 @@ export abstract class DatabaseAdapter<T extends Schema> {
         ConduitGrpcSdk.Logger.warn(
           `Schema ${schema.name} was deleted by another instance while it was being updated, storing it again`,
         );
+        await this.resurrect(schema.name);
         continue;
+      }
+      if (attempt === 1 && this.registeredSchemas?.has(schema.name)) {
+        // known here, declared nowhere: deleted between our table sync and this read
+        await this.resurrect(schema.name);
       }
       try {
         await declared.create(fields);
@@ -862,12 +897,61 @@ export abstract class DatabaseAdapter<T extends Schema> {
   }
 
   /**
+   * A concurrent delete with data drops the table before it removes the row, and it
+   * made this registration's earlier table sync void. The row is the truth and a
+   * registration that is still going wins over the delete, so the storage is made again
+   * before the row is, and peers (which may have applied that delete) are told to check
+   * theirs when the schema is published.
+   */
+  private async resurrect(schemaName: string) {
+    await this.ensureSchemaStorage(schemaName, false);
+    this.resurrected.add(schemaName);
+  }
+
+  /**
    * Whether a schema is declared in the database, the truth every replica shares;
-   * `undefined` while `_DeclaredSchema` itself is not registered yet.
+   * `undefined` while `_DeclaredSchema` itself is not registered yet or cannot be read.
    */
   async isSchemaDeclared(schemaName: string): Promise<boolean | undefined> {
+    const row = await this.declaredSchemaLookup(schemaName);
+    return row === undefined ? undefined : !!row;
+  }
+
+  /**
+   * The `_DeclaredSchema` row (`null`: none) for deciding whether a message of a peer is
+   * stale. A failed or slow read answers `undefined` ("unknown": the message is applied
+   * as before) instead of throwing, which would drop an instance sync nothing repairs
+   * later, and it is bounded so that it does not hold the per-name lock for the whole
+   * database timeout.
+   */
+  private async declaredSchemaLookup(
+    schemaName: string,
+  ): Promise<Record<string, any> | null | undefined> {
     if (!this.models?.['_DeclaredSchema']) return undefined;
-    return !!(await this.declaredSchemaRow(schemaName));
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const read = this.declaredSchemaRow(schemaName);
+      const limit = this.maxConnTimeoutMs;
+      if (!(limit > 0)) return (await read) ?? null;
+      read.catch(() => undefined); // the loser of the race must not become unhandled
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out after ${limit}ms`)), limit);
+        timer.unref();
+      });
+      const row = await Promise.race([read, timeout]);
+      this.declaredLookupWarned = false;
+      return row ?? null;
+    } catch (e) {
+      if (!this.declaredLookupWarned) {
+        this.declaredLookupWarned = true;
+        ConduitGrpcSdk.Logger.warn(
+          `Could not look up the declared schema ${schemaName} (${(e as Error).message}); applying the change announced by another instance as is`,
+        );
+      }
+      return undefined;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async declaredSchemaRow(schemaName: string) {

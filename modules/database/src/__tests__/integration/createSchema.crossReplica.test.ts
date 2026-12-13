@@ -207,4 +207,73 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
     console.log(`[xr ${dbType}] create-vs-delete outcomes`, outcomes);
     expect(diverged).toEqual([]);
   }, 600_000);
+  // The table/collection exists in the shared database and the model answers a query.
+  async function storageProblems(adapter: AnyAdapter, name: string): Promise<string[]> {
+    const problems: string[] = [];
+    const model = adapter.models[name];
+    if (!model) return ['no model'];
+    if (dbType === 'mongodb') {
+      const coll = (model as any).model.collection;
+      const found = await (adapter as any).mongoose.connection.db
+        .listCollections({ name: coll.collectionName })
+        .toArray();
+      if (found.length === 0) problems.push('collection missing');
+    } else {
+      const table = (model as any).model.getTableName();
+      const exists = await (adapter as any).sequelize
+        .getQueryInterface()
+        .tableExists(table);
+      if (!exists) problems.push('table missing');
+    }
+    try {
+      await model.findOne(JSON.stringify({}));
+    } catch (e) {
+      problems.push(`query failed: ${String((e as Error).message).slice(0, 60)}`);
+    }
+    return problems;
+  }
+
+  it('create on one replica racing delete WITH data on the other: a declared schema has its storage on both', async () => {
+    const runs = Number(process.env.XR_RACE_RUNS ?? 100);
+    const outcomes: Record<string, number> = {};
+    const bad: string[] = [];
+    const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
+    for (let i = 0; i < runs; i++) {
+      const name = `${tag}DelData${i}`;
+      await a.createSchemaFromAdapter(schemaOf(name), false, true);
+      await Promise.allSettled(bus.pending.splice(0));
+      const skew = Math.floor(Math.random() * 40) - 20;
+      const res = await Promise.allSettled([
+        pause(Math.max(0, skew)).then(() =>
+          a.createSchemaFromAdapter(schemaOf(name, ['c']), false, true),
+        ),
+        pause(Math.max(0, -skew)).then(() => b.deleteSchema(name, true, 'xr')),
+      ]);
+      for (let k = 0; k < 3; k++) await Promise.allSettled(bus.pending.splice(0));
+      const row = !!(await a
+        .getSchemaModel('_DeclaredSchema')
+        .model.findOne(JSON.stringify({ name })));
+      const problems: string[] = [];
+      if (row) {
+        for (const [label, adapter] of [
+          ['A', a],
+          ['B', b],
+        ] as const) {
+          for (const p of await storageProblems(adapter, name)) {
+            problems.push(`${label}: ${p}`);
+          }
+        }
+      } else if (a.models[name] || b.models[name]) {
+        problems.push('row gone but model kept');
+      }
+      const key = `${res.map(r => (r.status === 'rejected' ? `rej(${reason(r)})` : 'ok')).join('/')} row=${row}${problems.length ? ` PROBLEM ${problems.join(', ')}` : ''}`;
+      outcomes[key] = (outcomes[key] ?? 0) + 1;
+      if (problems.length) bad.push(key);
+    }
+    console.log(
+      `[xr ${dbType}] create-vs-delete(deleteData) runs=${runs} problems=${bad.length}`,
+      outcomes,
+    );
+    expect(bad).toEqual([]);
+  }, 600_000);
 });

@@ -775,6 +775,18 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     return options;
   }
 
+  protected async ensureSchemaStorage(
+    schemaName: string,
+    withIndexes: boolean,
+  ): Promise<void> {
+    const model = this.models[schemaName];
+    if (!model || model.isView) return;
+    await model.model.createCollection().catch((e: { codeName?: string }) => {
+      if (e?.codeName !== 'NamespaceExists') throw e; // a peer created it first
+    });
+    if (withIndexes) await this.createMongooseFieldIndexes(schemaName);
+  }
+
   async createIndexes(
     schemaName: string,
     indexes: readonly ModelOptionsIndexes[],

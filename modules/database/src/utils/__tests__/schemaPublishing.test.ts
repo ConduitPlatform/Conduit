@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import {
   isStaleSchemaSync,
+  reconcilePeerSchema,
   shouldApplyIncomingSchema,
   shouldPublishSchema,
 } from '../schemaPublishing.js';
@@ -42,5 +43,30 @@ describe('isStaleSchemaSync', () => {
   it('applies the message when the state could not be looked up', () => {
     expect(isStaleSchemaSync('create', undefined)).toBe(false);
     expect(isStaleSchemaSync('delete', undefined)).toBe(false);
+  });
+});
+
+describe('reconcilePeerSchema', () => {
+  const message = { name: 'T', fields: { a: 1 }, ownerModule: 'm' };
+  it('keeps the message when the row matches or is absent', () => {
+    expect(reconcilePeerSchema(message, null)).toBe(message);
+    expect(reconcilePeerSchema(message, undefined)).toBe(message);
+    expect(reconcilePeerSchema(message, { fields: { a: 1 } })).toBe(message);
+  });
+  it('compiles the stored definition when a newer version is stored', () => {
+    const out = reconcilePeerSchema(message, {
+      fields: { a: 1, b: 2 },
+      compiledFields: { a: 1, b: 2 },
+      modelOptions: { x: 1 },
+      ownerModule: 'm',
+      extensions: null,
+    });
+    expect(out).toEqual({
+      name: 'T',
+      fields: { a: 1, b: 2 },
+      compiledFields: { a: 1, b: 2 },
+      modelOptions: { x: 1 },
+      ownerModule: 'm',
+    });
   });
 });

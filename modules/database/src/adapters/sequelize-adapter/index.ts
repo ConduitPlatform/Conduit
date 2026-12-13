@@ -323,6 +323,12 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     });
   }
 
+  protected async ensureSchemaStorage(schemaName: string): Promise<void> {
+    const model = this.models[schemaName];
+    if (!model || model.originalSchema.modelOptions.conduit?.noSync) return;
+    await this.ddlRetrying(schemaName, () => model.sync());
+  }
+
   getCollectionName(schema: ConduitSchema) {
     return schema.collectionName && schema.collectionName !== ''
       ? schema.collectionName
