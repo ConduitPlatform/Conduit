@@ -348,7 +348,7 @@ describe('record replay: re-registration and refresh', () => {
     );
   });
 
-  it('without records it behaves as before', () => {
+  it('without records, a removed row is reverted and a new row applied', () => {
     assert.deepEqual(reappliedChain(['a', 'm'], [row('m', 1)], [], undefined), ['a']);
     assert.deepEqual(reappliedChain(['a'], [], [row('m', 0)], undefined), ['m', 'a']);
   });
@@ -379,7 +379,7 @@ describe('detecting a changed record', () => {
     );
   });
 
-  it('compares records', () => {
+  it('treats two absent records as equal and one absent as different', () => {
     assert.equal(sameStoredChain(undefined, undefined), true);
     assert.equal(sameStoredChain(chainOf([], [], []), undefined), false);
   });

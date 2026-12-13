@@ -132,7 +132,7 @@ function patchOn(
   return plan;
 }
 
-describe('reviewer case A: own removal of a name the module declares', () => {
+describe('removing its own injection of a name the module declares', () => {
   const owners = { authMiddleware: AUTHN, x: 'other:5000' };
   const setup = () => {
     const db = new Db();
@@ -225,7 +225,7 @@ describe('reviewer case A: own removal of a name the module declares', () => {
     assert.deepEqual(normalizeDeclared({ 'GET /p': ['a'], bad: [1] }), {
       'GET /p': ['a'],
     });
-    // without it the row hides the module's declaration: the old own-removal decision
+    // without the registered chain the row hides the module's declaration
     const plan = patchOn(db, replica, undefined, ['x'], ROUTER, owners);
     // it cannot tell whether the module declares authMiddleware: only the row goes
     assert.deepEqual(plan.removed, []);
@@ -250,7 +250,7 @@ describe('reviewer case A: own removal of a name the module declares', () => {
     const row = replica.rows;
     const chain = reappliedChain(replica.served, row, [], () => true, {}, base);
     assert.equal(chain, null);
-    // without the registered chain the row's name is read as injected (the old behaviour)
+    // without the registered chain the row's name is read as injected
     assert.deepEqual(
       reappliedChain(replica.served, row, [], () => true, {}),
       ['x'],
@@ -258,7 +258,7 @@ describe('reviewer case A: own removal of a name the module declares', () => {
   });
 });
 
-describe('reviewer case B: a re-injected name the module stopped declaring', () => {
+describe('a re-injected name the module stopped declaring', () => {
   it('survives a registration replay', () => {
     const owners = { authMiddleware: AUTHN, x: 'other:5000' };
     const db = new Db();
@@ -308,7 +308,7 @@ describe('reviewer case B: a re-injected name the module stopped declaring', () 
   });
 });
 
-describe('reviewer case C: lost update from a stale copy', () => {
+describe('a stale copy of the stored data', () => {
   it('a stale replica cannot write back a removal another replica reverted', () => {
     const owners = { authMiddleware: AUTHN, x: 'other:5000', y: ROUTER };
     const db = new Db();
@@ -377,7 +377,7 @@ describe('reviewer case C: lost update from a stale copy', () => {
   });
 });
 
-describe('reviewer case D: the record as actually stored', () => {
+describe('the record as stored', () => {
   it('forgets a removed name the module no longer declares, with the stored record', () => {
     const first = patchedRoute({
       path: P,
@@ -430,8 +430,8 @@ describe('a stale served chain', () => {
   const owners = { authMiddleware: AUTHN, x: 'other:5000', y: ROUTER };
 
   it('is not what a patch is measured against when the declared chain is known', () => {
-    // reviewer stale.ts: declared [authMiddleware, x], nothing stored, this replica
-    // recovered [x] from a stale state entry
+    // declared [authMiddleware, x], nothing stored; this replica recovered [x] from a
+    // stale state entry
     const db = new Db();
     const base = ['authMiddleware', 'x'];
     const stale: Replica = { served: ['x'], rows: [], record: undefined };
@@ -950,7 +950,7 @@ describe('patchWrites', () => {
   });
 
   it('writes the new order first when rows are inserted before existing ones', () => {
-    // reviewer prefix2: [authMiddleware, rbac(row), x], y injected at the front
+    // [authMiddleware, rbac(row), x], y injected at the front
     const base = ['authMiddleware', 'x'];
     const rows = [{ _id: 'r0', middleware: 'rbac', position: 1 }];
     const old = effectiveChain(base, rows, undefined);

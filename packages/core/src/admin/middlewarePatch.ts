@@ -300,10 +300,6 @@ export function reappliedChain(
       )
       .map(row => row.middleware),
   );
-  // removed base middlewares are not in the current chain: they come back from the
-  // previous record, so that a reverted removal restores them where they were
-  // a middleware the module declares itself is not what a row put there: with the
-  // registered chain known, a deleted row never takes it off the route
   // The current chain may already hold the next rows' middlewares (it came over the bus
   // from the sender): they are no more base than the previous rows' are.
   const usable = (next ?? []).filter(
@@ -703,11 +699,11 @@ export function planMiddlewarePatch(args: {
     caller,
   );
   const removed = [...removedOthers, ...split.own];
-  // The names kept, and those the caller may take off, for want of knowing are the
-  // record's base from here on: a removal the module's declaration would undo on its next
-  // registration is recorded as one (harmless when the module does not declare the name).
-  // and so are the names an earlier record removed, which this replica cannot check
-  // against the module's chain: they stay removed until a replica that can prunes them
+  // Without the registered chain, the kept names and those the caller may take off go
+  // into the record's base: a removal the module's next registration would undo is
+  // recorded as one (harmless when the module does not declare the name). So do the
+  // names an earlier record removed: they stay removed until a replica that sees the
+  // registered chain prunes them.
   const patchBase = unknownBase
     ? unique([
         ...base,
@@ -1179,7 +1175,7 @@ export class AnnounceLimiter {
     this.interval = intervalMs;
   }
 
-  /** @returns true when the announcement is to be made now */
+  /** Returns true when the announcement is to be made now. */
   request(now: number): boolean {
     this.wanted = true;
     return this.flush(now);

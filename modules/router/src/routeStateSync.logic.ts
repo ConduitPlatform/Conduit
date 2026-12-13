@@ -66,15 +66,13 @@ export function addMissingRoutes(
   let high = stateHighWater(state);
   for (const url of added) {
     const declared = declaredOf?.(url);
+    const seen = floorOf?.(url);
     const result = upsertGenerated(
       entries,
       { url, routes: [...held[url]], ...(declared ? { declared } : {}) },
       () => false,
       {
-        floor: Math.max(
-          high,
-          typeof floorOf?.(url) === 'number' ? (floorOf!(url) as number) : 0,
-        ),
+        floor: Math.max(high, typeof seen === 'number' ? seen : 0),
       },
     );
     entries = result.entries;

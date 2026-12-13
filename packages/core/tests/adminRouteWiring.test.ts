@@ -755,7 +755,7 @@ function assertIdle(net: Net, where: string, cycles = 10) {
 }
 
 describe('route registration wiring', () => {
-  it('S1: a module release registered on a router of the previous release is served by the new one, and not undone in the state', () => {
+  it('a module release registered on a router of the previous release is served by the new one, and not undone in the state', () => {
     const net = new Net();
     const old = new Replica('old', net, () => true, true);
     const fresh = new Replica('new', net);
@@ -769,11 +769,11 @@ describe('route registration wiring', () => {
     assert.deepEqual(fresh.served('m'), [['authMiddleware', 'x']]);
     assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
     assert.equal(net.writes['new'] ?? 0, before, 'the new router writes nothing');
-    assertConverged(net, 'S1');
-    assertIdle(net, 'S1');
+    assertConverged(net, 'previous-release router');
+    assertIdle(net, 'previous-release router');
   });
 
-  it('S1b: the same when the bus message to the new router is lost', () => {
+  it('a release registered on a previous-release router is kept when the bus message to the new router is lost', () => {
     const net = new Net();
     const old = new Replica('old', net, () => true, true);
     const fresh = new Replica('new', net);
@@ -786,11 +786,11 @@ describe('route registration wiring', () => {
     // the entry says something else than the declared chain the replica holds: taken
     assert.deepEqual(fresh.served('m'), [['authMiddleware', 'x']]);
     assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
-    assertConverged(net, 'S1b');
-    assertIdle(net, 'S1b');
+    assertConverged(net, 'previous-release router, lost message');
+    assertIdle(net, 'previous-release router, lost message');
   });
 
-  it('S1c: a release that removes a middleware, registered on an old router, is not undone', () => {
+  it('a release that removes a middleware, registered on an old router, is not undone', () => {
     for (const lost of [false, true]) {
       const net = new Net();
       const old = new Replica('old', net, () => true, true);
@@ -804,12 +804,12 @@ describe('route registration wiring', () => {
       settle(net, 4);
       assert.deepEqual(fresh.served('m'), [['x']], `lost bus ${lost}`);
       assert.deepEqual(stateChain(net), ['x']);
-      assertConverged(net, 'S1c');
-      assertIdle(net, 'S1c');
+      assertConverged(net, 'release removes a middleware');
+      assertIdle(net, 'release removes a middleware');
     }
   });
 
-  it('S2: which registration is newer is the order they reached the state, whatever the delivery order', () => {
+  it('which registration is newer is the order they reached the state, whatever the delivery order', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -824,11 +824,11 @@ describe('route registration wiring', () => {
     assert.deepEqual(a.served('m'), [['authMiddleware', 'x']]);
     assert.deepEqual(b.served('m'), [['authMiddleware', 'x']]);
     assert.equal(maskedRoutes(net.state.routes[0].routes), maskedRoutes([R([])]));
-    assertConverged(net, 'S2');
-    assertIdle(net, 'S2');
+    assertConverged(net, 'registration order');
+    assertIdle(net, 'registration order');
   });
 
-  it('S2b: a restarted replica follows the state and the next release', () => {
+  it('a restarted replica follows the state and the next release', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -839,11 +839,11 @@ describe('route registration wiring', () => {
     settle(net, 3);
     for (const r of [a, b, c])
       assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
-    assertConverged(net, 'S2b');
-    assertIdle(net, 'S2b');
+    assertConverged(net, 'restarted replica');
+    assertIdle(net, 'restarted replica');
   });
 
-  it('S3: replicas that differ in what they registered write nothing while idle', () => {
+  it('replicas that differ in what they registered write nothing while idle', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net, m => m !== 'm2');
@@ -853,11 +853,11 @@ describe('route registration wiring', () => {
     assert.deepEqual(stateChain(net), ['m2', 'x']);
     assert.deepEqual(b.served('m'), [['x']]);
     assert.deepEqual(a.served('m'), [['m2', 'x']]);
-    assertConverged(net, 'S3');
-    assertIdle(net, 'S3');
+    assertConverged(net, 'replicas differ');
+    assertIdle(net, 'replicas differ');
   });
 
-  it('S3b: registered through a replica without the middleware, the state chain is the same one', () => {
+  it('registered through a replica without the middleware, the state chain is the same one', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net, m => m !== 'm2');
@@ -868,11 +868,11 @@ describe('route registration wiring', () => {
     assert.deepEqual(a.served('m'), [['m2', 'x']]);
     assert.deepEqual(b.served('m'), [['x']]);
     assert.deepEqual(stateChain(net), ['m2', 'x']);
-    assertConverged(net, 'S3b');
-    assertIdle(net, 'S3b');
+    assertConverged(net, 'replica without the middleware');
+    assertIdle(net, 'replica without the middleware');
   });
 
-  it('S4: a replica that cannot read the stored rows writes no chain from its old copy', () => {
+  it('a replica that cannot read the stored rows writes no chain from its old copy', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -889,7 +889,7 @@ describe('route registration wiring', () => {
     assert.equal(net.writes['b'] ?? 0, before, 'b writes nothing');
     assert.deepEqual(stateChain(net), ['m2', 'x']);
     assert.equal(net.total() - (net.writes['a'] ?? 0), net.writes['b'] ?? 0);
-    assertIdle(net, 'S4');
+    assertIdle(net, 'stale stored rows');
     b.cannotRefresh = false;
     settle(net, 3);
     assert.deepEqual(b.served('m'), [['m2', 'x']]);
@@ -910,8 +910,8 @@ describe('route registration wiring', () => {
     for (const r of [a, b, c])
       assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
     assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
-    assertConverged(net, 'flush');
-    assertIdle(net, 'flush');
+    assertConverged(net, 'flushall, release first');
+    assertIdle(net, 'flushall, release first');
   });
 
   it('FLUSHALL with anti-entropy first: one replica restores, the others take it, the release then wins', () => {
@@ -927,8 +927,8 @@ describe('route registration wiring', () => {
     settle(net, 3);
     assert.deepEqual(a.served('m'), [['authMiddleware', 'x']]);
     assert.deepEqual(b.served('m'), [['authMiddleware', 'x']]);
-    assertConverged(net, 'flush2');
-    assertIdle(net, 'flush2');
+    assertConverged(net, 'flushall, anti-entropy first');
+    assertIdle(net, 'flushall, anti-entropy first');
   });
 
   it('FLUSHALL, then the same content registers again: nothing churns', () => {
@@ -941,8 +941,8 @@ describe('route registration wiring', () => {
     net.flushall();
     a.grpcRegister('m', [R(['y', 'x'])]);
     settle(net, 3);
-    assertConverged(net, 'flush3');
-    assertIdle(net, 'flush3');
+    assertConverged(net, 'flushall, same content');
+    assertIdle(net, 'flushall, same content');
   });
 
   it('a state that went back to a snapshot does not hide the newest registration', () => {
@@ -1133,7 +1133,7 @@ describe('route registration wiring', () => {
 });
 
 describe('route registration wiring, the state is not trusted to be newer', () => {
-  it('B1/s1: a failover that loses the last write is written back, not taken, and the modules are asked', () => {
+  it('a failover that loses the last write is written back, not taken, and the modules are asked', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1150,12 +1150,12 @@ describe('route registration wiring, the state is not trusted to be newer', () =
       assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
     assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
     assert.ok(net.announces > announced, 'the modules were asked to register again');
-    assertConverged(net, 's1');
-    assertCurrent(net, 's1');
-    assertIdle(net, 's1');
+    assertConverged(net, 'failover');
+    assertCurrent(net, 'failover');
+    assertIdle(net, 'failover');
   });
 
-  it('B1: the release is written back once, by a compare-and-swap, whoever cycles first', () => {
+  it('the release is written back once, by a compare-and-swap, whoever cycles first', () => {
     const net = new Net();
     const reps = ['a', 'b', 'c'].map(name => new Replica(name, net));
     reps[0].grpcRegister('m', [R(['x'])]);
@@ -1171,7 +1171,7 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     assertIdle(net, 'cas');
   });
 
-  it('B1: a state that lost its first write is restored too', () => {
+  it('a state that lost its first write is restored too', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1185,7 +1185,7 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     assertIdle(net, 'first');
   });
 
-  it("S2/s2: two replicas pending for one url settle on the module's current release", () => {
+  it("two replicas pending for one url settle on the module's current release", () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1205,12 +1205,12 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     assert.deepEqual(a.served('m'), [stateChain(net)]);
     assert.deepEqual(b.served('m'), [stateChain(net)]);
     assert.deepEqual(stateChain(net), ['v2', 'x'], "the module's current release");
-    assertConverged(net, 's2');
-    assertCurrent(net, 's2');
-    assertIdle(net, 's2');
+    assertConverged(net, 'two pending registrations');
+    assertCurrent(net, 'two pending registrations');
+    assertIdle(net, 'two pending registrations');
   });
 
-  it('B2/s3: a bus message moves the token a pending registration is compared against', () => {
+  it('a bus message moves the token a pending registration is compared against', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1227,11 +1227,11 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     for (const r of [a, b])
       assert.deepEqual(r.served('m'), [['authMiddleware', 'y', 'x']], r.name);
     assert.deepEqual(stateChain(net), ['authMiddleware', 'y', 'x']);
-    assertCurrent(net, 's3');
-    assertIdle(net, 's3');
+    assertCurrent(net, 'bus message moves token');
+    assertIdle(net, 'bus message moves token');
   });
 
-  it('B2/s4: a refused retry does not move the token it is compared against', () => {
+  it('a refused retry does not move the token it is compared against', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1255,11 +1255,11 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     for (const r of [a, b])
       assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
     assert.deepEqual(stateChain(net), ['authMiddleware', 'x']);
-    assertCurrent(net, 's4');
-    assertIdle(net, 's4');
+    assertCurrent(net, 'refused retry');
+    assertIdle(net, 'refused retry');
   });
 
-  it('B2: a pending registration taken over by a bus message is dropped without asking the modules', () => {
+  it('a pending registration taken over by a bus message is dropped without asking the modules', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1276,7 +1276,7 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     assertIdle(net, 'bus take');
   });
 
-  it('S3/s5: a module that moved to another address leaves no routes under the old one', () => {
+  it('a module that moved to another address leaves no routes under the old one', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1293,12 +1293,12 @@ describe('route registration wiring, the state is not trusted to be newer', () =
       assert.equal(r.routes['u1'], undefined, `${r.name} dropped the old address`);
       assert.deepEqual(r.served('u2'), [['x']]);
     }
-    assertConverged(net, 's5');
-    assertCurrent(net, 's5');
-    assertIdle(net, 's5');
+    assertConverged(net, 'moved module');
+    assertCurrent(net, 'moved module');
+    assertIdle(net, 'moved module');
   });
 
-  it('S3: a module that moved and changed its release keeps the release', () => {
+  it('a module that moved and changed its release keeps the release', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1308,12 +1308,12 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     net.modules = { u2: net.modules['u2'] };
     settle(net, 6);
     for (const r of [a, b]) assert.deepEqual(r.served('u2'), [['authMiddleware', 'x']]);
-    assertConverged(net, 's5b');
-    assertCurrent(net, 's5b');
-    assertIdle(net, 's5b');
+    assertConverged(net, 'moved module, new release');
+    assertCurrent(net, 'moved module, new release');
+    assertIdle(net, 'moved module, new release');
   });
 
-  it('S1/s6: a registration that lands while the sync awaits is not undone by the state it read', () => {
+  it('a registration that lands while the sync awaits is not undone by the state it read', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1325,11 +1325,11 @@ describe('route registration wiring, the state is not trusted to be newer', () =
     settle(net, 3);
     for (const r of [a, b])
       assert.deepEqual(r.served('m'), [['authMiddleware', 'x']], r.name);
-    assertCurrent(net, 's6');
-    assertIdle(net, 's6');
+    assertCurrent(net, 'registration during sync');
+    assertIdle(net, 'registration during sync');
   });
 
-  it('S4: entries missing from the state ask the modules, once per interval, not every cycle', () => {
+  it('entries missing from the state ask the modules, once per interval, not every cycle', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1350,7 +1350,7 @@ describe('route registration wiring, announcements are rare', () => {
   const v1 = () => [R(['x'])];
   const v2 = () => [R(['x']), R(['auth'], '/new')];
 
-  it('r11/s1: two releases of a module alive at once cause no announcement, whichever router each uses', () => {
+  it('two releases of a module alive at once cause no announcement, whichever router each uses', () => {
     for (const routers of [1, 2, 3]) {
       for (let seed = 0; seed < 20; seed++) {
         const net = new Net();
@@ -1364,13 +1364,13 @@ describe('route registration wiring, announcements are rare', () => {
         rs[seed % routers].grpcRegister('m', v1(), false);
         settle(net, 6);
         assert.equal(net.announces, 0, `${routers} routers, seed ${seed}`);
-        assertConverged(net, 's1');
-        assertIdle(net, 's1');
+        assertConverged(net, 'two releases alive');
+        assertIdle(net, 'two releases alive');
       }
     }
   });
 
-  it('r11/s5: only a router start, a rollback and entries lost from the state announce', () => {
+  it('only a router start, a rollback and entries lost from the state announce', () => {
     const count = (name: string, change: (net: Net, rs: Replica[]) => void) => {
       const net = new Net();
       const rs = ['a', 'b', 'c'].map(n => new Replica(n, net));
@@ -1412,7 +1412,7 @@ describe('route registration wiring, announcements are rare', () => {
     );
   });
 
-  it('r11/s2: two modules that register one action and path both keep it, and nothing churns', () => {
+  it('two modules that register one action and path both keep it, and nothing churns', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1434,7 +1434,7 @@ describe('route registration wiring, announcements are rare', () => {
     assertCurrent(net, 'shared');
   });
 
-  it('r11/s2b: the modules replay unchanged after a router start: no write, no announcement', () => {
+  it('the modules replay unchanged after a router start: no write, no announcement', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
@@ -1454,7 +1454,7 @@ describe('route registration wiring, announcements are rare', () => {
     assert.equal(JSON.stringify(net.state), state, 'the state is unchanged');
   });
 
-  it("r11/s3: a numbering that the state lost is not mistaken for the module's newest registration", () => {
+  it("a numbering that the state lost is not mistaken for the module's newest registration", () => {
     for (const answers of [true, false]) {
       const net = new Net();
       net.answers = answers;
@@ -1474,11 +1474,11 @@ describe('route registration wiring, announcements are rare', () => {
       for (const r of [a, b])
         assert.deepEqual(r.served('m'), [['auth', 'z']], `${r.name} answers ${answers}`);
       assert.deepEqual(stateChain(net), ['auth', 'z']);
-      assertIdle(net, 's3');
+      assertIdle(net, 'lost numbering');
     }
   });
 
-  it('r11/s4: an entry written by a router that does not number is taken, never overwritten', () => {
+  it('an entry written by a router that does not number is taken, never overwritten', () => {
     for (const answers of [true, false]) {
       const net = new Net();
       net.answers = answers;
