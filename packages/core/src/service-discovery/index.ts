@@ -216,6 +216,7 @@ export class ServiceDiscovery {
         );
         return;
       case 'reconcile':
+      case 'config-schema-updated': // the config manager's
       case 'ignore':
         return;
       default: {

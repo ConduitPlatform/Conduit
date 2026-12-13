@@ -192,6 +192,7 @@ export class ConfigStorage {
           return;
         case 'module-health':
         case 'serving-modules-update':
+        case 'config-schema-updated':
         case 'unknown':
         case 'invalid':
         case 'ignore':

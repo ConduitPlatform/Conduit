@@ -30,9 +30,14 @@ import type { GrpcHandler } from './utils/gatedHandlers.js';
 import { upsertModuleSchemaInState } from './utils/moduleState.js';
 import { createModelsInitializer } from './utils/createModelsInitializer.js';
 import { retryBounded } from './utils/retryBounded.js';
+import { normalizeConfigSchema, planConfigRouteSync } from './utils/configRouteSync.js';
+import { createSingleFlight } from './utils/singleFlight.js';
+import { withTimeout } from './utils/withTimeout.js';
+import { parseConfigBusMessage } from './configBus.js';
 
 const UPDATE_STATE_ATTEMPTS = 5;
 const UPDATE_STATE_RETRY_MS = 1000;
+const STATE_READ_TIMEOUT_MS = 5000;
 const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications', 'sms']);
 
 export default class ConfigManager {
@@ -48,6 +53,11 @@ export default class ConfigManager {
   private readonly schemaRepairs = new Set<string>();
   // modules whose config routes were registered with the admin module
   private readonly configRoutesRegistered = new Set<string>();
+  // what those routes were built from, in the shape the shared state stores it
+  private readonly registeredSchemas = new Map<string, unknown>();
+  private readonly syncRoutesFromRedis = createSingleFlight(() =>
+    this.readStateAndSyncConfigRoutes(),
+  );
   private readonly modelsInitializer = createModelsInitializer({
     register: () => this.registerModels(),
     sync: () => this._configStorage.onDatabaseAvailable(),
@@ -92,6 +102,8 @@ export default class ConfigManager {
       // patch of another core) never writes chains from it.
       const refreshed = adminModule.refreshStoredMiddlewareCopy();
       adminModule.syncRoutesFromState(state);
+      // config routes are registered by the core that handled `configure` only
+      this.syncConfigRoutes(state);
       adminModule.repairRoutesInState(state, refreshed);
     });
   }
@@ -185,6 +197,56 @@ export default class ConfigManager {
     this.serviceDiscovery.beginMonitors();
     this.serviceDiscovery.onStateSynced(state => this.repairStateSchemas(state));
     this._configStorage.beginConfigRepair();
+    // a peer core that handled `configure` announces the schema it stored
+    this.grpcSdk.bus!.subscribe(
+      'config',
+      (message: string) => {
+        if (this.stopped) return;
+        const parsed = parseConfigBusMessage(message);
+        if (parsed.kind !== 'config-schema-updated') return;
+        this.syncRoutesFromRedis().catch(e =>
+          ConduitGrpcSdk.Logger.warn(
+            `Config-manager: syncing config routes failed, the next state sync retries: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          ),
+        );
+      },
+      'config-manager',
+    );
+  }
+
+  /**
+   * Registers the config routes of every module whose schema the shared state knows and
+   * this core has not registered (or registered differently). Reads nothing, writes
+   * nothing and logs nothing when the core is up to date.
+   */
+  private syncConfigRoutes(state: unknown) {
+    if (!this.adminModule || this.stopped) return;
+    for (const { name, schema } of planConfigRouteSync(state, this.registeredSchemas)) {
+      try {
+        this.registerConfigRoutes(name, schema as convict.Config<unknown>);
+        ConduitGrpcSdk.Logger.info(`Config-manager: registered config routes of ${name}`);
+      } catch (e) {
+        // the next sync retries it
+        ConduitGrpcSdk.Logger.error(
+          `Config-manager: could not register config routes of ${name}: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
+      }
+    }
+  }
+
+  private async readStateAndSyncConfigRoutes() {
+    if (this.stopped) return;
+    const raw = await withTimeout(
+      'reading state',
+      async () => this.grpcSdk.state!.getState(),
+      STATE_READ_TIMEOUT_MS,
+    );
+    if (!raw || this.stopped) return;
+    this.syncConfigRoutes(JSON.parse(raw));
   }
 
   async recoverConfigRoutes() {
@@ -242,7 +304,8 @@ export default class ConfigManager {
 
   initConfigAdminRoutes() {
     this.registerAdminRoutes();
-    this.recoverConfigRoutes();
+    // Redis may be down now: the state sync registers them later
+    this.recoverConfigRoutes().catch(() => {});
   }
 
   initializeModels() {
@@ -383,7 +446,7 @@ export default class ConfigManager {
       this.configSchemas.set(moduleName, configSchema);
       if (reregister) {
         this.registerConfigRoutes(moduleName, configSchema);
-        this.updateState(moduleName, configSchema).catch(() => {});
+        this.updateState(moduleName, configSchema, false, true).catch(() => {});
       } else {
         // the state entry may still be missing (Redis lost it): put it back, only then
         this.updateState(moduleName, configSchema, true).catch(() => {});
@@ -475,6 +538,7 @@ export default class ConfigManager {
     if (this.adminModule) {
       this.adminModule.registerConfigRoutes(moduleName, configSchema);
       this.configRoutesRegistered.add(moduleName);
+      this.registeredSchemas.set(moduleName, normalizeConfigSchema(configSchema));
     }
   }
 
@@ -482,6 +546,7 @@ export default class ConfigManager {
     name: string,
     configSchema: convict.Config<any>,
     onlyIfMissing = false,
+    announce = false,
   ): Promise<void> {
     // The module's registration writes its own state entry without awaiting it, and with
     // several cores `configure` can reach one that has not seen the registration yet
@@ -511,6 +576,18 @@ export default class ConfigManager {
     )
       .then(() => {
         ConduitGrpcSdk.Logger.log(`Config-manager: Updated state for ${name}`);
+        // tells the other cores to register the config routes now (best effort: their
+        // state sync does it otherwise)
+        if (announce) {
+          try {
+            this.grpcSdk.bus!.publish(
+              'config',
+              JSON.stringify({ type: 'config-schema-updated', name }),
+            );
+          } catch {
+            // the state sync of the other cores covers it
+          }
+        }
       })
       .catch(e => {
         ConduitGrpcSdk.Logger.error(e);

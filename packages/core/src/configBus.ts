@@ -6,6 +6,7 @@ export type ConfigBusMessage =
   | { kind: 'reconcile'; state: ConfigReconcileState }
   | { kind: 'module-health'; name: string; url: string; status: number }
   | { kind: 'serving-modules-update'; name: string; url: string; status?: number }
+  | { kind: 'config-schema-updated'; name: string }
   | { kind: 'ignore' };
 
 /**
@@ -55,6 +56,13 @@ export function parseConfigBusMessage(message: string): ConfigBusMessage {
           status: record.status,
         }
       : { kind: 'serving-modules-update', name: record.name, url: record.url };
+  }
+  if (record.type === 'config-schema-updated') {
+    // older cores do not know it and ignore it: their periodic state sync catches up
+    if (typeof record.name !== 'string' || !record.name) {
+      return { kind: 'invalid', reason: 'config-schema-updated requires name' };
+    }
+    return { kind: 'config-schema-updated', name: record.name };
   }
   return { kind: 'ignore' };
 }

@@ -91,4 +91,17 @@ describe('config bus messages', () => {
     );
     assert.equal(parseConfigBusMessage(JSON.stringify({ type: 'other' })).kind, 'ignore');
   });
+
+  it('parses config-schema-updated and rejects one without a name', () => {
+    assert.deepEqual(
+      parseConfigBusMessage(
+        JSON.stringify({ type: 'config-schema-updated', name: 'storage' }),
+      ),
+      { kind: 'config-schema-updated', name: 'storage' },
+    );
+    assert.equal(
+      parseConfigBusMessage(JSON.stringify({ type: 'config-schema-updated' })).kind,
+      'invalid',
+    );
+  });
 });
