@@ -293,9 +293,9 @@ describe('RedisManager failover handling', () => {
 describe('connection defaults', () => {
   const sentinels = [{ host: '127.0.0.1', port: 1 }];
 
-  it('enables failoverDetector and keepAlive for Sentinel configs', () => {
+  it('sets keepAlive but not ioredis failoverDetector for Sentinel configs', () => {
     const o = withRedisConnectionDefaults({ sentinels, name: 'mymaster' });
-    assert.equal(o.failoverDetector, true);
+    assert.equal('failoverDetector' in o, false);
     assert.equal(o.keepAlive, DEFAULT_REDIS_KEEP_ALIVE_MS);
     assert.equal(o.commandTimeout, undefined);
   });
@@ -330,21 +330,21 @@ describe('connection defaults', () => {
     assert.deepEqual(input, { sentinels });
   });
 
-  it('RedisManager applies them to every client it creates, duplicates included', () => {
+  it('RedisManager applies them to every client it creates, duplicates included; an operator failoverDetector is kept', () => {
     const m = new RedisManager({ sentinels, name: 'mymaster', lazyConnect: true });
     const c = track(m.getClient({ keyPrefix: 'bus_' })) as Redis;
-    assert.equal(c.options.failoverDetector, true);
+    assert.equal(c.options.failoverDetector, false);
     assert.equal(c.options.keepAlive, DEFAULT_REDIS_KEEP_ALIVE_MS);
     assert.equal(c.options.maxRetriesPerRequest, null);
     const d = track(c.duplicate());
-    assert.equal(d.options.failoverDetector, true);
-    const off = new RedisManager({
+    assert.equal(d.options.keepAlive, DEFAULT_REDIS_KEEP_ALIVE_MS);
+    const on = new RedisManager({
       sentinels,
       name: 'm',
       lazyConnect: true,
-      failoverDetector: false,
+      failoverDetector: true,
     });
-    assert.equal((track(off.getClient()) as Redis).options.failoverDetector, false);
+    assert.equal((track(on.getClient()) as Redis).options.failoverDetector, true);
   });
 
   it('leaves cluster options untouched', () => {
@@ -355,5 +355,63 @@ describe('connection defaults', () => {
     const c = track(m.getClient()) as Cluster;
     assert.equal(c.options.redisOptions?.failoverDetector, undefined);
     assert.equal(c.options.redisOptions?.keepAlive, undefined);
+  });
+});
+
+describe('RedisManager failover watchdog wiring', () => {
+  const sentinels = [{ host: '127.0.0.1', port: 1 }];
+  const watchdogOf = (m: RedisManager) =>
+    (m as unknown as { watchdog?: { started: boolean; stop: () => void } }).watchdog;
+  const trackedOf = (m: RedisManager) =>
+    (m as unknown as { tracked: Set<Redis> }).tracked;
+
+  it('exists only for Sentinel configs with a name and an interval', () => {
+    const lazy = { lazyConnect: true };
+    assert.ok(
+      watchdogOf(
+        new RedisManager(
+          { sentinels, name: 'm', ...lazy },
+          { failoverCheckIntervalMs: 50 },
+        ),
+      ),
+    );
+    const none = [
+      new RedisManager({ host: 'h', ...lazy }, { failoverCheckIntervalMs: 50 }),
+      new RedisManager({ sentinels, name: 'm', ...lazy }, { failoverCheckIntervalMs: 0 }),
+      new RedisManager(
+        { sentinels: [], name: 'm', ...lazy },
+        { failoverCheckIntervalMs: 50 },
+      ),
+      new RedisManager({ sentinels, ...lazy }, { failoverCheckIntervalMs: 50 }),
+      new RedisManager(
+        { sentinels, name: 'm', role: 'slave', ...lazy },
+        { failoverCheckIntervalMs: 50 },
+      ),
+      new RedisManager(
+        { nodes: [{ host: 'h', port: 1 }], options: lazy },
+        { failoverCheckIntervalMs: 50 },
+      ),
+    ];
+    for (const m of none) assert.equal(watchdogOf(m), undefined);
+  });
+
+  it('tracks clients and their duplicates (nested too) until they end, and stops on shutdown', async () => {
+    const m = new RedisManager(
+      { sentinels, name: 'm', lazyConnect: true },
+      { failoverCheckIntervalMs: 60_000 },
+    );
+    const c = track(m.getClient()) as Redis;
+    const d = track(c.duplicate());
+    const dd = track(d.duplicate());
+    assert.deepEqual([...trackedOf(m)], [c, d, dd]);
+    assert.equal(watchdogOf(m)!.started, true);
+    d.disconnect();
+    await new Promise(r => setImmediate(r));
+    assert.equal(trackedOf(m).has(d), false);
+    m.beginShutdown();
+    assert.equal(watchdogOf(m)!.started, false);
+    const late = track(m.getClient());
+    assert.equal(trackedOf(m).has(late as Redis), false);
+    assert.equal(watchdogOf(m)!.started, false);
   });
 });

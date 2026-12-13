@@ -1,5 +1,6 @@
 import { Cluster, ClusterOptions, Redis, RedisOptions } from 'ioredis';
 import { getLogger } from './GrpcSdkContext.js';
+import { FailoverWatchdog, parseFailoverCheckInterval } from './failoverWatchdog.js';
 
 type RedisClusterDetails = {
   nodes: { host: string; port: number }[];
@@ -18,22 +19,85 @@ export const DEFAULT_REDIS_KEEP_ALIVE_MS = 10_000;
  * Connection defaults for standalone and Sentinel configs; any value present in the
  * config (including `false`/`0`) wins. Cluster configs must not go through this.
  *
- * - `failoverDetector` (Sentinel only): a master that freezes without closing its
- *   sockets (paused container, SIGSTOP, partition) is otherwise only left once a
- *   command times out; with it ioredis subscribes to `+switch-master` on the sentinels
- *   and drops the old master connection as soon as a failover is announced.
  * - `keepAlive`: lets the kernel notice a dead peer (host loss, partition). It does not
- *   help against a frozen process, whose kernel still acknowledges probes.
+ *   help against a frozen process, whose kernel still acknowledges probes; Sentinel
+ *   setups get the `FailoverWatchdog` for that. In ioredis any number, `0` included,
+ *   enables keep-alive (`0` with the OS default delay); only `false` disables it.
  *
- * There is deliberately no `commandTimeout` default: it would also fail blocking
- * commands (BullMQ workers' BZPOPMIN, XREAD BLOCK) and idle subscriber connections.
+ * `failoverDetector` is deliberately not defaulted (an operator may still pass it in
+ * `REDIS_CONFIG`): it reconnects on ANY `+switch-master`, whatever the master name, and
+ * its sentinel connections have no error listener.
+ * There is also no `commandTimeout` default: it would fail blocking commands (BullMQ
+ * workers' BZPOPMIN, XREAD BLOCK) and idle subscriber connections.
  */
 export function withRedisConnectionDefaults(options: RedisOptions): RedisOptions {
-  const isSentinel = Array.isArray(options.sentinels) && options.sentinels.length > 0;
   return {
     ...options,
     keepAlive: options.keepAlive ?? DEFAULT_REDIS_KEEP_ALIVE_MS,
-    ...(isSentinel ? { failoverDetector: options.failoverDetector ?? true } : {}),
+  };
+}
+
+/**
+ * Asks the sentinels for the master's address (`host:port`), through one connection that
+ * is reused while its sentinel answers (so two sentinels that disagree during a failover
+ * cannot make the answer flap) and replaced when it fails. Throws when no sentinel could
+ * answer. The connection has an error listener and never retries by itself.
+ */
+export function createSentinelMasterResolver(
+  options: RedisOptions,
+  timeoutMs = 2000,
+): { resolve: () => Promise<string>; close: () => void } {
+  const sentinels = options.sentinels ?? [];
+  let current = 0;
+  let client: Redis | undefined;
+  const drop = () => {
+    client?.disconnect();
+    client = undefined;
+  };
+  const open = (i: number) => {
+    if (client) return client;
+    const s = sentinels[i];
+    client = new Redis({
+      host: s.host,
+      port: s.port ?? 26379,
+      family: s.family ?? options.family,
+      username: options.sentinelUsername,
+      password: options.sentinelPassword,
+      tls: options.sentinelTLS,
+      retryStrategy: () => null,
+      enableReadyCheck: false,
+      connectTimeout: timeoutMs,
+      commandTimeout: timeoutMs,
+    });
+    client.on('error', () => {});
+    return client;
+  };
+  return {
+    async resolve() {
+      let lastError = 'no sentinel configured';
+      for (let k = 0; k < sentinels.length; k++) {
+        const i = (current + k) % sentinels.length;
+        // a connection to another sentinel than the one tried now is not reused
+        if (k > 0) drop();
+        try {
+          const reply = await open(i).call(
+            'SENTINEL',
+            'get-master-addr-by-name',
+            options.name as string,
+          );
+          if (Array.isArray(reply) && reply.length >= 2) {
+            current = i;
+            return `${reply[0]}:${reply[1]}`;
+          }
+          lastError = `sentinel ${sentinels[i].host}:${sentinels[i].port} does not know master '${options.name}'`;
+        } catch (err) {
+          lastError = `sentinel ${sentinels[i].host}:${sentinels[i].port}: ${(err as Error)?.message}`;
+        }
+        drop();
+      }
+      throw new Error(lastError);
+    },
+    close: drop,
   };
 }
 
@@ -167,7 +231,19 @@ export class RedisManager {
   /** Deployment-wide prefix, always ending with ':' when set. */
   readonly prefix: string;
 
-  constructor(redisDetails?: RedisDetails) {
+  private readonly tracked = new Set<Redis>();
+  private watchdog?: FailoverWatchdog;
+  private closed = false;
+  private resolver?: ReturnType<typeof createSentinelMasterResolver>;
+
+  /**
+   * @param options.failoverCheckIntervalMs overrides REDIS_FAILOVER_CHECK_INTERVAL_MS
+   *   (default 3000; 0 disables the Sentinel failover watchdog)
+   */
+  constructor(
+    redisDetails?: RedisDetails,
+    options: { failoverCheckIntervalMs?: number } = {},
+  ) {
     let keyPrefix: string;
     if (isCluster(redisDetails)) {
       const { keyPrefix: p, redisOptions, ...options } = redisDetails.options ?? {};
@@ -193,6 +269,56 @@ export class RedisManager {
     if (isCluster(this.redisConnection) && this.hashTag() === '') {
       throw new Error(`Invalid Redis key prefix '${this.prefix}': empty hash tag`);
     }
+    const intervalMs =
+      options.failoverCheckIntervalMs ??
+      parseFailoverCheckInterval(process.env.REDIS_FAILOVER_CHECK_INTERVAL_MS);
+    const conn = this.redisConnection as RedisOptions;
+    if (
+      !isCluster(this.redisConnection) &&
+      intervalMs > 0 &&
+      Array.isArray(conn.sentinels) &&
+      conn.sentinels.length > 0 &&
+      typeof conn.name === 'string' &&
+      conn.role !== 'slave'
+    ) {
+      this.resolver = createSentinelMasterResolver(conn);
+      this.watchdog = new FailoverWatchdog({
+        resolve: this.resolver.resolve,
+        clients: () => this.tracked,
+        intervalMs,
+        log: {
+          warn: m => getLogger().warn(m),
+          info: m => getLogger().info(m),
+        },
+      });
+    }
+  }
+
+  /** Stops the failover watchdog (graceful shutdown); clients are left to their owners. */
+  beginShutdown() {
+    this.closed = true;
+    this.watchdog?.stop();
+    this.resolver?.close();
+    this.tracked.clear();
+  }
+
+  close() {
+    this.beginShutdown();
+  }
+
+  /**
+   * Tracks `client` and the clients it duplicates (BullMQ, the Socket.IO adapter, hermes
+   * and the EventBus all duplicate or create their connections from these) for the
+   * failover watchdog. Untracked on `end`.
+   */
+  private track(client: Redis): Redis {
+    if (!this.watchdog || this.closed) return client;
+    this.tracked.add(client);
+    client.once('end', () => this.tracked.delete(client));
+    const duplicate = client.duplicate.bind(client);
+    client.duplicate = override => this.track(duplicate(override));
+    this.watchdog.start();
+    return client;
   }
 
   getClient(options?: RedisOptions): Redis | Cluster {
@@ -247,6 +373,6 @@ export class RedisManager {
     standaloneOptions.reconnectOnError ??= createReadonlyReconnect();
     const client = new Redis(standaloneOptions);
     attachOutageLogger(client);
-    return client;
+    return this.track(client);
   }
 }
