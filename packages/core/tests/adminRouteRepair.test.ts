@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { upsertGenerated } from '../src/admin/middlewarePatch.ts';
 import {
   addMissingAdminRoutes,
   adminRoutesFromState,
@@ -103,6 +104,15 @@ describe('addMissingAdminRoutes', () => {
     const result = addMissingAdminRoutes(fresh, planned);
     assert.deepEqual(result.added, []);
     assert.deepEqual(adminRoutesFromState(result.state), adminRoutesFromState(fresh));
+  });
+
+  it("numbers what it adds with the state's own rule", () => {
+    const result = addMissingAdminRoutes(null, [auth], (stored, next) => {
+      assert.deepEqual(stored, []);
+      return upsertGenerated(stored, next, sameAdminRoutes).generation;
+    });
+    assert.equal(adminRoutesFromState(result.state)[0].generation, 1);
+    assert.equal(result.added[0].generation, 1);
   });
 
   it('handles an empty or missing state', () => {

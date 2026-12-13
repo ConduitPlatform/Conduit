@@ -234,13 +234,21 @@ export function adminRoutesToRepair<T>(
 export function addMissingAdminRoutes<T>(
   state: AdminRouteState | null | undefined,
   entries: PersistedAdminRoutes<T>[],
+  // the change token the state gives an entry written now: the one every write gets
+  generate: (
+    stored: PersistedAdminRoutes<T>[],
+    entry: PersistedAdminRoutes<T>,
+  ) => number | undefined = () => undefined,
 ): { state: AdminRouteState; added: PersistedAdminRoutes<T>[] } {
   let next: AdminRouteState = state && typeof state === 'object' ? state : {};
   const added: PersistedAdminRoutes<T>[] = [];
   for (const entry of entries) {
-    if (hasStoredEntry(adminRoutesFromState(next), entry)) continue;
-    next = upsertAdminRoute(next, entry);
-    added.push(entry);
+    const stored = adminRoutesFromState<T>(next);
+    if (hasStoredEntry(stored, entry)) continue;
+    const generation = generate(stored, entry);
+    const written = generation === undefined ? entry : { ...entry, generation };
+    next = upsertAdminRoute(next, written);
+    added.push(written);
   }
   return { state: next, added };
 }

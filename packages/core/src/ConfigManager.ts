@@ -86,11 +86,13 @@ export default class ConfigManager {
     this.adminModule = adminModule;
     // other cores learn module admin routes from the bus; repair a lost message
     this.serviceDiscovery.onStateSynced(state => {
-      // the stored rows first: the routes taken and the chains corrected below are
-      // measured against them
-      adminModule.refreshStoredMiddlewareCopy();
+      // The read of the stored rows starts first. The routes are taken from the snapshot
+      // right away; chains of the shared state are written only once the read has
+      // succeeded, so that a core that could not read the rows (its copy may predate a
+      // patch of another core) never writes chains from it.
+      const refreshed = adminModule.refreshStoredMiddlewareCopy();
       adminModule.syncRoutesFromState(state);
-      adminModule.repairRoutesInState(state);
+      adminModule.repairRoutesInState(state, refreshed);
     });
   }
 

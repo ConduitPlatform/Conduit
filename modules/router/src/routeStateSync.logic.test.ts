@@ -193,7 +193,7 @@ describe('declared chains in route entries', () => {
   });
 });
 
-describe('generations in route entries', () => {
+describe('change tokens in route entries', () => {
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   const declared = { 'GET /a': ['x'] };
 
@@ -217,27 +217,41 @@ describe('generations in route entries', () => {
     assert.equal('registeredAt' in next.state.routes![0], false);
   });
 
-  it('a rewrite never overwrites a newer entry, and never numbers below what it holds', () => {
+  it('a compare-and-swap is written only while the entry has the token it was made on', () => {
     const first = upsertRouteEntry(null, 'a:1', [r('a')], same, declared);
     const newer = upsertRouteEntry(first.state, 'a:1', [r('b')], same, declared);
-    const refused = upsertRouteEntry(newer.state, 'a:1', [r('a')], same, declared, 1);
+    const refused = upsertRouteEntry(newer.state, 'a:1', [r('c')], same, declared, 1);
     assert.equal(refused.refused, true);
     assert.equal(refused.changed, false);
-    // a state that went back (snapshot): the rewrite brings the number up to the one held
-    const back = upsertRouteEntry(first.state, 'a:1', [r('a')], same, declared, 7);
-    assert.equal(back.changed, true);
-    assert.equal(back.generation, 7);
+    const written = upsertRouteEntry(newer.state, 'a:1', [r('c')], same, declared, 2);
+    assert.equal(written.changed, true);
+    assert.equal(written.generation, 3);
+    // an entry that is gone, or has no token, is as it was when the module registered
+    assert.equal(
+      upsertRouteEntry(null, 'a:1', [r('c')], same, declared, 'absent').changed,
+      true,
+    );
+    const old = { routes: [{ url: 'a:1', routes: [r('a')] }] };
+    assert.equal(
+      upsertRouteEntry(old, 'a:1', [r('c')], same, declared, 'unnumbered').changed,
+      true,
+    );
+    assert.equal(upsertRouteEntry(old, 'a:1', [r('c')], same, declared, 4).refused, true);
+    // content the state already has is no conflict
+    assert.equal(
+      upsertRouteEntry(newer.state, 'a:1', [r('b')], same, declared, 1).refused,
+      false,
+    );
   });
 
-  it('are given to the entries that were missing, at least the number held', () => {
+  it('are given to the entries that were missing, like any other write', () => {
     const result = addMissingRoutes(
       { routes: [] },
       { 'a:1': [r('a')] },
       registered,
       () => declared,
-      () => 4,
     );
-    assert.equal(result.state.routes![0].generation, 4);
-    assert.deepEqual(result.generations, { 'a:1': 4 });
+    assert.equal(result.state.routes![0].generation, 1);
+    assert.deepEqual(result.generations, { 'a:1': 1 });
   });
 });

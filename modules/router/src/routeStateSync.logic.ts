@@ -1,11 +1,15 @@
-import { upsertGenerated, type DeclaredChains } from './middlewarePatch.logic.js';
+import {
+  upsertGenerated,
+  type DeclaredChains,
+  type EntryToken,
+} from './middlewarePatch.logic.js';
 
 export interface StateRouteEntry {
   url: string;
   routes: unknown[];
   /** The chains the module declared, by route; absent in entries older than the field. */
   declared?: DeclaredChains;
-  /** Numbered by the state under its lock; absent in entries older than the field. */
+  /** Change token, assigned by the state under its lock; absent in older entries. */
   generation?: number;
 }
 
@@ -44,15 +48,14 @@ export function urlsMissingFromState(
 
 /**
  * Meant to run inside the state modifier, so the decision is taken against the state
- * that is actually about to be overwritten. Adds missing entries only, numbered like
- * any other write (at least the generation the replica holds for the url).
+ * that is actually about to be overwritten. Adds missing entries only: the first replica
+ * to restore a lost entry wins, and the others take what it wrote.
  */
 export function addMissingRoutes(
   state: RouterState,
   held: Readonly<Record<string, readonly unknown[]>>,
   registeredUrls: ReadonlySet<string>,
   declaredOf?: (url: string) => DeclaredChains | undefined,
-  generationOf?: (url: string) => number | undefined,
 ): { state: RouterState; added: string[]; generations: Record<string, number> } {
   const added = urlsMissingFromState(held, state, registeredUrls);
   const generations: Record<string, number> = {};
@@ -64,7 +67,6 @@ export function addMissingRoutes(
       entries,
       { url, routes: [...held[url]], ...(declared ? { declared } : {}) },
       () => false,
-      { rewriteOf: generationOf?.(url) },
     );
     entries = result.entries;
     if (result.generation !== undefined) generations[url] = result.generation;
@@ -75,9 +77,9 @@ export function addMissingRoutes(
 /**
  * Writes the url's routes into the state unless the entry already holds exactly these.
  * Meant for the state modifier: `changed` tells whether anything has to be written and
- * published, so a replay of what is stored stays silent. A write numbers the entry (see
- * upsertGenerated); `rewriteOf` marks an anti-entropy rewrite, which never overwrites a
- * newer entry (`refused`).
+ * published, so a replay of what is stored stays silent. A write gives the entry a new
+ * change token (see upsertGenerated); `expect` makes it a compare-and-swap, `refused`
+ * when the entry has moved on.
  */
 export function upsertRouteEntry(
   state: RouterState | null | undefined,
@@ -85,7 +87,7 @@ export function upsertRouteEntry(
   routes: unknown[],
   same: (a: unknown, b: unknown) => boolean,
   declared?: DeclaredChains,
-  rewriteOf?: number,
+  expect?: EntryToken,
 ): { state: RouterState; changed: boolean; generation?: number; refused: boolean } {
   const base: RouterState = state && typeof state === 'object' ? state : {};
   const entries: StateRouteEntry[] = Array.isArray(base.routes) ? base.routes : [];
@@ -93,7 +95,7 @@ export function upsertRouteEntry(
     entries,
     { url, routes, ...(declared ? { declared } : {}) },
     same,
-    { rewriteOf },
+    { expect },
   );
   if (!result.changed) {
     return {

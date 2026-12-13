@@ -66,8 +66,11 @@ import {
   applyStateChains,
   changedStoredKeys,
   effectiveChain,
-  readGeneration,
+  entryToken,
+  type EntryToken,
+  chainIntoEntry,
   RouteRegistry,
+  unlessExpired,
   staleStateChains,
   type StateChain,
   declaredFromRoutes,
@@ -148,7 +151,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private _storedChains: StoredChainIndex | null = null;
   // What is known about the registrations this replica holds: the chain each route was
   // registered with (before stored patches), which came from the module's own
-  // registration here, their generations. See RouteRegistry.
+  // registration here, the registrations whose state write is pending. See RouteRegistry.
   private _registry = new RouteRegistry();
   private get _registeredBase() {
     return this._registry.base;
@@ -324,12 +327,18 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     this._stateSyncTimer = setTimeout(() => {
       // another replica may have patched routes since: keep the copy close to the database
       this.refreshStoredMiddleware()
-        .catch(err =>
-          ConduitGrpcSdk.Logger.warn(
-            `Refreshing stored middleware failed: ${(err as Error)?.message}`,
-          ),
+        .then(
+          () => true,
+          err => {
+            ConduitGrpcSdk.Logger.warn(
+              `Refreshing stored middleware failed: ${(err as Error)?.message}`,
+            );
+            return false;
+          },
         )
-        .then(() => this.syncRoutesToState())
+        // chains in the state are only written from a copy of the stored rows that was
+        // just read: one that could not be is the reason not to
+        .then(refreshed => this.syncRoutesToState(refreshed))
         .catch(err =>
           ConduitGrpcSdk.Logger.warn(`Routes state anti-entropy failed: ${err}`),
         )
@@ -366,7 +375,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
    * starts later would come up without those routes, and modules that never saw a
    * rising edge would not register them again.
    */
-  private async syncRoutesToState() {
+  private async syncRoutesToState(refreshed = true) {
     const raw = await this.grpcSdk.state!.getState();
     const stateRaw = parseRouterState(raw);
     const registered = await this.registeredModuleUrls();
@@ -383,7 +392,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           undefined,
           true,
           normalizeDeclared(entry.declared),
-          readGeneration(entry.generation),
         );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
@@ -394,27 +402,30 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
-    await this.reconcileHeldRoutes(stateRaw);
+    await this.reconcileHeldRoutes(stateRaw, refreshed);
     const held = this._grpcRoutes;
     if (Object.keys(held).length === 0) return;
     if (urlsMissingFromState(held, stateRaw, registered).length === 0) return;
     let added: string[] = [];
     let generations: Record<string, number> = {};
-    await this.grpcSdk.state!.modifyState(async (existing: Indexable) => {
-      // re-checked under the lock: an entry written meanwhile is never replaced
-      const result = addMissingRoutes(
-        existing ?? {},
-        this._grpcRoutes,
-        registered,
-        url => this.declaredOfUrl(url),
-        url => this._registry.generationOf(url),
-      );
-      added = result.added;
-      generations = result.generations;
-      return result.state;
-    });
-    for (const [url, generation] of Object.entries(generations)) {
-      this._registry.adoptGeneration(url, generation);
+    await this.writeBounded(live =>
+      this.grpcSdk.state!.modifyState(
+        unlessExpired(live, async (existing: Indexable) => {
+          // re-checked under the lock: an entry written meanwhile is never replaced
+          const result = addMissingRoutes(
+            existing ?? {},
+            this._grpcRoutes,
+            registered,
+            url => this.declaredOfUrl(url),
+          );
+          added = result.added;
+          generations = result.generations;
+          return result.state;
+        }),
+      ),
+    );
+    for (const url of added) {
+      this._registry.written(url, generations[url] ?? 'unnumbered');
     }
     if (added.length === 0) return;
     ConduitGrpcSdk.Logger.warn(
@@ -425,33 +436,32 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   /**
-   * Anti-entropy for the routes this replica holds, against the shared state. Silent when
-   * everything agrees; no write happens without a real difference. The decisions are
-   * pure functions of data all replicas share (see reconcileAction), so two replicas
-   * cannot undo each other:
-   *  - an entry with a higher generation than the registration held is taken; a lower
-   *    one is written over (a state that lost a write), never over a newer entry
-   *  - the module's own registration whose state write never returned is written
-   *  - an unstamped side (a replica or an entry from before generations) is taken as
-   *    sent and never a reason to write or to drop
-   *  - chains are corrected only for the registration the state entry confirms, see
-   *    reconcileChains
+   * Anti-entropy for the routes this replica holds, against the shared state. The state
+   * is the arbiter, replicas hold no ordering of their own (see reconcileAction):
+   *  - an entry that differs from what is held (routes apart from chains, or declared
+   *    chains) is taken; a missing one is written back by the first replica that finds it
+   *  - a registration of the module whose state write did not succeed is pending: it is
+   *    written (compare-and-swap) while the state is as it was when the module
+   *    registered, dropped for the state's entry when someone registered after it
+   * Only pending registrations and missing entries are ever written, so two replicas
+   * cannot undo each other, and a bus message taken out of order is put right here.
+   * `refreshed`: the copy of the stored rows was just read, see reconcileChains.
    */
-  private async reconcileHeldRoutes(stateRaw: RouterState | null) {
+  private async reconcileHeldRoutes(stateRaw: RouterState | null, refreshed = true) {
+    this._registry.sawState(stateRaw?.routes ?? [], Object.keys(this._grpcRoutes));
     for (const entry of stateRaw?.routes ?? []) {
       if (!entry || typeof entry.url !== 'string' || !this._grpcRoutes[entry.url])
         continue;
       const url = entry.url;
       try {
         const shared = normalizeDeclared(entry.declared);
-        const generation = readGeneration(entry.generation);
         const held = this._grpcRoutes[url];
         const differs = this._registry.entryDiffers(
           held,
           { routes: entry.routes, declared: shared },
           sameRoutes,
         );
-        const action = this._registry.reconcile(url, generation, differs);
+        const action = this._registry.reconcile(url, entryToken(entry), differs);
         if (action === 'take' && Array.isArray(entry.routes)) {
           this.internalRegisterRoute(
             entry.routes as RouteT[],
@@ -459,39 +469,33 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             undefined,
             true,
             shared,
-            generation,
           );
           this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
             key => key !== url,
           );
           this.scheduleMiddlewareApply(false, BUS_APPLY_DELAY_MS);
           ConduitGrpcSdk.Logger.warn(
-            `Took the newer registration of ${url} from the shared state`,
+            `Took the registration of ${url} from the shared state`,
           );
-        } else if (action === 'learn') {
-          this._registry.adoptGeneration(url, generation);
-          this._registry.adoptDeclared(url, shared);
-        } else if (action === 'rewrite' || action === 'register') {
-          // the write of this registration was lost, or an older one landed after it
+        } else if (action === 'clear') {
+          this._registry.written(url, entryToken(entry));
+        } else if (action === 'retry') {
           this.updateState(
             held as unknown as RegisterConduitRouteRequest_PathDefinition[],
             url,
             this.declaredOfUrl(url),
-            action === 'rewrite'
-              ? { rewriteOf: this._registry.generationOf(url) }
-              : { token: this._registry.tokenOf(url) },
+            {
+              token: this._registry.tokenOf(url),
+              expect: this._registry.pendingOn(url),
+            },
           );
-        } else if (
-          generation !== undefined &&
-          generation === this._registry.generationOf(url)
-        ) {
-          this._registry.adoptDeclared(url, shared);
         }
       } catch (err) {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
-    await this.reconcileChains(stateRaw);
+    // a pending registration whose entry is gone is written like any missing entry
+    await this.reconcileChains(stateRaw, refreshed);
   }
 
   /**
@@ -502,10 +506,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private expectedChains(forState: boolean) {
     const expected = new Map<string, string[]>();
     if (!this._storedMiddleware || !this._storedChains) return expected;
-    for (const [url, routes] of Object.entries(this._grpcRoutes)) {
-      // a declared chain kept across an entry that did not confirm it plans patches,
-      // it does not correct chains
-      if (!this._registry.isConfirmed(url)) continue;
+    for (const routes of Object.values(this._grpcRoutes)) {
       for (const route of routes) {
         const options = route.options;
         if (!options?.path || !options.action) continue;
@@ -528,8 +529,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     return expected;
   }
 
-  private async reconcileChains(stateRaw: RouterState | null) {
-    if (this._patchesInFlight > 0) return;
+  private async reconcileChains(stateRaw: RouterState | null, refreshed: boolean) {
+    // a copy of the stored rows that could not be read now may predate a patch of another
+    // replica: chains are corrected from a fresh one only
+    if (this._patchesInFlight > 0 || !refreshed) return;
     const served = this.expectedChains(false);
     if (served.size === 0) return;
     // memory: a chain recovered from a stale entry, or left by a lost bus message
@@ -558,15 +561,17 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     // state: the same, once, under the lock, from the entry as read there and only where
     // it still differs; only an entry that is this replica's registration
     if (this.staleStateByUrl(stateRaw).size === 0) return;
-    await this.writeBounded(() =>
-      this.grpcSdk.state!.modifyState(async (existing: Indexable) => {
-        if (this._patchesInFlight > 0) return existing ?? {};
-        let next = existing ?? {};
-        for (const [url, chains] of this.staleStateByUrl(existing as RouterState)) {
-          next = applyStateChains(next, url, chains).state;
-        }
-        return next;
-      }),
+    await this.writeBounded(live =>
+      this.grpcSdk.state!.modifyState(
+        unlessExpired(live, async (existing: Indexable) => {
+          if (this._patchesInFlight > 0) return existing ?? {};
+          let next = existing ?? {};
+          for (const [url, chains] of this.staleStateByUrl(existing as RouterState)) {
+            next = applyStateChains(next, url, chains).state;
+          }
+          return next;
+        }),
+      ),
     );
   }
 
@@ -587,9 +592,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         { routes: entry.routes, declared: normalizeDeclared(entry.declared) },
         sameRoutes,
       );
-      const ours =
-        !!normalizeDeclared(entry.declared) &&
-        this._registry.holds(url, entry.generation, differs);
+      const ours = !!normalizeDeclared(entry.declared) && !differs;
       const stale = staleStateChains([entry], () =>
         ours ? key => expected.get(key) : undefined,
       );
@@ -613,13 +616,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       'router',
       (message: string) => {
         const messageParsed = JSON.parse(message);
-        // a registration older than the one held (a message that arrived late); an
-        // unnumbered one (an older replica) is taken as sent
-        if (
-          this._registry.onBus(messageParsed.url, messageParsed.generation) === 'drop'
-        ) {
-          return;
-        }
+        // always taken as sent: the shared state arbitrates, and puts right a message
+        // that arrived out of order within one anti-entropy run
         try {
           // as sent; the follow-up run reads the stored rows again (the sender's write
           // has landed by then) and patches what an older sender did not
@@ -629,7 +627,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
             undefined,
             true,
             normalizeDeclared(messageParsed.declared),
-            readGeneration(messageParsed.generation),
           );
           this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
             key => key !== messageParsed.url,
@@ -663,43 +660,53 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   /**
-   * Writes a registration to the shared state and tells the other replicas. The state
-   * numbers it under its lock (see upsertGenerated); this replica learns the number
-   * from the result. A write that fails or times out leaves the registration
-   * unnumbered ("pending"): it is served as sent, and the next anti-entropy cycle
-   * writes it. `token` is the module's own registration (a fresh one: the registration
-   * that reaches the lock last wins); `rewriteOf` is an anti-entropy rewrite of the
-   * generation held, which never overwrites a newer entry.
+   * Writes a registration to the shared state and tells the other replicas. The
+   * registration that reaches the state's lock last is the one stored. A write that
+   * fails or times out leaves the registration pending (served as sent): the
+   * anti-entropy run retries it with `expect`, a compare-and-swap on the token of the
+   * entry the module registered on, so that it never undoes a later registration. The
+   * modifier does nothing once the write's bound has passed: a write that timed out
+   * does not land later.
    */
   updateState(
     routes: RegisterConduitRouteRequest_PathDefinition[],
     url: string,
     declared?: DeclaredChains,
-    origin: { token?: number; rewriteOf?: number } = {},
+    origin: { token?: number; expect?: EntryToken } = {},
   ) {
     let result: ReturnType<typeof upsertRouteEntry> | undefined;
-    this.writeBounded(() =>
-      this.grpcSdk.state!.modifyState(async (existingState: Indexable) => {
-        result = upsertRouteEntry(
-          existingState,
-          url,
-          routes,
-          sameRoutes,
-          declared,
-          origin.rewriteOf,
-        );
-        return result.state;
-      }),
+    this.writeBounded(live =>
+      this.grpcSdk.state!.modifyState(
+        unlessExpired(live, async (existingState: Indexable) => {
+          const stored = (
+            existingState?.routes as { url?: string; generation?: number }[] | undefined
+          )?.find(e => e?.url === url);
+          if (origin.token !== undefined) {
+            this._registry.observe(url, origin.token, entryToken(stored));
+          }
+          result = upsertRouteEntry(
+            existingState,
+            url,
+            routes,
+            sameRoutes,
+            declared,
+            origin.expect,
+          );
+          return result.state;
+        }),
+      ),
     )
       .then(() => {
-        if (!result || result.refused) return;
-        if (origin.token !== undefined) {
-          this._registry.learn(url, origin.token, result.generation);
-        } else {
-          this._registry.adoptGeneration(url, result.generation);
+        if (!result) return;
+        if (result.refused) {
+          // someone registered after this registration: the state is taken next run
+          if (origin.token !== undefined) this._registry.abandon(url, origin.token);
+          return;
         }
+        const token = result.generation ?? 'unnumbered';
+        if (origin.token !== undefined) this._registry.settled(url, origin.token, token);
         if (result.changed) {
-          this.publishRouteData(routes, url, declared, result.generation);
+          this.publishRouteData(routes, url, declared);
           ConduitGrpcSdk.Logger.log('Updated routes state');
         }
       })
@@ -713,7 +720,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     routes: RegisterConduitRouteRequest_PathDefinition[],
     url: string,
     declared?: DeclaredChains,
-    generation?: number,
   ) {
     this.grpcSdk.bus!.publish(
       'router',
@@ -721,7 +727,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         routes,
         url,
         declared,
-        generation,
       }),
     );
   }
@@ -792,9 +797,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     trusted = false,
     // what the sender says the module declared (bus, state); absent in older entries
     declared?: DeclaredChains,
-    // the generation of the registration (bus, state); the module's own is numbered by
-    // the state write, see updateState
-    generation?: number,
   ): RegistrationPlan<RouteT> {
     const plan = trusted
       ? planTrustedRegistration(this._grpcRoutes[url], incoming)
@@ -810,9 +812,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       routes: incoming,
       trusted,
       declared,
-      generation,
-      storedNames: key =>
-        (this._storedMiddleware?.get(key) ?? []).map(row => row.middleware),
     });
     if (!plan.changed) return plan;
     const routes = plan.routes;
@@ -1000,7 +999,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
               undefined,
               true,
               normalizeDeclared(r.declared),
-              readGeneration(r.generation),
             );
           } catch (err) {
             ConduitGrpcSdk.Logger.error(err as Error);
@@ -1008,6 +1006,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         });
       }
     }
+    this._registry.sawState(JSON.parse(r).routes ?? [], Object.keys(this._grpcRoutes));
     ConduitGrpcSdk.Logger.log('Recovered routes');
   }
 
@@ -1155,13 +1154,19 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
    * the declared chain and the stored patches on the next anti-entropy run.
    */
   private writeStateBounded(chain: string[], path: string, action: string) {
-    return this.writeBounded(() =>
-      this.updateStateForMiddlewarePatch(chain, path, action),
+    return this.writeBounded(live =>
+      this.updateStateForMiddlewarePatch(chain, path, action, live),
     );
   }
 
-  private writeBounded(start: () => Promise<unknown>) {
-    const write = start();
+  /**
+   * Gives a state write STATE_WRITE_BOUND_MS. `live` says whether the bound is still
+   * ahead: a modifier that runs after it (the command was queued while Redis was down)
+   * must change nothing, see unlessExpired.
+   */
+  private writeBounded(start: (live: () => boolean) => Promise<unknown>) {
+    const deadline = Date.now() + STATE_WRITE_BOUND_MS;
+    const write = start(() => Date.now() <= deadline);
     write.catch(() => {});
     let timer: NodeJS.Timeout | undefined;
     const bound = new Promise<never>((_, reject) => {
@@ -1624,33 +1629,28 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     middleware: string[],
     path: string,
     action: string,
+    live: () => boolean = () => true,
   ) {
     // returned, so that the ModuleError below reaches the caller instead of being an
     // unhandled rejection of a detached chain
     return this.grpcSdk
-      .state!.modifyState(async (existingState: Indexable) => {
-        const state = existingState ?? {};
-        if (!state.routes) state.routes = [];
-        const stateRoutes = state!.routes as {
-          protofile: string;
-          routes: RegisterConduitRouteRequest_PathDefinition[];
-          url: string;
-        }[];
-        let index = 0;
-        outer: for (const obj of stateRoutes) {
-          for (const r of obj.routes) {
-            if (r.options?.path !== path || r.options.action !== action) {
-              continue;
-            }
-            r.options.middlewares = middleware;
-            stateRoutes[index] = obj;
-            break outer;
-          }
-          index++;
-        }
-        state.routes = stateRoutes;
-        return state;
-      })
+      .state!.modifyState(
+        unlessExpired(live, async (existingState: Indexable) => {
+          const state = existingState ?? {};
+          // only into the entry of the registration this replica holds for the route
+          const found = this.tryFindGrpcRoute(path, action);
+          if (!found) return state;
+          return chainIntoEntry(
+            state,
+            found.url,
+            this._grpcRoutes[found.url],
+            path,
+            action,
+            middleware,
+            sameRoutes,
+          ).state;
+        }),
+      )
       .then(() => {
         ConduitGrpcSdk.Logger.log('Updated state for patched middleware');
       })

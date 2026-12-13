@@ -5,9 +5,12 @@ import {
   applyStoredChain,
   declaredFromRoutes,
   applyStateChains,
-  declaredToAdopt,
-  keepDeclared,
-  newerRegistration,
+  entryToken,
+  reconcileAction,
+  RouteRegistry,
+  unlessExpired,
+  upsertGenerated,
+  chainIntoEntry,
   routesWithoutMiddlewares,
   staleStateChains,
   normalizeDeclared,
@@ -513,30 +516,108 @@ describe('legacy replicas fail closed', () => {
 });
 
 describe('registrations and the shared state', () => {
-  it('the higher generation wins, an unnumbered side is taken as sent', () => {
-    assert.equal(newerRegistration(1, 2), 'shared');
-    assert.equal(newerRegistration(2, 1), 'local');
-    assert.equal(newerRegistration(5, 5), 'same');
-    assert.equal(newerRegistration(undefined, undefined), 'same');
-    // unstamped on either side: taken as sent, nothing is older or newer
-    assert.equal(newerRegistration(5, undefined), 'same');
-    assert.equal(newerRegistration(undefined, 5), 'same');
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  type Gen = { url: string; routes: unknown[]; generation?: number };
+
+  it('tokens say changed or not, never newer or older', () => {
+    assert.equal(entryToken(undefined), 'absent');
+    assert.equal(entryToken({}), 'unnumbered');
+    assert.equal(entryToken({ generation: 3 }), 3);
+    assert.equal(entryToken({ generation: 0 }), 'unnumbered');
   });
 
-  it('two replicas that each got a registration agree on the winner', () => {
-    // generations are numbered by the state: both replicas agree on the winner
-    assert.equal(newerRegistration(10, 20), 'shared');
-    assert.equal(newerRegistration(20, 10), 'local');
+  it('the state decides: a differing entry is taken, a missing one is restored by the repair', () => {
+    assert.equal(
+      reconcileAction({ entry: 4, differs: true, pending: undefined }),
+      'take',
+    );
+    assert.equal(
+      reconcileAction({ entry: 4, differs: false, pending: undefined }),
+      'none',
+    );
+    assert.equal(
+      reconcileAction({ entry: 'unnumbered', differs: true, pending: undefined }),
+      'take',
+    );
+    assert.equal(
+      reconcileAction({ entry: 'absent', differs: true, pending: undefined }),
+      'none',
+    );
   });
 
-  it('keeps the declared chain when an entry brings none, unless it is another chain', () => {
-    // a name nothing explains is another release's chain
-    assert.equal(keepDeclared(['a', 'b'], ['b', 'a', 'x']), undefined);
-    // a name a stored row explains is an injection
-    assert.deepEqual(keepDeclared(['a', 'b'], ['b', 'a', 'x'], ['x']), ['a', 'b']);
-    // a removal leaves the declared chain as it was
-    assert.deepEqual(keepDeclared(['a', 'b'], ['a']), ['a', 'b']);
-    assert.equal(keepDeclared(undefined, ['a']), undefined);
+  it('a pending registration is written while the state is as it was, else the state is taken', () => {
+    assert.equal(reconcileAction({ entry: 4, differs: true, pending: 4 }), 'retry');
+    assert.equal(reconcileAction({ entry: 5, differs: true, pending: 4 }), 'take');
+    assert.equal(
+      reconcileAction({ entry: 'unnumbered', differs: true, pending: 'unnumbered' }),
+      'retry',
+    );
+    assert.equal(
+      reconcileAction({ entry: 'absent', differs: true, pending: 4 }),
+      'retry',
+    );
+    assert.equal(reconcileAction({ entry: 5, differs: false, pending: 4 }), 'clear');
+  });
+
+  it('a write numbers the entry one more, from none to 1, and a replay changes nothing', () => {
+    const first = upsertGenerated<Gen>([], { url: 'u', routes: [1] }, same);
+    assert.equal(first.generation, 1);
+    const replay = upsertGenerated(first.entries, { url: 'u', routes: [1] }, same);
+    assert.equal(replay.changed, false);
+    const next = upsertGenerated(first.entries, { url: 'u', routes: [2] }, same);
+    assert.equal(next.generation, 2);
+    const old = upsertGenerated<Gen>(
+      [{ url: 'u', routes: [1] }],
+      { url: 'u', routes: [2] },
+      same,
+    );
+    assert.equal(old.generation, 1);
+  });
+
+  it('a modifier does nothing after its write timed out', async () => {
+    let ran = 0;
+    const modifier = async (state: { n: number }) => {
+      ran++;
+      return { n: state.n + 1 };
+    };
+    assert.deepEqual(await unlessExpired(() => true, modifier)({ n: 1 }), { n: 2 });
+    assert.deepEqual(await unlessExpired(() => false, modifier)({ n: 1 }), { n: 1 });
+    assert.equal(ran, 1);
+  });
+
+  it('a patched chain is written into the entry of the registration held, and only there', () => {
+    const route = (mw: string[]) => ({
+      options: { path: '/a', action: 'GET', middlewares: mw },
+    });
+    const state = {
+      routes: [
+        { url: 'm:1', routes: [route(['x'])] },
+        { url: 'n:1', routes: [route(['x'])] },
+      ],
+    };
+    const written = chainIntoEntry(
+      state,
+      'm:1',
+      [route(['x', 'y'])],
+      '/a',
+      'GET',
+      ['x', 'y'],
+      same,
+    );
+    assert.equal(written.changed, true);
+    assert.deepEqual(written.state.routes[0].routes[0].options.middlewares, ['x', 'y']);
+    assert.deepEqual(written.state.routes[1].routes[0].options.middlewares, ['x']);
+    // another registration in the state: nothing is written into it
+    const other = chainIntoEntry(
+      state,
+      'm:1',
+      [{ options: { path: '/b', action: 'GET', middlewares: [] } }],
+      '/a',
+      'GET',
+      ['x', 'y'],
+      same,
+    );
+    assert.equal(other.changed, false);
   });
 
   it('finds and repairs the chains a state holds that the declared chain does not give', () => {
@@ -553,14 +634,17 @@ describe('registrations and the shared state', () => {
       ['GET /a', ['authMiddleware', 'x']],
       ['GET /b', ['y']],
     ]);
-    const stale = staleStateChains(state.routes, () => key => expected.get(key));
+    const stale = staleStateChains(
+      state.routes,
+      () => (key: string) => expected.get(key),
+    );
     assert.deepEqual(stale, [
       { path: '/a', action: 'GET', chain: ['authMiddleware', 'x'] },
     ]);
     const repaired = applyStateChains(state, 'm:1', stale);
     assert.equal(repaired.changed, 1);
     assert.deepEqual(
-      staleStateChains(repaired.state.routes, () => key => expected.get(key)),
+      staleStateChains(repaired.state.routes, () => (key: string) => expected.get(key)),
       [],
     );
     // a state repaired meanwhile is not written again
@@ -574,22 +658,84 @@ describe('registrations and the shared state', () => {
   });
 });
 
-describe('declared chains in shared entries', () => {
-  it('are adopted only where they differ, never written', () => {
-    const held = new Map([['GET /a', ['x']]]);
-    const entry = { 'GET /a': ['x'], 'GET /b': ['y', 'z'] };
-    assert.deepEqual(
-      declaredToAdopt(entry, key => held.get(key)),
-      { 'GET /b': ['y', 'z'] },
+describe('the registry of declared chains', () => {
+  const route = (path: string, mw: string[]) => ({
+    options: { path, action: 'GET', middlewares: mw },
+  });
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+  it('a declared chain comes from the module here or from the entry taken, never kept across an entry without', () => {
+    const registry = new RouteRegistry();
+    registry.register({ url: 'u', routes: [route('/a', ['x'])], trusted: false });
+    assert.deepEqual(registry.base.get('GET /a'), ['x']);
+    // a message of an older router: another chain, no declared chain: unknown
+    registry.register({ url: 'u', routes: [route('/a', ['auth', 'x'])], trusted: true });
+    assert.equal(registry.base.has('GET /a'), false);
+    registry.register({
+      url: 'u',
+      routes: [route('/a', ['auth', 'x'])],
+      trusted: true,
+      declared: { 'GET /a': ['auth', 'x'] },
+    });
+    assert.deepEqual(registry.base.get('GET /a'), ['auth', 'x']);
+  });
+
+  it('routes a module no longer has lose their chains', () => {
+    const registry = new RouteRegistry();
+    registry.register({
+      url: 'u',
+      routes: [route('/a', ['x']), route('/b', ['y'])],
+      trusted: false,
+    });
+    registry.register({ url: 'u', routes: [route('/a', ['x'])], trusted: false });
+    assert.equal(registry.base.has('GET /b'), false);
+  });
+
+  it('an entry differs by its routes apart from chains, or by its declared chains, or by having none', () => {
+    const registry = new RouteRegistry();
+    const held = [route('/a', ['x'])];
+    registry.register({ url: 'u', routes: held, trusted: false });
+    const entry = {
+      routes: [route('/a', ['x', 'patched'])],
+      declared: { 'GET /a': ['x'] },
+    };
+    assert.equal(registry.entryDiffers(held, entry, same), false);
+    assert.equal(
+      registry.entryDiffers(held, { ...entry, declared: { 'GET /a': ['y'] } }, same),
+      true,
     );
-    assert.deepEqual(
-      declaredToAdopt(undefined, key => held.get(key)),
-      {},
+    assert.equal(registry.entryDiffers(held, { routes: entry.routes }, same), true);
+    assert.equal(
+      registry.entryDiffers(held, { ...entry, routes: [route('/b', [])] }, same),
+      true,
     );
-    assert.deepEqual(
-      declaredToAdopt({ 'GET /a': ['x'] }, key => held.get(key)),
-      {},
-    );
+  });
+
+  it('a registration is pending until its write succeeds, on the token seen under the lock', () => {
+    const registry = new RouteRegistry();
+    registry.sawState([{ url: 'u', generation: 3 }], ['u']);
+    const token = registry.register({
+      url: 'u',
+      routes: [route('/a', [])],
+      trusted: false,
+    });
+    assert.equal(registry.pendingOn('u'), 3);
+    registry.observe('u', token, 4);
+    assert.equal(registry.pendingOn('u'), 4);
+    // a registration made since owns the pending state
+    const later = registry.register({
+      url: 'u',
+      routes: [route('/a', [])],
+      trusted: false,
+    });
+    registry.settled('u', token, 5);
+    assert.equal(registry.isPending('u'), true);
+    registry.settled('u', later, 5);
+    assert.equal(registry.isPending('u'), false);
+    // an entry taken from the bus or the state is the end of what was pending
+    registry.register({ url: 'u', routes: [route('/a', [])], trusted: false });
+    registry.register({ url: 'u', routes: [route('/a', [])], trusted: true });
+    assert.equal(registry.isPending('u'), false);
   });
 });
 
