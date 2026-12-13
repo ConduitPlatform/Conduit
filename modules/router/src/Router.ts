@@ -304,10 +304,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
   }
 
-  /**
-   * Modules cannot see a restart of the router when a new replica is ready before the
-   * old one stops. A fresh id per publish lets listeners tell announcements apart.
-   */
+  // A fresh id per publish lets listeners tell announcements apart; modules cannot see
+  // a router restart when the new replica is ready before the old one stops.
   private announceStarted() {
     try {
       const result: unknown = this.grpcSdk.bus?.publish('router:started', randomUUID());
@@ -319,11 +317,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
   }
 
-  /**
-   * Asks the modules to register again, when this replica cannot tell which copy of a
-   * registration is the newer: they know. At most once per sync interval, and a request
-   * made in between is made at the end of the next sync.
-   */
+  // Modules know which copy of a registration is the newer. At most once per sync
+  // interval; a request made in between is made at the end of the next sync.
   private requestAnnounce() {
     if (this._announce.request(Date.now())) this.announceStarted();
   }
@@ -460,16 +455,14 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   /**
-   * Anti-entropy for the routes this replica holds, against the shared state. The state
-   * is the arbiter, replicas hold no ordering of their own (see reconcileAction):
-   *  - an entry that differs from what is held (routes apart from chains, or declared
-   *    chains) is taken; a missing one is written back by the first replica that finds it
-   *  - a registration of the module whose state write did not succeed is pending: it is
-   *    written (compare-and-swap) while the state is as it was when the module
-   *    registered, dropped for the state's entry when someone registered after it
-   * Only pending registrations and missing entries are ever written, so two replicas
-   * cannot undo each other, and a bus message taken out of order is put right here.
-   * `refreshed`: the copy of the stored rows was just read, see reconcileChains.
+   * Anti-entropy for the held routes against the shared state, which is the arbiter:
+   *  - an entry that differs from what is held is taken; a missing one is written back
+   *    by the first replica that finds it
+   *  - a registration whose state write failed is pending: written (compare-and-swap)
+   *    while the state is as it was when the module registered, dropped for the state's
+   *    entry when someone registered after it
+   * Only pending registrations and missing entries are written, so replicas cannot undo
+   * each other. `refreshed`: the stored rows were just read, see reconcileChains.
    */
   private async reconcileHeldRoutes(
     stateRaw: RouterState | null,
@@ -677,11 +670,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       'router',
       (message: string) => {
         const messageParsed = JSON.parse(message);
-        // always taken as sent: the shared state arbitrates, and puts right a message
-        // that arrived out of order within one anti-entropy run
+        // taken as sent: the shared state arbitrates and puts right an out-of-order
+        // message; the follow-up apply run patches what an older sender did not
         try {
-          // as sent; the follow-up run reads the stored rows again (the sender's write
-          // has landed by then) and patches what an older sender did not
           this.internalRegisterRoute(
             messageParsed.routes,
             messageParsed.url,
@@ -999,11 +990,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
   }
 
-  /**
-   * Runs after module-tools stopped the gRPC server. Stops accepting HTTP and socket
-   * connections first, lets in-flight HTTP requests finish (bounded), then tears down
-   * what they may still use: the event relays and the bus.
-   */
+  // Runs after module-tools stopped the gRPC server: stop accepting connections, let
+  // in-flight HTTP requests finish (bounded), then tear down the event relays and bus.
   async shutdown(): Promise<void> {
     // Socket.IO disconnects its clients and closes its own listener.
     this.stopStateSync();
@@ -1569,7 +1557,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       this._storedMiddleware &&
       (this._patchesInFlight > 0 || epoch !== this._patchEpoch)
     ) {
-      // not a refresh: the copy stays as it was
       return false;
     }
     const previous = this._storedMiddleware;

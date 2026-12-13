@@ -112,14 +112,11 @@ export function mysqlIndexDefinition(rows: MysqlStatisticsRow[]): string {
 }
 
 /**
- * Drops only what older versions generated, and only true duplicates. Per table, ordered
- * column list and identical definition it keeps one index and returns the other
- * generated ones. Never returned: a primary key, an index a foreign key depends on, a
- * declared (protected) index, or any index whose name is not an auto-generated one for
- * that column; those stay, and a group with such an index keeps it instead of a generated
- * copy. Among generated copies the kept one is the un-suffixed name, then the lowest
- * suffix. Column order is part of the key: a differently ordered composite index serves
- * different lookups.
+ * Returns the generated duplicates to drop: per table, ordered column list and identical
+ * definition, one index is kept. Primary keys, foreign key indexes, declared (protected)
+ * indexes and indexes without a generated name are never returned, and a group containing
+ * one keeps it. Among generated copies the un-suffixed name, then the lowest suffix, is
+ * kept. Column order matters: a differently ordered composite serves different lookups.
  */
 export function selectRedundantUniques(
   indexes: UniqueIndexInfo[],

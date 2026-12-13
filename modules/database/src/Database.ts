@@ -122,16 +122,14 @@ function importErrorText(e: unknown): string {
   return conduitCode ? `${conduitCode}: ${message}` : message;
 }
 
-// Serialises migrations, system schema sync and index creation across instances.
-// Not the leader-style locks (change stream, views): this one is only held while starting.
-// The lease is auto-extended while the steps run; if Redis fails over and the lease is
-// lost, two instances may overlap, which is acceptable only because every step is
-// idempotent. TTL is short so a crashed holder frees the lock well inside the wait budget.
+// Serialises migrations, system schema sync and index creation across instances. Held
+// only while starting, unlike the leader locks (change stream, views). If the lease is
+// lost (Redis failover) two instances may overlap, which is fine as every step is
+// idempotent. The TTL is short so a crashed holder frees the lock inside the wait budget.
 const STARTUP_LOCK = 'startup_sync';
 const STARTUP_LOCK_TTL_MS = 15_000;
-// Upper bound for waiting on the lock; once it is spent the steps run without it. With
-// the legacy probes on "" the pod is neither ready nor live until registration, which
-// happens after the steps, so this wait delays readiness.
+// Once spent, the steps run without the lock. The wait delays readiness: with the legacy
+// probes on "" the pod is neither ready nor live until registration, after the steps.
 const STARTUP_LOCK_WAIT_MS = 45_000;
 const STARTUP_LOCK_ATTEMPT_TIMEOUT_MS = 10_000;
 const STARTUP_LOCK_RETRY_DELAY_MS = 1_000;
@@ -207,10 +205,9 @@ export default class DatabaseModule extends ManagedModule<Config> {
   }
 
   async onServerStart() {
-    // Whether a `database` client or peer exists says nothing about whether this
-    // database is up to date (the SDK creates a client for every registered module,
-    // this one included, and during a rolling update the old pod is still serving),
-    // so these steps run on every start, serialised by a lock instead.
+    // The presence of a `database` peer says nothing about whether the database is up
+    // to date (the SDK has a client for this module too, and during a rolling update the
+    // old pod still serves), so the steps run on every start, serialised by a lock.
     const adapter = this._activeAdapter;
     const state = this.grpcSdk.state;
     await runStartupSteps({
@@ -241,10 +238,8 @@ export default class DatabaseModule extends ManagedModule<Config> {
         },
         { name: 'run migrations', run: () => runMigrations(adapter) },
         {
-          // Registering syncs additively on SQL (`sync({ alter: { drop: false } })`), so a
-          // start never drops columns or views another instance may still use. Removing or
-          // retyping a system-schema field therefore has to be an explicit step in
-          // `runMigrations`; the startup sync will not do it.
+          // Syncs additively on SQL, so a start never drops columns another instance may
+          // still use. Removing or retyping a system-schema field needs a `runMigrations` step.
           name: 'sync system schemas',
           run: async () => {
             for (const model of DATABASE_SYSTEM_SCHEMAS) {
@@ -254,10 +249,10 @@ export default class DatabaseModule extends ManagedModule<Config> {
         },
         {
           // Older versions added another UNIQUE constraint per unique column on every
-          // start. Dropping constraints is opt-in; without it, only report.
+          // start. Dropping them is opt-in; otherwise they are only reported.
           name: 'dedupe unique constraints',
           run: async () => {
-            // Housekeeping only: whatever goes wrong here must not stop the module.
+            // housekeeping: must never stop the module
             try {
               const apply = process.env.DB_DEDUPE_UNIQUE_CONSTRAINTS === 'true';
               const { redundant } = await adapter.dedupeUniqueConstraints(apply);
@@ -338,9 +333,8 @@ export default class DatabaseModule extends ManagedModule<Config> {
 
   async onRegister() {
     this.registerInstanceSyncEvents();
-    // Startup steps are done and calls are accepted: let type registries (router,
-    // core admin) re-read schemas. A rolling update never shows this module as down,
-    // so they cannot rely on seeing it come back up.
+    // Steps are done and calls are accepted: let registries (router, core admin)
+    // re-read schemas; a rolling update never shows this module as down.
     this.grpcSdk.bus?.publish('database:schemas:ready', '');
     const coreHealth = (await this.grpcSdk.core.check()) as unknown as HealthCheckStatus;
     this.onCoreHealthChange(coreHealth);

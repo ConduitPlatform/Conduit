@@ -6,7 +6,6 @@ import { IJobData } from '../interfaces/index.js';
 import { mapProviderStatus, Provider } from '../utils/index.js';
 
 export function createGetEmailStatusProcessor(
-  // the module's own email service: a module has no gRPC client to itself
   getEmailStatus: (messageId: string) => Promise<Indexable>,
   addEmailStatusJob: (
     messageId: string,

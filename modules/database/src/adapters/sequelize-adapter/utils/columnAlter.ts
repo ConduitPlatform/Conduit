@@ -1,16 +1,8 @@
 /**
- * Column changes that `migrateSchema` applies by itself because an older version that
- * is still running during a rolling update cannot be hurt by them:
- *
- * - dropping NOT NULL: whatever the older version writes (a value, or no value because
- *   its model did not require one) stays valid, and rows it reads can only gain NULLs
- *   in columns it either never reads or already treated as optional;
- * - widening a string column (VARCHAR(n) -> VARCHAR(m > n), VARCHAR -> TEXT): every
- *   value the older version writes still fits, and reads return the same strings.
- *
- * Everything else (adding NOT NULL, narrowing, other re-types, dropping columns)
- * can break the older version, so it is never applied here. This file only decides
- * and renders SQL; it knows nothing about the database connection.
+ * Column changes that `migrateSchema` applies by itself because an older version still
+ * running during a rolling update cannot be hurt by them: dropping NOT NULL, and widening
+ * a string column (VARCHAR(n) -> VARCHAR(m > n), VARCHAR -> TEXT). Everything else can
+ * break the older version and is never applied. Only decides and renders SQL.
  */
 
 export type SqlDialect = 'postgres' | 'mysql' | 'mariadb';
@@ -28,9 +20,8 @@ export interface Relaxation {
 
 /**
  * Live NOT NULL columns that the model no longer requires. `model` must be built from
- * the real Sequelize attributes (by column name), so implicit columns (relation ids,
- * timestamps, junction keys) are never mistaken for removed ones. Primary key columns
- * are never relaxed and nothing is ever tightened.
+ * the Sequelize attributes (by column name), so implicit columns (relation ids,
+ * timestamps, junction keys) are not mistaken for removed ones.
  */
 export function selectRelaxations(
   live: Record<string, NullableState>,

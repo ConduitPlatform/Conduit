@@ -142,7 +142,7 @@ describe('saveSchemaToDatabase against concurrent replicas', () => {
   });
 
   it('a lost create race against another module does not take the schema over', async () => {
-    // the reviewer's scenario: the ownership check ran before any row existed
+    // the ownership check ran before any row existed
     let created = false;
     const updates: any[] = [];
     const { adapter } = fakeAdapter({

@@ -307,11 +307,9 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
   }
 
   /**
-   * Another replica creating the same table, column or index at the same moment fails
-   * one of the two DDL statements (Postgres/MySQL do not make `CREATE TABLE IF NOT
-   * EXISTS` or `ADD COLUMN` atomic against each other). `sync` is idempotent: it looks
-   * at what exists and adds what is missing, so running it again after the peer
-   * finished is the correct answer to that failure.
+   * Two replicas creating the same table, column or index at once can fail one of the
+   * DDL statements. `sync` is idempotent, so running it again after the peer finished
+   * is the right answer.
    */
   private ddlRetrying<T>(schemaName: string, task: () => Promise<T>): Promise<T> {
     return retryOnConcurrentDdl(task, {
@@ -860,25 +858,17 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       });
   }
 
-  /**
-   * Destructive sync (`alter: true`: drops columns the model does not define, re-types
-   * columns, resets defaults). Only for a schema a user has just edited through the
-   * admin API, where removing or retyping a field is the intent.
-   */
+  /** `alter: true`: drops and re-types columns. For schemas edited through the admin API. */
   async syncSchema(name: string) {
     await this.ddlRetrying(name, () => this.models[name].model.sync({ alter: true }));
   }
 
   /**
-   * Non-destructive sync for schemas owned by modules, which are migrated by every
-   * start of every replica: during a rolling update an older version must not drop or
-   * re-type what a newer one added. Adds missing columns and declared indexes (and
-   * unique constraints on existing columns), drops NOT NULL from columns the schema
-   * no longer requires, widens string columns, leaves everything else alone and warns
-   * about columns whose definition differs from the model. Emits no DDL when the
-   * table is up to date. Only the additive sync itself can fail this call; the passes
-   * after it are best effort (an old table that cannot be tidied must not stop a
-   * module from starting).
+   * Non-destructive sync for module-owned schemas: during a rolling update an older
+   * version must not drop or re-type what a newer one added. Adds missing columns,
+   * indexes and unique constraints, relaxes NOT NULL, widens string columns and warns
+   * about other differences. Only the additive sync can fail the call; the later passes
+   * are best effort so that an old table cannot stop a module from starting.
    */
   async migrateSchema(name: string) {
     const schema = this.models[name];
@@ -901,7 +891,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     }
   }
 
-  /** Each pass is independent: one failing does not skip the others. */
+  /** Each pass is independent: a failing one does not skip the others. */
   private async tidyTable(schemaName: string, model: ModelStatic<any>) {
     const table = model.getTableName();
     const tableName = typeof table === 'string' ? table : table.tableName;
@@ -981,10 +971,8 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
 
   /**
    * Drops NOT NULL from columns whose field was removed from the schema or is no longer
-   * required. Safe in a rolling update because an older version that still requires the
-   * column keeps sending values (still valid), and one that does not know it any more
-   * would otherwise fail every insert. Never adds NOT NULL, never touches primary keys,
-   * never drops a column.
+   * required; otherwise inserts from the newer version would fail. Never adds NOT NULL,
+   * never touches primary keys.
    */
   private async relaxNotNullColumns(model: ModelStatic<any>, live: Record<string, any>) {
     const dialect = this.sequelize.getDialect();
@@ -1007,9 +995,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       return;
     }
     const queryInterface = this.sequelize.getQueryInterface() as any;
-    const quotedTable = (queryInterface as any).queryGenerator.quoteTable(
-      table,
-    ) as string;
+    const quotedTable = queryInterface.queryGenerator.quoteTable(table) as string;
     for (const { column, reason } of relaxations) {
       const label = `${tableName}.${column}`;
       try {
@@ -1062,20 +1048,14 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     }
   }
 
-  /**
-   * Applies VARCHAR(n) -> VARCHAR(m > n) and VARCHAR -> TEXT. Like relaxing NOT NULL
-   * this cannot break an older version that is still running: it only ever writes
-   * values that fit the narrower type. May rebuild the table on MySQL/MariaDB.
-   */
+  /** VARCHAR(n) -> VARCHAR(m > n) and VARCHAR -> TEXT. May rebuild the table on MySQL/MariaDB. */
   private async widenStringColumns(model: ModelStatic<any>, live: Record<string, any>) {
     const dialect = this.sequelize.getDialect();
     if (dialect === 'sqlite') return;
     const table = model.getTableName();
     const tableName = typeof table === 'string' ? table : table.tableName;
     const queryInterface = this.sequelize.getQueryInterface() as any;
-    const quotedTable = (queryInterface as any).queryGenerator.quoteTable(
-      table,
-    ) as string;
+    const quotedTable = queryInterface.queryGenerator.quoteTable(table) as string;
     const wanted = this.modelColumns(model);
     let indexedColumns: Set<string> | undefined;
     for (const [column, info] of Object.entries(live)) {
@@ -1160,8 +1140,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     const tableName = typeof table === 'string' ? table : table.tableName;
     const dialect = this.sequelize.getDialect();
     const queryInterface = this.sequelize.getQueryInterface();
-    // Matched by column list, never by name: the constraint may be hand-made, or carry
-    // the name an older version generated.
+    // matched by column list: the constraint may be hand-made or carry an older name
     const covered = new Set<string>();
     for (const index of (await queryInterface.showIndex(table)) as UntypedArray) {
       const fields = (index.fields ?? []).map((f: any) => f.attribute ?? f);
@@ -1217,11 +1196,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     }
   }
 
-  /**
-   * Finds (and with `apply` drops) redundant unique constraints/indexes on the tables
-   * of registered schemas, see `selectRedundantUniques`. Postgres, MySQL and MariaDB
-   * only. Returns `table.name` labels.
-   */
+  /** Returns `table.name` labels of redundant unique constraints, dropping them when `apply`. */
   async dedupeUniqueConstraints(
     apply: boolean,
   ): Promise<{ redundant: string[]; dropped: string[]; failed: string[] }> {
@@ -1286,9 +1261,8 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     tables: string[],
     schemaName: string,
   ): Promise<UniqueIndexInfo[]> {
-    // Plain (non-partial, non-expression) unique btree indexes with their columns in
-    // index order, whether a UNIQUE constraint owns them and whether a foreign key
-    // depends on them.
+    // Plain unique btree indexes: columns in index order, whether a UNIQUE constraint
+    // owns them, whether a foreign key depends on them.
     const rows = await this.sequelize.query(
       `SELECT t.relname AS "table", i.relname AS "name",
               ix.indisprimary AS "primary",

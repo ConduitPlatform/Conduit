@@ -89,10 +89,8 @@ export class SocketController extends ConduitRouter {
     this.io = new IOServer(this.httpServer, this.options);
     // The adapter also uses pub/sub channels, which keyPrefix doesn't cover,
     // so all of its names carry the deployment prefix explicitly.
-    // The adapter duplicates this client for its subscriber and stream readers and
-    // subscribes right away. SUBSCRIBE written during the handshake of a (re)connecting
-    // client breaks ioredis' ready check; the duplicates hold it back until ready. The
-    // ready check itself stays on: it makes commands wait while Redis is LOADING.
+    // The adapter subscribes on duplicates of this client right away, which breaks
+    // ioredis' ready check on a (re)connecting client: hold SUBSCRIBE back until ready.
     this.redisClient = deferDuplicatesSubscribe(
       grpcSdk.redisManager.getUnprefixedClient(),
       err =>

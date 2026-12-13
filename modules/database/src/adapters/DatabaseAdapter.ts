@@ -118,11 +118,11 @@ export abstract class DatabaseAdapter<T extends Schema> {
     this.legacyDeployment = await this.hasLegacyCollections();
   }
 
-  async registerSystemSchema(schema: ConduitSchema, isReplica = false) {
-    // Never published: every instance registers its own system schemas on start, and
-    // a peer of another version must not rebuild its models from this instance's definition.
+  async registerSystemSchema(schema: ConduitSchema) {
+    // Never published: every instance registers its own system schemas, and a peer of
+    // another version must not rebuild its models from this one's definition.
     // @dirty-type-cast
-    await this.createSchemaFromAdapter(schema, false, false, isReplica, false);
+    await this.createSchemaFromAdapter(schema, false, false, false, false);
     this._systemSchemas.add(schema.name);
   }
 
@@ -156,7 +156,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
     instanceSync = false,
     publish = true,
   ): Promise<Schema> {
-    // not async (the lock is what is returned), so a missing schema must still reject
+    // not async, so a missing schema has to reject explicitly
     if (!schema) return Promise.reject(new TypeError('schema is required'));
     return this.schemaLocks.runExclusive(schema.name, () =>
       this.createSchemaLocked(schema, imported, gRPC, instanceSync, publish),
@@ -184,7 +184,6 @@ export abstract class DatabaseAdapter<T extends Schema> {
     const resync = (schema as { resync?: unknown }).resync === true;
     delete (schema as { resync?: unknown }).resync;
     return this.runSchemaExclusive(schema.name, async () => {
-      // one read serves both the staleness check and the version to compile
       const row = await this.declaredSchemaLookup(schema.name);
       if (isStaleSchemaSync('create', row === undefined ? undefined : !!row)) {
         ConduitGrpcSdk.Logger.warn(
@@ -244,8 +243,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
 
   /**
    * A registration that lost a create race to another owner fails when it stores its row,
-   * after its model was already compiled and recorded. Memory must match the row, so the
-   * winner's definition is compiled again (no DDL, nothing stored or published).
+   * after its model was compiled. Compiles the winner's definition again so that memory
+   * matches the row (no DDL, nothing stored or published).
    */
   private async restoreDeclaredModel(schema: ConduitSchema, error: unknown) {
     const row = (error as { declaredRow?: Record<string, any> } | undefined)?.declaredRow;
@@ -255,7 +254,6 @@ export abstract class DatabaseAdapter<T extends Schema> {
         ...reconcilePeerSchema(schema as ConduitDatabaseSchema, row),
       } as ConduitDatabaseSchema;
       if (!winner.compiledFields) winner.compiledFields = winner.fields;
-      // compared against itself, so no field change of the loser's can veto it
       this.snapshotRegisteredSchema(winner);
       await this._createSchemaFromAdapter(winner, false, true);
       this.hashSchemaFields(winner);
@@ -842,13 +840,10 @@ export abstract class DatabaseAdapter<T extends Schema> {
   }
 
   /**
-   * Stores the declared schema. Other replicas run the same code against the same
-   * `_DeclaredSchema` collection, so a read-then-write here can lose to a peer in both
-   * directions: the peer creates the row between our read and our create (unique
-   * violation on `name`), or deletes it between our read and our update. Both mean
-   * "the state changed under us": read again and act on what is there now. The write is
-   * a full replacement of the row, so with concurrent registrations of different versions
-   * of a schema (rolling upgrade) the last write wins, like sequential registrations do.
+   * Stores the declared schema. A peer can create the row between our read and our create
+   * (unique violation on `name`) or delete it between our read and our update; in both
+   * cases the row is read again and acted on. The write replaces the whole row, so with
+   * concurrent registrations of different versions the last write wins.
    */
   protected async saveSchemaToDatabase(schema: ConduitSchema) {
     if (schema.name === '_DeclaredSchema') return;
@@ -871,10 +866,9 @@ export abstract class DatabaseAdapter<T extends Schema> {
         collectionName: schema.collectionName,
       };
       if (model) {
-        // The ownership check ran before the row necessarily existed; a peer may have
-        // stored it since (lost create race), so it applies to what is there now.
+        // a peer may have stored the row since the ownership check ran
         if (!mayStoreOverDeclaredSchema(model, schema.ownerModule)) {
-          // carries the winner's row so the caller can put the winner's model back
+          // lets the caller restore the winner's model
           throw Object.assign(new ModuleError(errors.SCHEMA_NOT_OWNED), {
             declaredRow: model,
           });
@@ -912,9 +906,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
         await declared.create(fields);
         return;
       } catch (e) {
-        // A peer registered the same new schema first. The same error also comes from a
-        // different schema that owns this collection name; that one stays an error
-        // (nothing is found under this name, or the attempts run out).
+        // A peer registered the same schema first. A unique violation with no row under
+        // this name comes from another schema owning the collection name: a real error.
         if (
           last ||
           !isUniqueViolationError(e) ||
@@ -930,11 +923,9 @@ export abstract class DatabaseAdapter<T extends Schema> {
   }
 
   /**
-   * A concurrent delete with data drops the table before it removes the row, and it
-   * made this registration's earlier table sync void. The row is the truth and a
-   * registration that is still going wins over the delete, so the storage is made again
-   * before the row is, and peers (which may have applied that delete) are told to check
-   * theirs when the schema is published.
+   * A concurrent delete with data drops the table before it removes the row, voiding this
+   * registration's table sync. The registration wins: the storage is created again
+   * before the row, and the next publish tells peers to check theirs.
    */
   private async resurrect(schemaName: string) {
     await this.ensureSchemaStorage(schemaName, false);
@@ -951,10 +942,9 @@ export abstract class DatabaseAdapter<T extends Schema> {
   }
 
   /**
-   * The `_DeclaredSchema` row (`null`: none) for deciding whether a message of a peer is
-   * stale. A failed or slow read answers `undefined` ("unknown": the message is applied
-   * as before) instead of throwing, which would drop an instance sync nothing repairs
-   * later, and it is bounded so that it does not hold the per-name lock for the whole
+   * The `_DeclaredSchema` row (`null`: none), to tell whether a peer's message is stale.
+   * A failed or slow read gives `undefined` (unknown, the message is applied) instead of
+   * throwing, and is bounded so it does not hold the per-name lock for the whole
    * database timeout.
    */
   private async declaredSchemaLookup(
@@ -966,7 +956,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
       const read = this.declaredSchemaRow(schemaName);
       const limit = this.maxConnTimeoutMs;
       if (!(limit > 0)) return (await read) ?? null;
-      read.catch(() => undefined); // the loser of the race must not become unhandled
+      read.catch(() => undefined); // the race loser must not become an unhandled rejection
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`timed out after ${limit}ms`)), limit);
         timer.unref();

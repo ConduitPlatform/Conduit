@@ -22,10 +22,9 @@ export class TypeRegistry {
     new Map();
   private readonly requestedTypes: Set<string> = new Set();
   private dbAvailable = false;
-  // The database does not publish its system schemas one by one, so an upgrade is
-  // noticed by the database coming back up (see waitForDatabase), by its payload-free
-  // `database:schemas:ready` event (a rolling update never takes the peer down), and by
-  // a slow periodic refresh that repairs whatever both missed
+  // The database does not publish its system schemas one by one. An upgrade is noticed
+  // when the database comes back up, on `database:schemas:ready` (a rolling update never
+  // takes the peer down), and by a slow periodic refresh for whatever both missed.
   private readonly refresher = new SchemaRefresher({
     refresh: () => this.fetchSchemas(),
     onError: (error, attempt, final) =>
@@ -50,7 +49,6 @@ export class TypeRegistry {
     this.grpcSdk.bus!.subscribe('database:schemas:ready', async () => {
       this.refresher.trigger();
     });
-    // process-lifetime singleton, like the bus subscriptions; the timer is unref'd
     startPeriodicTrigger(
       parseRefreshIntervalMs(process.env.SCHEMA_TYPES_REFRESH_INTERVAL_MS),
       () => this.refresher.trigger(),
@@ -96,10 +94,9 @@ export class TypeRegistry {
   }
 
   private async fetchSchemas() {
-    // before the database is first seen the initial load is what fetches
     if (!this.dbAvailable) return;
     const schemas = await this.grpcSdk.database!.getSchemas();
-    // a changed hash updates the type and notifies the transports; unchanged ones are skipped
+    // setType skips unchanged hashes
     schemas.forEach(schema => this.setType(schema.name, schema.fields, schema.fieldHash));
   }
 

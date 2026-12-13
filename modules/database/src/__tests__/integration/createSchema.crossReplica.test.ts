@@ -90,6 +90,19 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
   }
 
   const bus = makeBus();
+  const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
+  // Peers' announcements are processed, including ones queued by other announcements.
+  const drainBus = async () => {
+    for (let k = 0; k < 3; k++) await Promise.allSettled(bus.pending.splice(0));
+  };
+  const skewedRace = (first: () => Promise<unknown>, second: () => Promise<unknown>) => {
+    // vary which side gets in first, by up to a few ms either way
+    const skew = Math.floor(Math.random() * 40) - 20;
+    return Promise.allSettled([
+      pause(Math.max(0, skew)).then(first),
+      pause(Math.max(0, -skew)).then(second),
+    ]);
+  };
 
   const schemaOf = (name: string, extra: string[] = []) => {
     // a unique field and a declared index exercise the index creation of both replicas
@@ -181,21 +194,15 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
   it('create (update) on one replica racing delete on the other converges', async () => {
     const outcomes: Record<string, number> = {};
     const diverged: string[] = [];
-    const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
     for (let i = 0; i < Math.min(pairs, 100); i++) {
       const name = `${tag}Del${i}`;
       await a.createSchemaFromAdapter(schemaOf(name), false, true);
       await Promise.allSettled(bus.pending.splice(0));
-      // vary which side gets in first, by up to a few ms either way
-      const skew = Math.floor(Math.random() * 40) - 20;
-      const res = await Promise.allSettled([
-        pause(Math.max(0, skew)).then(() =>
-          a.createSchemaFromAdapter(schemaOf(name, ['c']), false, true),
-        ),
-        pause(Math.max(0, -skew)).then(() => b.deleteSchema(name, false, 'xr')),
-      ]);
-      // peers' announcements are processed, including ones queued by other announcements
-      for (let k = 0; k < 3; k++) await Promise.allSettled(bus.pending.splice(0));
+      const res = await skewedRace(
+        () => a.createSchemaFromAdapter(schemaOf(name, ['c']), false, true),
+        () => b.deleteSchema(name, false, 'xr'),
+      );
+      await drainBus();
       const row = !!(await a
         .getSchemaModel('_DeclaredSchema')
         .model.findOne(JSON.stringify({ name })));
@@ -207,6 +214,7 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
     console.log(`[xr ${dbType}] create-vs-delete outcomes`, outcomes);
     expect(diverged).toEqual([]);
   }, 600_000);
+
   // The table/collection exists in the shared database and the model answers a query.
   async function storageProblems(adapter: AnyAdapter, name: string): Promise<string[]> {
     const problems: string[] = [];
@@ -237,19 +245,15 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
     const runs = Number(process.env.XR_RACE_RUNS ?? 100);
     const outcomes: Record<string, number> = {};
     const bad: string[] = [];
-    const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
     for (let i = 0; i < runs; i++) {
       const name = `${tag}DelData${i}`;
       await a.createSchemaFromAdapter(schemaOf(name), false, true);
       await Promise.allSettled(bus.pending.splice(0));
-      const skew = Math.floor(Math.random() * 40) - 20;
-      const res = await Promise.allSettled([
-        pause(Math.max(0, skew)).then(() =>
-          a.createSchemaFromAdapter(schemaOf(name, ['c']), false, true),
-        ),
-        pause(Math.max(0, -skew)).then(() => b.deleteSchema(name, true, 'xr')),
-      ]);
-      for (let k = 0; k < 3; k++) await Promise.allSettled(bus.pending.splice(0));
+      const res = await skewedRace(
+        () => a.createSchemaFromAdapter(schemaOf(name, ['c']), false, true),
+        () => b.deleteSchema(name, true, 'xr'),
+      );
+      await drainBus();
       const row = !!(await a
         .getSchemaModel('_DeclaredSchema')
         .model.findOne(JSON.stringify({ name })));
@@ -293,7 +297,7 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
         a.createSchemaFromAdapter(mk('xrA', 'fa'), false, true),
         b.createSchemaFromAdapter(mk('xrB', 'fb'), false, true),
       ]);
-      for (let k = 0; k < 3; k++) await Promise.allSettled(bus.pending.splice(0));
+      await drainBus();
       const ok = res.filter(r => r.status === 'fulfilled').length;
       const rejected = res.filter(
         r => r.status === 'rejected' && /Not authorized/.test(reason(r)),

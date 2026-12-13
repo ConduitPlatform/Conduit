@@ -1,5 +1,4 @@
-// pm2 sends SIGINT by default (modules skip the drain for it); this is above the module's
-// worst case, drain + shutdown (SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS = 20s), so pm2 never SIGKILLs first.
+// Above the default SHUTDOWN_DRAIN_MS + SHUTDOWN_TIMEOUT_MS (20s), so pm2 does not SIGKILL mid-shutdown.
 const KILL_TIMEOUT_MS = 25000;
 
 module.exports = {

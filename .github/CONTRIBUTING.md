@@ -76,44 +76,36 @@ only need these variables if they should connect differently from Core.
 | `REDIS_KEY_PREFIX`                 | Deployment-wide namespace for every Redis key **and** pub/sub channel (e.g. `tenant-a:`). Overrides a `keyPrefix` in `REDIS_CONFIG` (`options.keyPrefix` for cluster, with `options.redisOptions.keyPrefix` read as a fallback). Unset keeps the un-namespaced layout on standalone Redis |
 
 Connection defaults (standalone and Sentinel `REDIS_CONFIG`; Redis Cluster is left untouched): TCP
-`keepAlive` is `10000` ms. Any value in `REDIS_CONFIG` overrides it (in ioredis any number, `0`
-included, enables keep-alive, `0` with the OS default delay; only `false` disables it). TCP
-keep-alive does not detect a frozen process, only a dead host or network. No `commandTimeout` is
-set, because it would also fail blocking commands (BullMQ workers) and idle subscribers; operators
-who want one can set `commandTimeout` in `REDIS_CONFIG` for the clients they care about at their
-own risk.
+`keepAlive` is `10000` ms, and any value in `REDIS_CONFIG` overrides it. TCP keep-alive detects a
+dead host or network, not a frozen process. No `commandTimeout` is set, because it would also fail
+blocking commands (BullMQ workers) and idle subscribers; set it in `REDIS_CONFIG` if you want one.
 
 **Sentinel failover watchdog.** A master that freezes without closing its sockets (paused
 container, SIGSTOP, partition) leaves every client stuck on it, because `maxRetriesPerRequest` is
 `null` and blocking commands never time out. For Sentinel configs (`sentinels` and `name` set,
-`role` not `slave`) `RedisManager` therefore runs one watchdog per process. Every
+`role` not `slave`) `RedisManager` runs one watchdog per process. Every
 `REDIS_FAILOVER_CHECK_INTERVAL_MS` (default `3000`, `0` disables it) it asks the sentinels for the
-address of the configured master (`SENTINEL get-master-addr-by-name`) and makes every client the
-manager created (duplicates, e.g. BullMQ's and the Socket.IO adapter's, included) be on it: when
-the answer changed, clients whose socket is not on the new master are reconnected, and so is a
-client left stuck connecting to the old master (for example through a sentinel that lags) after a
-full interval; ioredis then resolves the master itself. Addresses are compared as resolved
-`ip:port` endpoints against each socket's remote address, so a changed notation of the same master
-(`127.0.0.1` vs `localhost`) or a client ioredis already moved after a killed master is left alone
-(a reconnect resends commands in flight, and a non-idempotent command whose reply was lost may run
-twice). With `natMap` the addresses cannot be compared and every client is reconnected on a change
-of the answer. Nothing happens on the first answer, for a merely slow master, when the sentinels
-are unreachable or do not know the master (the last answer is kept, one warning per outage, one
-info line on recovery) or when another master group on the same sentinels fails over. At idle it
-costs one sentinel round trip per interval per process, over one extra connection to one sentinel
-(reused while it answers), and writes nothing to Redis and logs nothing. It keeps running through
-the shutdown drain and stops when the manager is closed. Each process fails over independently,
-within about one interval of the sentinels announcing the new master. Pub/sub messages published
-between a master freezing and each subscriber's resubscription to the new master are lost, as with
-any reconnect.
+address of the configured master (`SENTINEL get-master-addr-by-name`). When the answer changes,
+every client the manager created (including BullMQ's and the Socket.IO adapter's duplicates)
+whose socket is not on the new master is reconnected, and ioredis resolves the master itself.
+A client still connecting to the old master after a full interval is reconnected too.
 
-ioredis' own `failoverDetector` is not enabled by default and stays available through
-`REDIS_CONFIG` (`"failoverDetector": true`). Caveats: it reconnects every client on **any**
-`+switch-master`, whatever the master name, so on sentinels monitoring several groups an unrelated
-failover drops Conduit's connections (pub/sub messages are lost in the gap); its internal sentinel
-connections have no error listener, so an unreachable sentinel prints raw
-`[ioredis] Unhandled error event` stack traces per client per retry; and it opens up to
-`sentinelMaxConnections` (default 10) extra connections to the sentinels per client.
+Addresses are compared as resolved `ip:port` endpoints, so a different notation of the same master
+(`127.0.0.1` vs `localhost`) does not trigger a reconnect. With `natMap` the addresses cannot be
+compared and every client is reconnected when the answer changes. Nothing happens on the first
+answer, when the sentinels are unreachable or do not know the master (one warning per outage, one
+info line on recovery), or when another master group on the same sentinels fails over. The
+watchdog stops when the manager is closed. Each process fails over independently, within about one
+interval of the sentinels announcing the new master. A reconnect resends commands in flight, so a
+non-idempotent command whose reply was lost may run twice, and pub/sub messages published while a
+subscriber is switching masters are lost.
+
+ioredis' own `failoverDetector` is off by default and can be enabled in `REDIS_CONFIG`
+(`"failoverDetector": true`). It reconnects every client on **any** `+switch-master`, so on
+sentinels monitoring several groups an unrelated failover drops Conduit's connections. Its
+internal sentinel connections have no error listener, so an unreachable sentinel prints raw
+`[ioredis] Unhandled error event` stack traces, and it opens up to `sentinelMaxConnections`
+(default 10) extra connections per client.
 
 A `:` is appended if the prefix doesn't end with one, so deployments like `a` and `ab` can't
 overlap. It is composed with Conduit's internal prefixes
