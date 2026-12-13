@@ -1,0 +1,210 @@
+// Two adapter instances (two database replicas) on one real database, registering
+// the same NEW schema at the same moment. Enabled with XR_DB_TYPE (mongodb | postgres |
+// mariadb) and XR_DB_URI; XR_PAIRS sets the number of concurrent pairs (default 50).
+const dbType = process.env.XR_DB_TYPE;
+const dbUri = process.env.XR_DB_URI;
+const pairs = Number(process.env.XR_PAIRS ?? 50);
+const describeXr = dbType && dbUri ? describe : describe.skip;
+
+type AnyAdapter = import('../../adapters/DatabaseAdapter.js').DatabaseAdapter<any>;
+
+describeXr(`cross-replica schema registration (${dbType})`, () => {
+  let sdk: typeof import('@conduitplatform/grpc-sdk');
+  let ConduitSchema: typeof import('@conduitplatform/grpc-sdk').ConduitSchema;
+  let TYPE: typeof import('@conduitplatform/grpc-sdk').TYPE;
+  let a: AnyAdapter;
+  let b: AnyAdapter;
+  const tag = `Xr${Date.now().toString(36)}`;
+
+  // In-process stand-in for the Redis bus shared by both replicas, with the same
+  // handlers as Database.registerInstanceSyncEvents.
+  function makeBus() {
+    const handlers = new Map<string, Array<{ owner: object; fn: (m: string) => any }>>();
+    const pending: Promise<unknown>[] = [];
+    return {
+      pending,
+      forReplica(owner: object) {
+        return {
+          publish: (channel: string, message: string) => {
+            for (const h of handlers.get(channel) ?? []) {
+              if (h.owner === owner) continue;
+              pending.push(Promise.resolve().then(() => h.fn(message)));
+            }
+          },
+          subscribe: (channel: string, fn: (m: string) => any) => {
+            handlers.set(channel, [...(handlers.get(channel) ?? []), { owner, fn }]);
+          },
+        };
+      },
+    };
+  }
+
+  async function makeAdapter(bus: ReturnType<typeof makeBus>): Promise<AnyAdapter> {
+    let adapter: AnyAdapter;
+    if (dbType === 'mongodb') {
+      const { MongooseAdapter } =
+        await import('../../adapters/mongoose-adapter/index.js');
+      adapter = new MongooseAdapter(dbUri!);
+    } else if (dbType === 'postgres') {
+      const { PostgresAdapter } =
+        await import('../../adapters/sequelize-adapter/postgres-adapter/index.js');
+      adapter = new PostgresAdapter(dbUri!);
+    } else {
+      const { SQLAdapter } =
+        await import('../../adapters/sequelize-adapter/sql-adapter/index.js');
+      adapter = new SQLAdapter(dbUri!);
+    }
+    const replicaBus = bus.forReplica(adapter);
+    const grpcSdk = { bus: replicaBus, state: undefined } as any;
+    await adapter.init(grpcSdk);
+    replicaBus.subscribe('database:create:schema', async m => {
+      const s = JSON.parse(m);
+      delete s.fieldHash;
+      await adapter.applyPeerSchema(s);
+    });
+    replicaBus.subscribe('database:delete:schema', async name => {
+      await adapter.deleteSchema(name, false, '', true);
+    });
+    const { DATABASE_SYSTEM_SCHEMAS } = await import('../../models/systemSchemas.js');
+    const models = await import('../../models/index.js');
+    // Adapters mutate the schema objects they register; replicas are separate
+    // processes in production, so each one gets pristine copies here.
+    const copy = (m: import('@conduitplatform/grpc-sdk').ConduitSchema) => {
+      const c = new ConduitSchema(
+        m.name,
+        JSON.parse(JSON.stringify(m.fields)),
+        JSON.parse(JSON.stringify(m.modelOptions)),
+        m.collectionName,
+      );
+      c.ownerModule = m.ownerModule;
+      return c;
+    };
+    await adapter.registerSystemSchema(copy(models.DeclaredSchema));
+    await adapter.registerSystemSchema(copy(models.MigratedSchemas));
+    for (const m of DATABASE_SYSTEM_SCHEMAS) {
+      if (m.name === models.DeclaredSchema.name || m.name === models.MigratedSchemas.name)
+        continue;
+      await adapter.registerSystemSchema(copy(m));
+    }
+    return adapter;
+  }
+
+  const bus = makeBus();
+
+  const schemaOf = (name: string, extra: string[] = []) => {
+    // a unique field and a declared index exercise the index creation of both replicas
+    const fields: Record<string, any> = {
+      a: { type: TYPE.String },
+      u: { type: TYPE.String, unique: true, required: true },
+    };
+    for (const f of extra) fields[f] = { type: TYPE.String };
+    const s = new ConduitSchema(name, fields, {
+      indexes: [{ fields: ['a'], options: { unique: false } }],
+    } as any);
+    s.ownerModule = 'xr';
+    return s;
+  };
+
+  const reason = (r: PromiseSettledResult<unknown>) =>
+    r.status === 'rejected'
+      ? String((r.reason as Error)?.message ?? r.reason).slice(0, 140)
+      : '';
+
+  beforeAll(async () => {
+    sdk = await import('@conduitplatform/grpc-sdk');
+    ConduitSchema = sdk.ConduitSchema;
+    TYPE = sdk.TYPE;
+    // Startup is serialized by the Redis startup lock in production: sequential here.
+    a = await makeAdapter(bus);
+    b = await makeAdapter(bus);
+  }, 120_000);
+
+  afterAll(async () => {
+    await (a as any)?.mongoose?.disconnect?.().catch(() => undefined);
+    await (b as any)?.mongoose?.disconnect?.().catch(() => undefined);
+    await (a as any)?.sequelize?.close?.().catch(() => undefined);
+    await (b as any)?.sequelize?.close?.().catch(() => undefined);
+  });
+
+  it('same new schema on both replicas at once', async () => {
+    const failures: string[] = [];
+    for (let i = 0; i < pairs; i++) {
+      const name = `${tag}Same${i}`;
+      const res = await Promise.allSettled([
+        a.createSchemaFromAdapter(schemaOf(name), false, true),
+        b.createSchemaFromAdapter(schemaOf(name), false, true),
+      ]);
+      res.forEach(r => r.status === 'rejected' && failures.push(reason(r)));
+    }
+    await Promise.allSettled(bus.pending.splice(0));
+    console.log(
+      `[xr ${dbType}] same-name pairs=${pairs} failedCalls=${failures.length}`,
+      [...new Set(failures)].slice(0, 5),
+    );
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  it('same schema, different field sets (rolling upgrade)', async () => {
+    const failures: string[] = [];
+    for (let i = 0; i < Math.min(pairs, 50); i++) {
+      const name = `${tag}Diff${i}`;
+      const res = await Promise.allSettled([
+        a.createSchemaFromAdapter(schemaOf(name), false, true),
+        b.createSchemaFromAdapter(schemaOf(name, ['b']), false, true),
+      ]);
+      res.forEach(r => r.status === 'rejected' && failures.push(reason(r)));
+    }
+    await Promise.allSettled(bus.pending.splice(0));
+    console.log(
+      `[xr ${dbType}] diff-fields failedCalls=${failures.length}`,
+      [...new Set(failures)].slice(0, 5),
+    );
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  it('cold start: both replicas register 40 new schemas concurrently', async () => {
+    const names = Array.from({ length: 40 }, (_, i) => `${tag}Cold${i}`);
+    const t0 = Date.now();
+    const res = await Promise.allSettled([
+      ...names.map(n => a.createSchemaFromAdapter(schemaOf(n), false, true)),
+      ...names.map(n => b.createSchemaFromAdapter(schemaOf(n), false, true)),
+    ]);
+    await Promise.allSettled(bus.pending.splice(0));
+    const failures = res.filter(r => r.status === 'rejected').map(reason);
+    console.log(
+      `[xr ${dbType}] cold-start 2x40 failedCalls=${failures.length} ms=${Date.now() - t0}`,
+      [...new Set(failures)].slice(0, 5),
+    );
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  it('create (update) on one replica racing delete on the other converges', async () => {
+    const outcomes: Record<string, number> = {};
+    const diverged: string[] = [];
+    const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
+    for (let i = 0; i < Math.min(pairs, 100); i++) {
+      const name = `${tag}Del${i}`;
+      await a.createSchemaFromAdapter(schemaOf(name), false, true);
+      await Promise.allSettled(bus.pending.splice(0));
+      // vary which side gets in first, by up to a few ms either way
+      const skew = Math.floor(Math.random() * 40) - 20;
+      const res = await Promise.allSettled([
+        pause(Math.max(0, skew)).then(() =>
+          a.createSchemaFromAdapter(schemaOf(name, ['c']), false, true),
+        ),
+        pause(Math.max(0, -skew)).then(() => b.deleteSchema(name, false, 'xr')),
+      ]);
+      // peers' announcements are processed, including ones queued by other announcements
+      for (let k = 0; k < 3; k++) await Promise.allSettled(bus.pending.splice(0));
+      const row = !!(await a
+        .getSchemaModel('_DeclaredSchema')
+        .model.findOne(JSON.stringify({ name })));
+      const state = `row=${row} A=${!!a.models[name]} B=${!!b.models[name]}`;
+      const key = `${res.map(r => (r.status === 'rejected' ? `rej(${reason(r)})` : 'ok')).join('/')} ${state}`;
+      outcomes[key] = (outcomes[key] ?? 0) + 1;
+      if (!(row === !!a.models[name] && row === !!b.models[name])) diverged.push(key);
+    }
+    console.log(`[xr ${dbType}] create-vs-delete outcomes`, outcomes);
+    expect(diverged).toEqual([]);
+  }, 600_000);
+});

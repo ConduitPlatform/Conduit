@@ -35,8 +35,9 @@ import type {
 import { isEqual, isNil } from 'lodash-es';
 import ObjectHash from 'object-hash';
 import { DATABASE_SYSTEM_SCHEMA_NAME_SET } from '../models/systemSchemas.js';
-import { shouldPublishSchema } from '../utils/schemaPublishing.js';
+import { isStaleSchemaSync, shouldPublishSchema } from '../utils/schemaPublishing.js';
 import { KeyedMutex } from '../utils/keyedMutex.js';
+import { isUniqueViolationError } from '../utils/concurrentDdl.js';
 import { AuthorizationDefinitionSync } from '../utils/authorizationDefinitionSync.js';
 import { migratingComms } from '../permissions/index.js';
 import { errors } from '../errors.js';
@@ -160,6 +161,23 @@ export abstract class DatabaseAdapter<T extends Schema> {
     task: () => Promise<T>,
   ): Promise<T> {
     return this.schemaLocks.runExclusive(schemaName, task);
+  }
+
+  /**
+   * Applies a schema announced by another instance (`database:create:schema`). The check
+   * for a create that lost a race against a delete happens under the schema lock, after
+   * whatever local work was queued before it.
+   */
+  applyPeerSchema(schema: ConduitSchema): Promise<Schema | undefined> {
+    return this.runSchemaExclusive(schema.name, async () => {
+      if (isStaleSchemaSync('create', await this.isSchemaDeclared(schema.name))) {
+        ConduitGrpcSdk.Logger.warn(
+          `Ignoring creation of ${schema.name} announced by another instance: it was deleted since`,
+        );
+        return undefined;
+      }
+      return this.createSchemaLocked(schema, false, false, true, true);
+    });
   }
 
   private async createSchemaLocked(
@@ -768,40 +786,95 @@ export abstract class DatabaseAdapter<T extends Schema> {
     return persisted;
   }
 
+  /**
+   * Stores the declared schema. Other replicas run the same code against the same
+   * `_DeclaredSchema` collection, so a read-then-write here can lose to a peer in both
+   * directions: the peer creates the row between our read and our create (unique
+   * violation on `name`), or deletes it between our read and our update. Both mean
+   * "the state changed under us": read again and act on what is there now. The write is
+   * a full replacement of the row, so with concurrent registrations of different versions
+   * of a schema (rolling upgrade) the last write wins, like sequential registrations do.
+   */
   protected async saveSchemaToDatabase(schema: ConduitSchema) {
     if (schema.name === '_DeclaredSchema') return;
-    const model = await this.models['_DeclaredSchema'].findOne(
-      { name: schema.name },
+    const declared = this.models['_DeclaredSchema'];
+    const maxAttempts = 3;
+    for (let attempt = 1; ; attempt++) {
+      const last = attempt >= maxAttempts;
+      const model = await declared.findOne(
+        { name: schema.name },
+        { readPreference: 'primary' },
+      );
+      const fields = {
+        name: schema.name,
+        fields: schema.fields,
+        parentSchema: schema.parentSchema,
+        extensions: (schema as ConduitDatabaseSchema).extensions, // @dirty-type-cast
+        compiledFields: (schema as ConduitDatabaseSchema).compiledFields, // @dirty-type-cast
+        modelOptions: schema.modelOptions,
+        ownerModule: schema.ownerModule,
+        collectionName: schema.collectionName,
+      };
+      if (model) {
+        schema.modelOptions.indexes = keepDeclaredIndexExtras(
+          schema.modelOptions.indexes ?? [],
+          model.modelOptions?.indexes,
+          indexNameCollection(schema),
+        );
+        let updated: unknown;
+        try {
+          updated = await declared.findByIdAndUpdate(model._id, fields);
+        } catch (e) {
+          // a failure is only "the peer deleted it" if the row is gone now
+          if (last || (await this.declaredSchemaRow(schema.name))) throw e;
+        }
+        if (updated) return;
+        if (last) {
+          throw new ModuleError(
+            errors.SCHEMA_OPERATION_FAILED,
+            `Schema ${schema.name} was deleted while it was being updated`,
+          );
+        }
+        ConduitGrpcSdk.Logger.warn(
+          `Schema ${schema.name} was deleted by another instance while it was being updated, storing it again`,
+        );
+        continue;
+      }
+      try {
+        await declared.create(fields);
+        return;
+      } catch (e) {
+        // A peer registered the same new schema first. The same error also comes from a
+        // different schema that owns this collection name; that one stays an error
+        // (nothing is found under this name, or the attempts run out).
+        if (
+          last ||
+          !isUniqueViolationError(e) ||
+          !(await this.declaredSchemaRow(schema.name))
+        ) {
+          throw e;
+        }
+        ConduitGrpcSdk.Logger.warn(
+          `Schema ${schema.name} was stored by another instance first, updating it`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Whether a schema is declared in the database, the truth every replica shares;
+   * `undefined` while `_DeclaredSchema` itself is not registered yet.
+   */
+  async isSchemaDeclared(schemaName: string): Promise<boolean | undefined> {
+    if (!this.models?.['_DeclaredSchema']) return undefined;
+    return !!(await this.declaredSchemaRow(schemaName));
+  }
+
+  private async declaredSchemaRow(schemaName: string) {
+    return this.models['_DeclaredSchema'].findOne(
+      { name: schemaName },
       { readPreference: 'primary' },
     );
-    if (model) {
-      schema.modelOptions.indexes = keepDeclaredIndexExtras(
-        schema.modelOptions.indexes ?? [],
-        model.modelOptions?.indexes,
-        indexNameCollection(schema),
-      );
-      await this.models['_DeclaredSchema'].findByIdAndUpdate(model._id, {
-        name: schema.name,
-        fields: schema.fields,
-        parentSchema: schema.parentSchema,
-        extensions: (schema as ConduitDatabaseSchema).extensions, // @dirty-type-cast
-        compiledFields: (schema as ConduitDatabaseSchema).compiledFields, // @dirty-type-cast
-        modelOptions: schema.modelOptions,
-        ownerModule: schema.ownerModule,
-        collectionName: schema.collectionName,
-      });
-    } else {
-      await this.models['_DeclaredSchema'].create({
-        name: schema.name,
-        fields: schema.fields,
-        parentSchema: schema.parentSchema,
-        extensions: (schema as ConduitDatabaseSchema).extensions, // @dirty-type-cast
-        compiledFields: (schema as ConduitDatabaseSchema).compiledFields, // @dirty-type-cast
-        modelOptions: schema.modelOptions,
-        ownerModule: schema.ownerModule,
-        collectionName: schema.collectionName,
-      });
-    }
   }
 
   protected addSchemaPermissions(schema: ConduitSchema) {

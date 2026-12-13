@@ -64,6 +64,7 @@ import { isArray, isEqual } from 'lodash-es';
 import { parseSchema } from 'mongodb-schema';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import { isStaleSchemaSync } from '../../utils/schemaPublishing.js';
 
 const VIEW_LOCK_TTL_MS = 60_000;
 const VIEW_READINESS_TIMEOUT_MS = 5_000;
@@ -648,10 +649,20 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     callerModule: string,
     instanceSync: boolean,
   ): Promise<string> {
+    // A delete announced by another instance that lost a race against a re-creation
+    // (the schema is declared again) must not remove the model.
+    if (
+      instanceSync &&
+      isStaleSchemaSync('delete', await this.isSchemaDeclared(schemaName))
+    ) {
+      return 'Instance synchronized!';
+    }
     if (!this.models?.[schemaName]) throw new ModuleError(errors.SCHEMA_NOT_FOUND);
     if (instanceSync) {
       delete this.models[schemaName];
       this.mongoose.connection.deleteModel(schemaName);
+      // forgotten like on the instance that deleted it: a re-creation is a new schema
+      this.registeredSchemas.delete(schemaName);
       return 'Instance synchronized!';
     }
     if (this.models[schemaName].originalSchema.ownerModule !== callerModule) {

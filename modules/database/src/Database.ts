@@ -1455,12 +1455,7 @@ export default class DatabaseModule extends ManagedModule<Config> {
             return;
           }
           delete (syncSchema as any).fieldHash;
-          await this._activeAdapter.createSchemaFromAdapter(
-            syncSchema,
-            false,
-            false,
-            true,
-          );
+          await this._activeAdapter.applyPeerSchema(syncSchema);
         } catch (e) {
           ConduitGrpcSdk.Logger.error(
             `Failed to synchronize created schema: ${parseErrorPayload(e).message}`,

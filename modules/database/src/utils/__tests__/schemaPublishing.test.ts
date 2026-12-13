@@ -1,5 +1,9 @@
 import { describe, expect, it } from '@jest/globals';
-import { shouldApplyIncomingSchema, shouldPublishSchema } from '../schemaPublishing.js';
+import {
+  isStaleSchemaSync,
+  shouldApplyIncomingSchema,
+  shouldPublishSchema,
+} from '../schemaPublishing.js';
 
 describe('shouldPublishSchema', () => {
   it('publishes by default (unchanged behaviour)', () => {
@@ -23,5 +27,20 @@ describe('shouldApplyIncomingSchema', () => {
   });
   it('applies other schemas', () => {
     expect(shouldApplyIncomingSchema('Users', system)).toBe(true);
+  });
+});
+
+describe('isStaleSchemaSync', () => {
+  it('a create is stale once the declared schema is gone', () => {
+    expect(isStaleSchemaSync('create', false)).toBe(true);
+    expect(isStaleSchemaSync('create', true)).toBe(false);
+  });
+  it('a delete is stale once the schema is declared again', () => {
+    expect(isStaleSchemaSync('delete', true)).toBe(true);
+    expect(isStaleSchemaSync('delete', false)).toBe(false);
+  });
+  it('applies the message when the state could not be looked up', () => {
+    expect(isStaleSchemaSync('create', undefined)).toBe(false);
+    expect(isStaleSchemaSync('delete', undefined)).toBe(false);
   });
 });

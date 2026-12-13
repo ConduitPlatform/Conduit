@@ -80,6 +80,8 @@ import {
 } from '../utils/indexes.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import { isStaleSchemaSync } from '../../utils/schemaPublishing.js';
+import { isDeadlockError, retryOnConcurrentDdl } from '../../utils/concurrentDdl.js';
 import { detectColumnDrift, LiveColumn, ModelColumn } from './utils/schemaDrift.js';
 import {
   DedupeDialect,
@@ -102,6 +104,11 @@ import {
 } from './utils/columnAlter.js';
 
 const sqlSchemaName = process.env.SQL_SCHEMA ?? 'public';
+
+const ddlSleep = (ms: number) =>
+  new Promise<void>(resolve => {
+    setTimeout(resolve, ms).unref();
+  });
 
 export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> {
   connectionUri: string;
@@ -299,6 +306,23 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     return schema;
   }
 
+  /**
+   * Another replica creating the same table, column or index at the same moment fails
+   * one of the two DDL statements (Postgres/MySQL do not make `CREATE TABLE IF NOT
+   * EXISTS` or `ADD COLUMN` atomic against each other). `sync` is idempotent: it looks
+   * at what exists and adds what is missing, so running it again after the peer
+   * finished is the correct answer to that failure.
+   */
+  private ddlRetrying<T>(schemaName: string, task: () => Promise<T>): Promise<T> {
+    return retryOnConcurrentDdl(task, {
+      sleep: ddlSleep,
+      onRetry: (error, attempt) =>
+        ConduitGrpcSdk.Logger.warn(
+          `Concurrent DDL on ${schemaName} (attempt ${attempt}): ${(error as Error).message}; retrying`,
+        ),
+    });
+  }
+
   getCollectionName(schema: ConduitSchema) {
     return schema.collectionName && schema.collectionName !== ''
       ? schema.collectionName
@@ -372,7 +396,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
         isInstanceSync;
       // do not sync extracted schemas
       if (isNil(noSync) || !noSync) {
-        await this.models[schema.name].sync();
+        await this.ddlRetrying(schema.name, () => this.models[schema.name].sync());
       } else {
         this.models[schema.name].synced = true;
       }
@@ -405,10 +429,20 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     callerModule: string = 'database',
     instanceSync = false,
   ): Promise<string> {
+    // A delete announced by another instance that lost a race against a re-creation
+    // (the schema is declared again) must not remove the model.
+    if (
+      instanceSync &&
+      isStaleSchemaSync('delete', await this.isSchemaDeclared(schemaName))
+    ) {
+      return 'Instance synchronized!';
+    }
     if (!this.models?.[schemaName]) throw new ModuleError(errors.SCHEMA_NOT_FOUND);
     if (instanceSync) {
       delete this.models[schemaName];
       delete this.sequelize.models[schemaName];
+      // forgotten like on the instance that deleted it: a re-creation is a new schema
+      this.registeredSchemas.delete(schemaName);
       return 'Instance synchronized!';
     }
     if (this.models[schemaName].originalSchema.ownerModule !== callerModule) {
@@ -514,10 +548,15 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
         continue;
       }
       try {
-        await queryInterface.addIndex(collectionName, {
-          fields: sqlEngineIndexFields(index, schemaFields),
-          ...index.options,
-        });
+        // "already exists" is handled below; only a deadlock with a peer is retried
+        await retryOnConcurrentDdl(
+          () =>
+            queryInterface.addIndex(collectionName, {
+              fields: sqlEngineIndexFields(index, schemaFields),
+              ...index.options,
+            }),
+          { sleep: ddlSleep, isRetryable: isDeadlockError },
+        );
         applied.push(index);
         live.push(index);
       } catch (e) {
@@ -821,7 +860,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
    * admin API, where removing or retyping a field is the intent.
    */
   async syncSchema(name: string) {
-    await this.models[name].model.sync({ alter: true });
+    await this.ddlRetrying(name, () => this.models[name].model.sync({ alter: true }));
   }
 
   /**
@@ -839,7 +878,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     const schema = this.models[name];
     if (!schema) throw new ModuleError(errors.SCHEMA_NOT_FOUND);
     if (schema.isView) return;
-    await schema.sync();
+    await this.ddlRetrying(name, () => schema.sync());
     try {
       const models = [schema.model];
       for (const value of Object.values(schema.extractedRelations)) {

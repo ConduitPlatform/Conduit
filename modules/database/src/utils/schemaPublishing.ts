@@ -17,3 +17,19 @@ export function shouldApplyIncomingSchema(
 ): boolean {
   return !systemSchemaNames.has(name);
 }
+
+/**
+ * Bus messages from different replicas are not ordered against each other, or against
+ * the database writes they announce. A create/delete message that lost the race is
+ * recognisable by the shared truth, the `_DeclaredSchema` row: a create is stale when
+ * the row is gone again (deleted since), a delete is stale when the row exists again
+ * (re-created since). `declared` is undefined when it could not be looked up, then
+ * the message is applied as before.
+ */
+export function isStaleSchemaSync(
+  event: 'create' | 'delete',
+  declared: boolean | undefined,
+): boolean {
+  if (declared === undefined) return false;
+  return event === 'create' ? !declared : declared;
+}
