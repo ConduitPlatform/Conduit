@@ -10,6 +10,6 @@ export function socketPushFailed(err: unknown) {
   if (now - lastWarnedAt < WARN_EVERY_MS) return;
   lastWarnedAt = now;
   ConduitGrpcSdk.Logger.warn(
-    `Socket push to the router failed: ${(err as Error)?.message ?? err}`,
+    `Socket push to the router failed: ${(err as Error)?.message ?? err} (repeats suppressed for 10s)`,
   );
 }

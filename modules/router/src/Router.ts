@@ -152,9 +152,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private _storedChains: StoredChainIndex | null = null;
   // Declared chains, state generations and pending state writes per url.
   private _registry = new RouteRegistry();
-  private markUnapplied(url: string) {
-    this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
-  }
   private _announce = new AnnounceLimiter(this.stateSyncIntervalMs());
   private get _registeredBase() {
     return this._registry.base;
@@ -321,6 +318,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   // most once per state sync interval.
   private requestAnnounce() {
     if (this._announce.request(Date.now())) this.announceStarted();
+  }
+
+  private markUnapplied(url: string) {
+    this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
   }
 
   private stateSyncIntervalMs() {
@@ -1288,7 +1289,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         throw err;
       }
     }
-    // The rows kept changing; give up until the next apply.
+    // The rows kept changing: the chain served is written back to the state, this apply
+    // fails and the next one starts over.
     await this.updateStateForMiddlewarePatch(
       this.getGrpcRoute(url, routeIndex).options!.middlewares ?? [],
       path,

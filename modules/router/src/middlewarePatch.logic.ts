@@ -1139,7 +1139,7 @@ export function rolledBack(seen: EntryToken | undefined, entry: EntryToken): boo
  * otherwise). The state decides, never a replica's own count, except for a rollback:
  *  - without a pending registration a differing entry is taken, unless its token is
  *    lower than the one seen: the state lost a write, the held copy is newer, and is
- *    written back (the module may not register it again)
+ *    written back (the modules are asked to register it again)
  *  - a missing entry is restored by the repair of missing entries (first writer wins)
  *  - a pending registration is written if the state still is as it was when the module
  *    registered (or the entry is gone); if the token moved someone registered after it:

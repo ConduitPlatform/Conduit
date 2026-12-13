@@ -3,8 +3,7 @@
  * that modules announce their config schema and admin routes again: its shared state
  * lost or went back on registrations, and the modules know the newest ones. Modules
  * re-register with core only after a new core instance id, so nothing else tells them.
- * Cores of earlier versions never publish it. Pure on purpose (tested without the rest
- * of the package).
+ * Cores of earlier versions never publish it.
  */
 export const CORE_REPLAY_REQUESTED_CHANNEL = 'core:replay-requested';
 

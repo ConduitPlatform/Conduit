@@ -4,8 +4,7 @@
  * the state lost or went back on something the modules may know better: they never
  * learn of it otherwise, as they re-register only after a new core instance id. The
  * router does the same for client routes with `router:started`. Modules without a
- * subscriber ignore it, and cores of earlier versions never publish it. Pure on
- * purpose (tested without the rest of the package).
+ * subscriber ignore it, and cores of earlier versions never publish it.
  */
 export const CORE_REPLAY_REQUESTED_CHANNEL = 'core:replay-requested';
 

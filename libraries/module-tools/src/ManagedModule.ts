@@ -72,6 +72,10 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
   private _shutdownHandlersInstalled = false;
   private _cancelReplays?: () => void;
   private _disposeReRegistered?: () => void;
+  private _coreReplay?: { trigger(): void };
+  private _routerReplay?: { trigger(): void };
+  private _busListenersInstalled = false;
+  private _replayDisposers: (() => void)[] = [];
 
   protected constructor(moduleName: string, peerManifestRoot?: string) {
     super(moduleName);
@@ -196,6 +200,8 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     const routerReplay = schedulerFor('the routes to the router', () =>
       this.replayClientRoutes(),
     );
+    this._coreReplay = coreReplay;
+    this._routerReplay = routerReplay;
     this._cancelReplays = () => {
       coreReplay.cancel();
       routerReplay.cancel();
@@ -206,7 +212,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
         listener: (info: { replayNeeded?: boolean }) => void,
       ) => () => void;
     };
-    const disposers: (() => void)[] = [];
+    const disposers = this._replayDisposers;
     const offReRegistered = sdk.onReRegistered?.(info => {
       // false: the core that answered is one this process already announced itself to.
       // Absent on older SDK versions, which tell nothing: announce.
@@ -227,42 +233,57 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
         ),
       );
     }
-    // The router also says so itself when it is ready for registrations; the rising edge
-    // above only sees it when the module's health check observed the router down in
-    // between, which a fast restart or a replica takeover does not show.
-    const bus = this.grpcSdk.bus;
-    // Core asks the same way when its shared state lost or went back on something it
-    // holds (a failover, FLUSHALL), which no module could see: through the scheduler
-    // above, so it shares its quiet window and minimum interval with the replays of a
-    // re-registration. Older cores never ask.
-    if (bus) {
-      bus.subscribe(
-        CORE_REPLAY_REQUESTED_CHANNEL,
-        createCoreReplayRequestedHandler({
-          isShuttingDown: () => this.shuttingDown,
-          isRegistered: () => this.registered,
-          trigger: () => coreReplay.trigger(),
-        }),
-        CORE_REPLAY_SUBSCRIBER,
-      );
-      disposers.push(() => this.grpcSdk.bus?.unsubscribe(CORE_REPLAY_SUBSCRIBER));
-    }
-    if (bus && this.name !== 'router') {
-      bus.subscribe(
-        ROUTER_STARTED_CHANNEL,
-        createRouterStartedHandler({
-          isRouter: false,
-          isShuttingDown: () => this.shuttingDown,
-          hasClientRoutes: () => RoutingManager.hasRegistered('client'),
-          trigger: () => routerReplay.trigger(),
-        }),
-        ROUTER_STARTED_SUBSCRIBER,
-      );
-      disposers.push(() => this.grpcSdk.bus?.unsubscribe(ROUTER_STARTED_SUBSCRIBER));
-    }
     this._disposeReRegistered = () => {
-      for (const d of disposers) d();
+      for (const d of this._replayDisposers) d();
     };
+  }
+
+  /**
+   * The bus replay requests. The event bus only exists once `initializeEventBus` ran
+   * (during the pre-register lifecycle), later than the rest of the replay wiring, so
+   * this is called right after it. Once.
+   */
+  private installBusReplayListeners() {
+    const coreReplay = this._coreReplay;
+    const routerReplay = this._routerReplay;
+    if (this._busListenersInstalled || this.shuttingDown) return;
+    if (!coreReplay || !routerReplay) return;
+    const bus = this.grpcSdk.bus;
+    if (!bus) return;
+    this._busListenersInstalled = true;
+    // Core asks when its shared state lost or went back on something it holds (a
+    // failover, FLUSHALL), which no module could see: through the same scheduler as a
+    // re-registration, so they share its quiet window and minimum interval. Older cores
+    // never ask.
+    bus.subscribe(
+      CORE_REPLAY_REQUESTED_CHANNEL,
+      createCoreReplayRequestedHandler({
+        isShuttingDown: () => this.shuttingDown,
+        isRegistered: () => this.registered,
+        trigger: () => coreReplay.trigger(),
+      }),
+      CORE_REPLAY_SUBSCRIBER,
+    );
+    this._replayDisposers.push(() =>
+      this.grpcSdk.bus?.unsubscribe(CORE_REPLAY_SUBSCRIBER),
+    );
+    if (this.name === 'router') return;
+    // The router also says so itself when it is ready for registrations; the rising edge
+    // watched above only sees it when the module's health check observed the router down
+    // in between, which a fast restart or a replica takeover does not show.
+    bus.subscribe(
+      ROUTER_STARTED_CHANNEL,
+      createRouterStartedHandler({
+        isRouter: false,
+        isShuttingDown: () => this.shuttingDown,
+        hasClientRoutes: () => RoutingManager.hasRegistered('client'),
+        trigger: () => routerReplay.trigger(),
+      }),
+      ROUTER_STARTED_SUBSCRIBER,
+    );
+    this._replayDisposers.push(() =>
+      this.grpcSdk.bus?.unsubscribe(ROUTER_STARTED_SUBSCRIBER),
+    );
   }
 
   /** One replay pass towards core. Rejects only when core does not answer `configure`. */
@@ -637,6 +658,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     this._moduleState = ModuleLifecycleStage.PRE_SERVER_START;
     await this.preServerStart();
     await this.grpcSdk.initializeEventBus();
+    this.installBusReplayListeners();
     await this.handleConfigSyncUpdate();
     await this.registerMetrics();
     await this.startGrpcServer();

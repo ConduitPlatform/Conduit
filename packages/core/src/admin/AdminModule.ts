@@ -601,7 +601,7 @@ export default class AdminModule {
   // registration to the other cores. Bus messages can be lost or reordered, so the state
   // entry wins: on every state sync a core takes an entry that differs from what it holds,
   // writes back an entry that Redis lost, and retries a registration whose state write
-  // failed. Each entry has a generation number that grows with every write. A retry only
+  // failed (a retry also writes the entry again when it is gone). Each entry has a generation number that grows with every write. A retry only
   // succeeds if the entry still has the generation the module registered on, so it cannot
   // overwrite a later registration. If Redis went back to a lower generation (failover,
   // restore), the core writes its own copy back and asks modules to register again.
@@ -713,7 +713,6 @@ export default class AdminModule {
             restore: true,
             expect: entryToken(entry),
           });
-          this.replayRequester.request();
         } else if (action === 'clear') {
           this._registry.written(url, entryToken(entry));
         } else if (action === 'retry') {
@@ -1098,6 +1097,8 @@ export default class AdminModule {
         else if (origin.restore) this._registry.written(url, token);
         if (result.changed) {
           this.publishAdminRouteData(routes, url, moduleName, declared, token);
+          // the copy written back may not be the module's newest: it knows, ask it
+          if (origin.restore) this.replayRequester.request();
         }
         ConduitGrpcSdk.Logger.log('Updated state');
       })
@@ -1420,7 +1421,8 @@ export default class AdminModule {
         throw err;
       }
     }
-    // The rows kept changing; give up until the next apply.
+    // The rows kept changing: the chain served is written back to the state, this apply
+    // fails and the next one starts over.
     await this.updateStateForMiddlewarePatch(
       this.getGrpcRoute(url, routeIndex)!.options!.middlewares ?? [],
       path,
@@ -1574,7 +1576,10 @@ export default class AdminModule {
     }
   }
 
-  /** Stops the scheduled stored-middleware apply. */
+  /**
+   * Shutdown: stops the scheduled stored-middleware apply and, through `stopped`, the
+   * state sync, replay requests and config handling.
+   */
   stopBackground() {
     this.stopped = true;
     if (this._refreshTimeout) {
