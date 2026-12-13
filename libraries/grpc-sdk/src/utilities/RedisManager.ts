@@ -11,6 +11,32 @@ function isCluster(details: unknown): details is RedisClusterDetails {
   return !!details && Object.prototype.hasOwnProperty.call(details, 'nodes');
 }
 
+/** TCP keep-alive idle time given to standalone/Sentinel clients unless configured. */
+export const DEFAULT_REDIS_KEEP_ALIVE_MS = 10_000;
+
+/**
+ * Connection defaults for standalone and Sentinel configs; any value present in the
+ * config (including `false`/`0`) wins. Cluster configs must not go through this.
+ *
+ * - `failoverDetector` (Sentinel only): a master that freezes without closing its
+ *   sockets (paused container, SIGSTOP, partition) is otherwise only left once a
+ *   command times out; with it ioredis subscribes to `+switch-master` on the sentinels
+ *   and drops the old master connection as soon as a failover is announced.
+ * - `keepAlive`: lets the kernel notice a dead peer (host loss, partition). It does not
+ *   help against a frozen process, whose kernel still acknowledges probes.
+ *
+ * There is deliberately no `commandTimeout` default: it would also fail blocking
+ * commands (BullMQ workers' BZPOPMIN, XREAD BLOCK) and idle subscriber connections.
+ */
+export function withRedisConnectionDefaults(options: RedisOptions): RedisOptions {
+  const isSentinel = Array.isArray(options.sentinels) && options.sentinels.length > 0;
+  return {
+    ...options,
+    keepAlive: options.keepAlive ?? DEFAULT_REDIS_KEEP_ALIVE_MS,
+    ...(isSentinel ? { failoverDetector: options.failoverDetector ?? true } : {}),
+  };
+}
+
 /** At most one forced reconnect-and-resend per client in this window. */
 export const READONLY_RECONNECT_WINDOW_MS = 10_000;
 
@@ -156,7 +182,10 @@ export class RedisManager {
     } else {
       const { keyPrefix: p = '', ...options } = redisDetails ?? {};
       keyPrefix = p;
-      this.redisConnection = { ...options, maxRetriesPerRequest: null };
+      this.redisConnection = {
+        ...withRedisConnectionDefaults(options),
+        maxRetriesPerRequest: null,
+      };
     }
     // a separator keeps prefixes like 'app' and 'app2' from overlapping
     this.prefix = keyPrefix && !keyPrefix.endsWith(':') ? `${keyPrefix}:` : keyPrefix;

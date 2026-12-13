@@ -7,7 +7,9 @@ import {
   hasOutageLogger,
   createReadonlyReconnect,
   decideReadonlyReconnect,
+  DEFAULT_REDIS_KEEP_ALIVE_MS,
   RedisManager,
+  withRedisConnectionDefaults,
   withRedisKeyPrefix,
 } from './RedisManager.js';
 import { silenceClientErrors } from './redisHelpers.js';
@@ -285,5 +287,73 @@ describe('RedisManager failover handling', () => {
     const foreign = new EventEmitter();
     silenceClientErrors(foreign, 'x');
     assert.equal(foreign.listenerCount('error'), 1);
+  });
+});
+
+describe('connection defaults', () => {
+  const sentinels = [{ host: '127.0.0.1', port: 1 }];
+
+  it('enables failoverDetector and keepAlive for Sentinel configs', () => {
+    const o = withRedisConnectionDefaults({ sentinels, name: 'mymaster' });
+    assert.equal(o.failoverDetector, true);
+    assert.equal(o.keepAlive, DEFAULT_REDIS_KEEP_ALIVE_MS);
+    assert.equal(o.commandTimeout, undefined);
+  });
+
+  it('only sets keepAlive for standalone configs', () => {
+    const o = withRedisConnectionDefaults({ host: 'h' });
+    assert.equal(o.keepAlive, DEFAULT_REDIS_KEEP_ALIVE_MS);
+    assert.equal('failoverDetector' in o, false);
+    assert.equal(
+      'failoverDetector' in withRedisConnectionDefaults({ sentinels: [] }),
+      false,
+    );
+  });
+
+  it('lets explicit values win, including false and 0', () => {
+    const o = withRedisConnectionDefaults({
+      sentinels,
+      failoverDetector: false,
+      keepAlive: 0,
+    });
+    assert.equal(o.failoverDetector, false);
+    assert.equal(o.keepAlive, 0);
+    assert.equal(
+      withRedisConnectionDefaults({ sentinels, keepAlive: 500 }).keepAlive,
+      500,
+    );
+  });
+
+  it('does not mutate its input', () => {
+    const input = { sentinels };
+    withRedisConnectionDefaults(input);
+    assert.deepEqual(input, { sentinels });
+  });
+
+  it('RedisManager applies them to every client it creates, duplicates included', () => {
+    const m = new RedisManager({ sentinels, name: 'mymaster', lazyConnect: true });
+    const c = track(m.getClient({ keyPrefix: 'bus_' })) as Redis;
+    assert.equal(c.options.failoverDetector, true);
+    assert.equal(c.options.keepAlive, DEFAULT_REDIS_KEEP_ALIVE_MS);
+    assert.equal(c.options.maxRetriesPerRequest, null);
+    const d = track(c.duplicate());
+    assert.equal(d.options.failoverDetector, true);
+    const off = new RedisManager({
+      sentinels,
+      name: 'm',
+      lazyConnect: true,
+      failoverDetector: false,
+    });
+    assert.equal((track(off.getClient()) as Redis).options.failoverDetector, false);
+  });
+
+  it('leaves cluster options untouched', () => {
+    const m = new RedisManager({
+      nodes: [{ host: '127.0.0.1', port: 1 }],
+      options: { lazyConnect: true },
+    });
+    const c = track(m.getClient()) as Cluster;
+    assert.equal(c.options.redisOptions?.failoverDetector, undefined);
+    assert.equal(c.options.redisOptions?.keepAlive, undefined);
   });
 });

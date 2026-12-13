@@ -75,6 +75,17 @@ only need these variables if they should connect differently from Core.
 | `REDIS_CONFIG`                     | JSON ioredis options, or `{ "nodes": [...], "options": {...} }` for Redis Cluster. Takes precedence over `REDIS_HOST`/`REDIS_PORT`                                                                                                                                                        |
 | `REDIS_KEY_PREFIX`                 | Deployment-wide namespace for every Redis key **and** pub/sub channel (e.g. `tenant-a:`). Overrides a `keyPrefix` in `REDIS_CONFIG` (`options.keyPrefix` for cluster, with `options.redisOptions.keyPrefix` read as a fallback). Unset keeps the un-namespaced layout on standalone Redis |
 
+Connection defaults (standalone and Sentinel `REDIS_CONFIG`; Redis Cluster is left untouched): TCP
+`keepAlive` is `10000` ms, and with `sentinels` set `failoverDetector` is `true`, so a master that
+freezes without closing its sockets (paused container, SIGSTOP) is left as soon as the sentinels
+announce a failover instead of when the OS gives up on the socket. Any value in `REDIS_CONFIG`,
+including `false` or `0`, overrides them. `failoverDetector` opens up to `sentinelMaxConnections`
+(ioredis default 10) extra connections to the sentinels per Redis client Conduit creates. TCP
+keep-alive does not detect a frozen process, only a dead host or network. No `commandTimeout` is
+set, because it would also fail blocking commands (BullMQ workers) and idle subscribers; operators
+who want one can set `commandTimeout` in `REDIS_CONFIG` for the clients they care about at their
+own risk.
+
 A `:` is appended if the prefix doesn't end with one, so deployments like `a` and `ab` can't
 overlap. It is composed with Conduit's internal prefixes
 (`<prefix>bus_…`, `<prefix><module>_…`), BullMQ queues live under `<prefix>bull:…` (`<prefix>{bull}:…` on Redis Cluster if the prefix has no hash tag), Socket.IO adapter
