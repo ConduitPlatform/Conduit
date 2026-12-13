@@ -76,15 +76,37 @@ only need these variables if they should connect differently from Core.
 | `REDIS_KEY_PREFIX`                 | Deployment-wide namespace for every Redis key **and** pub/sub channel (e.g. `tenant-a:`). Overrides a `keyPrefix` in `REDIS_CONFIG` (`options.keyPrefix` for cluster, with `options.redisOptions.keyPrefix` read as a fallback). Unset keeps the un-namespaced layout on standalone Redis |
 
 Connection defaults (standalone and Sentinel `REDIS_CONFIG`; Redis Cluster is left untouched): TCP
-`keepAlive` is `10000` ms, and with `sentinels` set `failoverDetector` is `true`, so a master that
-freezes without closing its sockets (paused container, SIGSTOP) is left as soon as the sentinels
-announce a failover instead of when the OS gives up on the socket. Any value in `REDIS_CONFIG`,
-including `false` or `0`, overrides them. `failoverDetector` opens up to `sentinelMaxConnections`
-(ioredis default 10) extra connections to the sentinels per Redis client Conduit creates. TCP
+`keepAlive` is `10000` ms. Any value in `REDIS_CONFIG` overrides it (in ioredis any number, `0`
+included, enables keep-alive, `0` with the OS default delay; only `false` disables it). TCP
 keep-alive does not detect a frozen process, only a dead host or network. No `commandTimeout` is
 set, because it would also fail blocking commands (BullMQ workers) and idle subscribers; operators
 who want one can set `commandTimeout` in `REDIS_CONFIG` for the clients they care about at their
 own risk.
+
+**Sentinel failover watchdog.** A master that freezes without closing its sockets (paused
+container, SIGSTOP, partition) leaves every client stuck on it, because `maxRetriesPerRequest` is
+`null` and blocking commands never time out. For Sentinel configs (`sentinels` and `name` set,
+`role` not `slave`) `RedisManager` therefore runs one watchdog per process: every
+`REDIS_FAILOVER_CHECK_INTERVAL_MS` (default `3000`, `0` disables it) it asks the sentinels for the
+address of the configured master (`SENTINEL get-master-addr-by-name`) and, when it differs from the
+previous answer, reconnects every client the manager created, duplicates (BullMQ, the Socket.IO
+adapter) included; ioredis then resolves the new master itself. It reconnects nothing on the first
+answer, when the master is merely slow, when sentinels are unreachable (it keeps the last answer,
+logs one warning per outage and one info line on recovery), or when another master group monitored
+by the same sentinels fails over. At idle it costs one sentinel round trip per interval per
+process, over one extra connection to one sentinel (reused while it answers), and writes nothing
+to Redis and logs nothing. Commands in flight are resent and subscriptions restored like after any
+connection loss; a non-idempotent command whose reply was lost may therefore run twice, as with
+any reconnect. Measured with a paused master (`down-after-milliseconds 5000`): clients resume
+about 7.4 s after the pause, versus not until the master is unpaused with the watchdog off.
+
+ioredis' own `failoverDetector` is not enabled by default and stays available through
+`REDIS_CONFIG` (`"failoverDetector": true`). Caveats: it reconnects every client on **any**
+`+switch-master`, whatever the master name, so on sentinels monitoring several groups an unrelated
+failover drops Conduit's connections (pub/sub messages are lost in the gap); its internal sentinel
+connections have no error listener, so an unreachable sentinel prints raw
+`[ioredis] Unhandled error event` stack traces per client per retry; and it opens up to
+`sentinelMaxConnections` (default 10) extra connections to the sentinels per client.
 
 A `:` is appended if the prefix doesn't end with one, so deployments like `a` and `ab` can't
 overlap. It is composed with Conduit's internal prefixes
