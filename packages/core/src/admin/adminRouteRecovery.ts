@@ -9,6 +9,8 @@ export type PersistedAdminRoutes<T = unknown> = {
   moduleName?: string;
   /** Absent in entries written before the field existed. */
   declared?: DeclaredChains;
+  /** When the registration was stamped by the core that received it. */
+  registeredAt?: number;
 };
 
 /** Entries without the field, or with a damaged one, read as absent. */
@@ -43,11 +45,16 @@ export function readPersistedAdminRoutes<T = unknown>(
   const moduleName =
     typeof record.moduleName === 'string' ? record.moduleName : undefined;
   const declared = readDeclaredChains(record.declared);
+  const registeredAt =
+    typeof record.registeredAt === 'number' && Number.isFinite(record.registeredAt)
+      ? record.registeredAt
+      : undefined;
   return {
     routes: record.routes as T[],
     url: record.url,
     moduleName,
     ...(declared ? { declared } : {}),
+    ...(registeredAt !== undefined ? { registeredAt } : {}),
   };
 }
 
@@ -128,6 +135,7 @@ export function upsertAdminRoute<T>(
     url: entry.url,
     moduleName: entry.moduleName,
     ...(entry.declared ? { declared: entry.declared } : {}),
+    ...(entry.registeredAt !== undefined ? { registeredAt: entry.registeredAt } : {}),
   };
   if (index === -1) existing.push(stored);
   else existing[index] = stored;

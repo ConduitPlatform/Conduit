@@ -1,9 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import {
   applyStoredChain,
   declaredFromRoutes,
+  applyStateChains,
   declaredToAdopt,
+  keepDeclared,
+  newerRegistration,
+  routesWithoutMiddlewares,
+  staleStateChains,
   normalizeDeclared,
   effectiveChain,
   patchedRoute,
@@ -63,14 +69,13 @@ class Db {
       case 'deleteRow':
         this.rows = this.rows.filter(r => r._id !== w.id);
         break;
-      case 'createRecord':
-        this.records.push({ _id: `c${this.seq++}`, path: P, action: 'GET', ...w.data });
+      case 'setRecord':
+        if (this.records[0]) Object.assign(this.records[0], w.data);
+        else
+          this.records.push({ _id: `c${this.seq++}`, path: P, action: 'GET', ...w.data });
         break;
-      case 'updateRecord':
-        Object.assign(
-          this.records.find(r => r._id === w.id)!,
-          w.data,
-        );
+      case 'clearRecord':
+        this.records = [];
         break;
       case 'deleteRecord':
         this.records = this.records.filter(r => r._id !== w.id);
@@ -217,7 +222,11 @@ describe('reviewer case A: own removal of a name the module declares', () => {
     });
     // without it the row hides the module's declaration: the old own-removal decision
     const plan = patchOn(db, replica, undefined, ['x'], ROUTER, owners);
-    assert.deepEqual(plan.removed, ['authMiddleware']);
+    // it cannot tell whether the module declares authMiddleware: only the row goes
+    assert.deepEqual(plan.removed, []);
+    assert.deepEqual(plan.kept, ['authMiddleware']);
+    assert.deepEqual(plan.patched, ['authMiddleware', 'x']);
+    assert.deepEqual(db.rows, []);
   });
 
   it('own removal of a name the module does not declare still works', () => {
@@ -412,6 +421,154 @@ describe('record of another module', () => {
   });
 });
 
+describe('a stale served chain', () => {
+  const owners = { authMiddleware: AUTHN, x: 'other:5000', y: ROUTER };
+
+  it('is not what a patch is measured against when the declared chain is known', () => {
+    // reviewer stale.ts: declared [authMiddleware, x], nothing stored, this replica
+    // recovered [x] from a stale state entry
+    const db = new Db();
+    const base = ['authMiddleware', 'x'];
+    const stale: Replica = { served: ['x'], rows: [], record: undefined };
+    assert.throws(
+      () => patchOn(db, stale, base, ['x', 'y'], ROUTER, owners),
+      /PERMISSION_DENIED authMiddleware/,
+    );
+    assert.deepEqual(db.rows, []);
+    // asked for against the chain the module declared, the same patch is fine
+    const plan = patchOn(
+      db,
+      snapshot(db, base),
+      base,
+      ['authMiddleware', 'x', 'y'],
+      ROUTER,
+      owners,
+    );
+    assert.deepEqual(effectiveChain(base, db.rows, db.record), plan.patched);
+  });
+
+  it('still stands in for the data when nothing declares the base (legacy)', () => {
+    const db = new Db();
+    const plan = patchOn(
+      db,
+      { served: ['x'], rows: [], record: undefined },
+      undefined,
+      ['x', 'y'],
+      ROUTER,
+      owners,
+    );
+    assert.deepEqual(plan.current, ['x']);
+  });
+});
+
+describe('legacy replicas fail closed', () => {
+  const owners = { authMiddleware: AUTHN, x: 'other:5000' };
+
+  it('an owner removal of a hidden name is recorded, so that a registration keeps it removed', () => {
+    const db = new Db();
+    const row = {
+      _id: 'r',
+      path: P,
+      action: 'GET',
+      middleware: 'x',
+      position: 1,
+      owner: ROUTER,
+    };
+    db.rows.push(row);
+    // x is declared by the module and sits behind a row of the router's; its owner removes it
+    const plan = patchOn(
+      db,
+      { served: ['authMiddleware', 'x'], rows: db.rows, record: undefined },
+      undefined,
+      ['authMiddleware'],
+      'other:5000',
+      owners,
+    );
+    assert.deepEqual(plan.chain?.removed, ['x']);
+    assert.deepEqual(effectiveChain(['authMiddleware', 'x'], db.rows, db.record), [
+      'authMiddleware',
+    ]);
+  });
+
+  it('earlier removals survive a write of a replica that cannot check them', () => {
+    const db = new Db();
+    db.records.push({
+      _id: 'c',
+      path: P,
+      action: 'GET',
+      base: ['authMiddleware', 'x'],
+      removed: ['authMiddleware'],
+      order: ['x'],
+    });
+    patchOn(
+      db,
+      { served: ['x'], rows: [], record: db.record },
+      undefined,
+      ['x', 'y'],
+      ROUTER,
+      owners,
+    );
+    assert.deepEqual(db.record?.removed, ['authMiddleware']);
+  });
+});
+
+describe('registrations and the shared state', () => {
+  it('the newer stamp wins, an unstamped entry is the older', () => {
+    assert.equal(newerRegistration(1, 2), 'shared');
+    assert.equal(newerRegistration(2, 1), 'local');
+    assert.equal(newerRegistration(5, 5), 'same');
+    assert.equal(newerRegistration(undefined, undefined), 'same');
+    assert.equal(newerRegistration(5, undefined), 'local');
+    assert.equal(newerRegistration(undefined, 5), 'shared');
+  });
+
+  it('two replicas that each got a registration agree on the winner', () => {
+    // A stamped 10, B stamped 20: seen from A the state's is newer, from B it is its own
+    assert.equal(newerRegistration(10, 20), 'shared');
+    assert.equal(newerRegistration(20, 10), 'local');
+  });
+
+  it('keeps the declared chain when an entry brings none, unless it is another chain', () => {
+    assert.deepEqual(keepDeclared(['a', 'b'], ['b', 'a', 'x']), ['a', 'b']);
+    assert.equal(keepDeclared(['a', 'b'], ['a']), undefined);
+    assert.equal(keepDeclared(undefined, ['a']), undefined);
+  });
+
+  it('finds and repairs the chains a state holds that the declared chain does not give', () => {
+    const route = (path: string, middlewares: string[]) => ({
+      options: { path, action: 'GET', middlewares },
+    });
+    const state = {
+      routes: [
+        { url: 'm:1', routes: [route('/a', ['x']), route('/b', ['y'])] },
+        { url: 'n:1', routes: [route('/c', ['z'])] },
+      ],
+    };
+    const expected = new Map([
+      ['GET /a', ['authMiddleware', 'x']],
+      ['GET /b', ['y']],
+    ]);
+    const stale = staleStateChains(state.routes, key => expected.get(key));
+    assert.deepEqual(stale, [
+      { path: '/a', action: 'GET', chain: ['authMiddleware', 'x'] },
+    ]);
+    const repaired = applyStateChains(state, stale);
+    assert.equal(repaired.changed, 1);
+    assert.deepEqual(
+      staleStateChains(repaired.state.routes, key => expected.get(key)),
+      [],
+    );
+    // a state repaired meanwhile is not written again
+    assert.equal(applyStateChains(repaired.state, stale).changed, 0);
+  });
+
+  it('compares routes apart from their chains', () => {
+    const a = [{ options: { path: '/a', action: 'GET', middlewares: ['x'] } }];
+    const b = [{ options: { path: '/a', action: 'GET', middlewares: ['y'] } }];
+    assert.deepEqual(routesWithoutMiddlewares(a), routesWithoutMiddlewares(b));
+  });
+});
+
 describe('declared chains in shared entries', () => {
   it('are adopted only where they differ, never written', () => {
     const held = new Map([['GET /a', ['x']]]);
@@ -438,6 +595,7 @@ describe('patchWrites', () => {
   it('orders additions before removals', () => {
     const plan = {
       patched: ['n', 'a'],
+      base: ['a'],
       injectedRows: ['n'],
       deletedRows: ['m'],
       chain: { path: P, action: 'GET', base: ['a'], removed: [], order: ['n', 'a'] },
@@ -453,17 +611,52 @@ describe('patchWrites', () => {
     );
     assert.deepEqual(
       ops.map(w => w.op),
-      ['createRow', 'updateRecord', 'deleteRow', 'deleteRecord'],
+      ['setRecord', 'createRow', 'deleteRow', 'deleteRecord'],
     );
   });
 
-  it('deletes the record before the rows when the rows reproduce the chain', () => {
-    const plan = { patched: ['a'], injectedRows: [], deletedRows: ['m'], chain: null };
+  it('keeps the record until the rows are gone when the rows then reproduce the chain', () => {
+    const plan = {
+      patched: ['a'],
+      base: ['a'],
+      injectedRows: [],
+      deletedRows: ['m'],
+      chain: null,
+    };
     const ops = patchWrites(plan, docs([['m', 0]]), [{ _id: 'c1' }]);
     assert.deepEqual(
       ops.map(w => w.op),
-      ['deleteRecord', 'deleteRow'],
+      ['setRecord', 'deleteRow', 'clearRecord'],
     );
+  });
+
+  it('writes the new order first when rows are inserted before existing ones', () => {
+    // reviewer prefix2: [authMiddleware, rbac(row), x], y injected at the front
+    const base = ['authMiddleware', 'x'];
+    const rows = [{ _id: 'r0', middleware: 'rbac', position: 1 }];
+    const old = effectiveChain(base, rows, undefined);
+    const plan = {
+      patched: ['y', ...old],
+      base,
+      injectedRows: ['y'],
+      deletedRows: [],
+      chain: null,
+    };
+    const ops = patchWrites(plan, rows, [], ROUTER);
+    assert.deepEqual(
+      ops.map(w => w.op),
+      ['setRecord', 'createRow', 'moveRow', 'clearRecord'],
+    );
+    // after the first write alone the old order is served; after the second, the new one
+    const db = new Db();
+    db.rows = rows.map(r => ({ ...r, path: P, action: 'GET' }));
+    db.write(ops[0]);
+    assert.deepEqual(
+      effectiveChain(base, db.rows, db.record),
+      ['y', ...old].filter(n => n !== 'y'),
+    );
+    db.write(ops[1]);
+    assert.deepEqual(effectiveChain(base, db.rows, db.record), ['y', ...old]);
   });
 });
 
@@ -747,6 +940,14 @@ describe('fuzz: stored patches (fixed seeds)', () => {
                 .join(',')})`,
             );
           }
+          // and the middlewares both chains hold stay in the order of one of them
+          const inChain = (list: string[]) => list.filter(name => common.includes(name));
+          const order = inChain(chain);
+          assert.ok(
+            isDeepStrictEqual(order, inChain(before)) ||
+              isDeepStrictEqual(order, inChain(op.plan.patched)),
+            `seed ${seed}: order ${order} after ${n}/${writes.length} writes is neither ${inChain(before)} nor ${inChain(op.plan.patched)} ${JSON.stringify([w.base, before, op.plan.patched, op.dbBefore.rows, op.dbBefore.records, writes])}`,
+          );
         }
       });
     }

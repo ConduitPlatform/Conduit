@@ -5,6 +5,8 @@ export interface StateRouteEntry {
   routes: unknown[];
   /** The chains the module declared, by route; absent in entries older than the field. */
   declared?: DeclaredChains;
+  /** When the registration was stamped by the replica that received it. */
+  registeredAt?: number;
 }
 
 export interface RouterState {
@@ -49,13 +51,19 @@ export function addMissingRoutes(
   held: Readonly<Record<string, readonly unknown[]>>,
   registeredUrls: ReadonlySet<string>,
   declaredOf?: (url: string) => DeclaredChains | undefined,
+  registeredAt?: (url: string) => number | undefined,
 ): { state: RouterState; added: string[] } {
   const added = urlsMissingFromState(held, state, registeredUrls);
   if (added.length === 0) return { state, added };
   const routes = Array.isArray(state.routes) ? [...state.routes] : [];
   for (const url of added) {
     const declared = declaredOf?.(url);
-    routes.push({ url, routes: [...held[url]], ...(declared ? { declared } : {}) });
+    routes.push({
+      url,
+      routes: [...held[url]],
+      ...(declared ? { declared } : {}),
+      ...(registeredAt?.(url) !== undefined ? { registeredAt: registeredAt?.(url) } : {}),
+    });
   }
   return { state: { ...state, routes }, added };
 }
@@ -71,6 +79,7 @@ export function upsertRouteEntry(
   routes: unknown[],
   same: (a: unknown, b: unknown) => boolean,
   declared?: DeclaredChains,
+  registeredAt?: number,
 ): { state: RouterState; changed: boolean } {
   const base: RouterState = state && typeof state === 'object' ? state : {};
   const entries = Array.isArray(base.routes) ? [...base.routes] : [];
@@ -84,7 +93,12 @@ export function upsertRouteEntry(
   ) {
     return { state: base, changed: false };
   }
-  const entry = { routes, url, ...(declared ? { declared } : {}) };
+  const entry = {
+    routes,
+    url,
+    ...(declared ? { declared } : {}),
+    ...(registeredAt !== undefined ? { registeredAt } : {}),
+  };
   if (index !== -1) entries[index] = entry;
   else entries.push(entry);
   return { state: { ...base, routes: entries }, changed: true };

@@ -186,3 +186,33 @@ describe('declared chains in route entries', () => {
     assert.deepEqual(result.state.routes, [{ url: 'a:1', routes: [r('a')], declared }]);
   });
 });
+
+describe('registration stamps in route entries', () => {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const declared = { 'GET /a': ['x'] };
+
+  it('are written with a change and are no change by themselves', () => {
+    const first = upsertRouteEntry(null, 'a:1', [r('a')], same, declared, 100);
+    assert.equal(first.state.routes![0].registeredAt, 100);
+    // a replay of the same content at another time writes and publishes nothing
+    assert.equal(
+      upsertRouteEntry(first.state, 'a:1', [r('a')], same, declared, 200).changed,
+      false,
+    );
+    // new content carries the new stamp
+    const next = upsertRouteEntry(first.state, 'a:1', [r('b')], same, declared, 300);
+    assert.equal(next.changed, true);
+    assert.equal(next.state.routes![0].registeredAt, 300);
+  });
+
+  it('are written back with the entries that were missing', () => {
+    const result = addMissingRoutes(
+      { routes: [] },
+      { 'a:1': [r('a')] },
+      registered,
+      () => declared,
+      () => 100,
+    );
+    assert.equal(result.state.routes![0].registeredAt, 100);
+  });
+});

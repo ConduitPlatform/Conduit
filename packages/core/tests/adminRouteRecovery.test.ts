@@ -243,3 +243,20 @@ describe('declared chains in admin route entries', () => {
     assert.equal(isAdminRouteStored(legacy, { ...base(), declared }), false);
   });
 });
+
+describe('registration stamps in admin route entries', () => {
+  const base = (): PersistedAdminRoutes<Route> =>
+    entry(authenticationUrl, 'authentication', ['/a']);
+
+  it('are stored and read back; a non-number reads as absent', () => {
+    const state = upsertAdminRoute(null, { ...base(), registeredAt: 100 });
+    assert.equal(adminRoutesFromState(state)[0].registeredAt, 100);
+    const garbage = { routes: [{ ...base(), registeredAt: 'now' }] };
+    assert.equal(adminRoutesFromState(garbage)[0].registeredAt, undefined);
+  });
+
+  it('are no change by themselves', () => {
+    const state = upsertAdminRoute(null, { ...base(), registeredAt: 100 });
+    assert.equal(isAdminRouteStored(state, { ...base(), registeredAt: 200 }), true);
+  });
+});
