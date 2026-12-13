@@ -67,14 +67,14 @@ import {
   indexStoredChains,
   indexStoredMiddleware,
   parseMiddlewarePatchedEvent,
-  patchedRoute,
+  patchWrites,
+  planMiddlewarePatch,
   reappliedChain,
   planRegistration,
   planTrustedRegistration,
   RegistrationPlan,
   routeKey,
   sameRoutes,
-  splitOwnRemovals,
   StoredChain,
   StoredChainIndex,
   StoredMiddleware,
@@ -136,6 +136,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private _storedMiddleware: StoredPatchIndex | null = null;
   // The same for the removals and orders of patches (AppMiddlewareChain), read together.
   private _storedChains: StoredChainIndex | null = null;
+  // The chain each route was registered with (before stored patches), by `routeKey`.
+  // Absent for routes that arrived by the bus or the state: those carry a patched chain.
+  private _registeredBase = new Map<string, string[]>();
   private _refreshTimeout: NodeJS.Timeout | null = null;
   private _middlewareRetries = 0;
   private _stateSyncTimer: NodeJS.Timeout | null = null;
@@ -543,6 +546,15 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           onSkipped: name => this.warnSkippedMiddleware(name),
           chains: this._storedChains,
         });
+    // what the module declares, not what the patches made of it: it tells a middleware
+    // the module declares from one an admin injected, whose removal is its own to make
+    for (const route of incoming) {
+      const options = route.options;
+      if (!options?.path || !options.action) continue;
+      const key = routeKey(options.action, options.path);
+      if (trusted) this._registeredBase.delete(key);
+      else this._registeredBase.set(key, [...(options.middlewares ?? [])]);
+    }
     if (!plan.changed) return plan;
     const routes = plan.routes;
     // the patches could not be applied to these definitions: the next run must retry the url
@@ -760,8 +772,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     // false: re-applying what is already stored, which must not be stored again
     persist = true,
   ) {
-    let injected: string[] = [];
-    let removed: string[] = [];
     /* When moduleUrl is missing, the function is triggered by the router's patchRouteMiddlewares endpoint handler
      moduleUrl is used for permission checks when removing a middleware that belongs to another module from a route */
     if (!moduleUrl) {
@@ -772,100 +782,78 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       await this.refreshStoredMiddleware();
     }
     const { url, routeIndex } = this.findGrpcRoute(path, action);
-    const route = this.getGrpcRoute(url, routeIndex);
-    const key = routeKey(action, path);
     if (persist) {
-      // What a caller injected it may take out again, whoever registered the middleware.
-      const split = splitOwnRemovals(
-        route.options!.middlewares,
-        middlewares,
-        this._storedMiddleware?.get(key),
-        moduleUrl!,
-      );
-      const [injectedNow, removedOthers] = this._internalRouter.filterMiddlewaresPatch(
-        split.route,
-        middlewares,
-        moduleUrl!,
-      )!;
-      injected = injectedNow;
-      removed = [...removedOthers, ...split.own];
-    } else {
-      // Re-applying what is stored: removals of the stored record are not a caller's
-      // request, only what is injected has to be registered.
-      injected = middlewares.filter(m => !(route.options!.middlewares ?? []).includes(m));
-      this.assertRegistered(injected);
+      return this.storeAndApplyPatch(path, action, middlewares, moduleUrl!);
     }
-    const previous = [...(route.options!.middlewares ?? [])];
+    const route = this.getGrpcRoute(url, routeIndex);
+    // Re-applying what is stored: removals of the stored record are not a caller's
+    // request, only what is injected has to be registered.
+    this.assertRegistered(
+      middlewares.filter(m => !(route.options!.middlewares ?? []).includes(m)),
+    );
     // State first: when it fails nothing was patched in memory, so this replica never
     // serves a middleware chain the caller was told failed
     await this.updateStateForMiddlewarePatch(middlewares, path, action);
-    if (!persist) {
-      // The chain was built before that await. A refresh may have changed the stored rows
-      // (and re-applied the route in memory) meanwhile: it is built again from what is
-      // held now, so that a middleware removed meanwhile is not put back.
-      middlewares = await this.settleStoredChain(
-        url,
-        routeIndex,
-        path,
-        action,
-        middlewares,
-      );
-    }
+    // The chain was built before that await. A refresh may have changed the stored rows
+    // (and re-applied the route in memory) meanwhile: it is built again from what is
+    // held now, so that a middleware removed meanwhile is not put back.
+    middlewares = await this.settleStoredChain(
+      url,
+      routeIndex,
+      path,
+      action,
+      middlewares,
+    );
     this.setGrpcRouteMiddleware(url, routeIndex, middlewares);
     this._internalRouter.patchRouteMiddlewares({
       path: path,
       action: action as ConduitRouteActions,
       middlewares: middlewares,
     });
-    if (!persist) return;
-    // The copy follows memory before the database write, so that a registration
-    // arriving meanwhile is not patched with the old rows; restored when the write fails.
-    const copyBefore = this._storedMiddleware?.get(key);
-    const chainBefore = this._storedChains?.get(key);
-    const patch = patchedRoute({
-      path,
-      action,
-      current: previous,
-      patched: middlewares,
-      injected,
-      removed,
-      rows: copyBefore,
-      chain: chainBefore,
-      owner: moduleUrl!,
-    });
-    this._storedMiddleware?.set(key, patch.rows);
-    if (patch.chain) this._storedChains?.set(key, patch.chain);
-    else this._storedChains?.delete(key);
+  }
+
+  /**
+   * A caller's patch. The decision (own removals, permissions, rows and record to write)
+   * is made inside the transaction on the rows and record as stored, never on this
+   * replica's copy: a lost bus message or a patch from another replica may have made it
+   * stale, and writing a record from it would undo that patch. Memory (the route, the
+   * copy) follows only what was written, after the commit, in one synchronous step.
+   */
+  private async storeAndApplyPatch(
+    path: string,
+    action: string,
+    middlewares: string[],
+    moduleUrl: string,
+  ) {
+    const key = routeKey(action, path);
     // a refresh that read the rows before this write must not undo the copy and the chain
     this._patchesInFlight++;
     this._patchEpoch++;
+    let failure: unknown;
     try {
-      await this.storeMiddlewarePatch(
-        path,
-        action,
-        middlewares,
-        patch.injectedRows,
-        removed,
-        moduleUrl!,
-        patch.chain,
-      );
-    } catch (e) {
-      if (copyBefore) this._storedMiddleware?.set(key, copyBefore);
-      else this._storedMiddleware?.delete(key);
-      if (chainBefore) this._storedChains?.set(key, chainBefore);
+      const plan = await this.storeMiddlewarePatch(path, action, middlewares, moduleUrl);
+      // nothing awaits from here to the end of the block
+      this._storedMiddleware?.set(key, plan.rows);
+      if (plan.chain) this._storedChains?.set(key, plan.chain);
       else this._storedChains?.delete(key);
-      // the stored patch is what survives a restart: keep memory and state aligned with it
-      this.setGrpcRouteMiddleware(url, routeIndex, previous);
-      this._internalRouter.patchRouteMiddlewares({
-        path: path,
-        action: action as ConduitRouteActions,
-        middlewares: previous,
-      });
-      await this.updateStateForMiddlewarePatch(previous, path, action).catch(() => {});
-      throw e;
+      const found = this.tryFindGrpcRoute(path, action);
+      if (found) {
+        this.setGrpcRouteMiddleware(found.url, found.routeIndex, plan.patched);
+        this._internalRouter.patchRouteMiddlewares({
+          path,
+          action: action as ConduitRouteActions,
+          middlewares: plan.patched,
+        });
+      }
+    } catch (e) {
+      failure = e;
     } finally {
       this._patchesInFlight--;
       this._patchEpoch++;
+    }
+    if (failure) {
+      await this.convergeAfterFailedPatch(path, action, failure);
+      throw failure;
     }
     // after the commit, so that a replica that reads the rows on this message sees them
     try {
@@ -876,6 +864,41 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     } catch (err) {
       ConduitGrpcSdk.Logger.warn(
         `Could not announce the middleware patch of ${action} ${path}: ${(err as Error)?.message}`,
+      );
+    }
+  }
+
+  private tryFindGrpcRoute(path: string, action: string) {
+    try {
+      return this.findGrpcRoute(path, action);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Without transactions (standalone MongoDB) a failed patch may have written part of
+   * itself; with them nothing was written. Either way the database is the truth: it is
+   * read again (single flight) and memory, then the state, follow it.
+   */
+  private async convergeAfterFailedPatch(path: string, action: string, cause: unknown) {
+    ConduitGrpcSdk.Logger.warn(
+      `Middleware patch of ${action} ${path} failed (${(cause as Error)?.message}); re-reading the stored patch`,
+    );
+    try {
+      await this.refreshStoredMiddleware();
+      const found = this.tryFindGrpcRoute(path, action);
+      if (found) {
+        await this.updateStateForMiddlewarePatch(
+          this.getGrpcRoute(found.url, found.routeIndex).options!.middlewares ?? [],
+          path,
+          action,
+        );
+      }
+    } catch (err) {
+      // the periodic refresh repeats this
+      ConduitGrpcSdk.Logger.log(
+        `Could not re-read the stored middleware of ${action} ${path}: ${(err as Error)?.message}`,
       );
     }
   }
@@ -896,7 +919,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     for (let pass = 0; pass < 3; pass++) {
       const held = this.getGrpcRoute(url, routeIndex).options!.middlewares ?? [];
       const latest = effectiveChain(
-        held,
+        this._registeredBase.get(key) ?? held,
         this._storedMiddleware?.get(key),
         this._storedChains?.get(key),
       );
@@ -920,82 +943,104 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     throw new Error(`Stored middleware of ${action} ${path} changed while applying it`);
   }
 
+  /**
+   * Reads, decides and writes in one transaction. Permission checks and the registration
+   * check run before the first write; the writes are ordered so that a failure part-way
+   * (no transaction on standalone MongoDB) never leaves less enforcement than the old
+   * chain and the patch have in common, see `patchWrites`. The state is written last,
+   * inside the transaction: when it fails the database write is rolled back where it can be.
+   */
   private async storeMiddlewarePatch(
     path: string,
     action: string,
     middlewares: string[],
-    injected: string[],
-    removed: string[],
     moduleUrl: string,
-    chain: StoredChain | null,
   ) {
-    await this.grpcSdk.database!.withOptionalTransaction(async db => {
-      const storedMiddlewares = await AppMiddleware.getInstance().findMany(
+    const key = routeKey(action, path);
+    // read again here, on the database's side of any await: the copy and the route may
+    // have been replaced by a refresh while an earlier step was waiting
+    const found = this.findGrpcRoute(path, action);
+    const served = [
+      ...(this.getGrpcRoute(found.url, found.routeIndex).options!.middlewares ?? []),
+    ];
+    const held = {
+      rows: this._storedMiddleware?.get(key),
+      record: this._storedChains?.get(key),
+    };
+    const declared = this._registeredBase.get(key);
+    return this.grpcSdk.database!.withOptionalTransaction(async db => {
+      const rowDocs = await AppMiddleware.getInstance().findMany(
         { path, action },
         { transaction: db },
       );
-      for (const m of storedMiddlewares) {
-        if (removed.includes(m.middleware)) {
-          await AppMiddleware.getInstance().deleteOne(
-            { _id: m._id },
-            { transaction: db },
-          );
-        } else {
-          await AppMiddleware.getInstance().findByIdAndUpdate(
-            m._id,
-            { position: middlewares.indexOf(m.middleware) },
-            { transaction: db },
-          );
-        }
-      }
-      for (const m of injected) {
-        await AppMiddleware.getInstance().create(
-          {
-            path: path,
-            action: action,
-            middleware: m,
-            position: middlewares.indexOf(m),
-            owner: moduleUrl,
-          },
-          { transaction: db },
-        );
-      }
-      // in the same transaction: rows and record are one patch
-      const records = await AppMiddlewareChain.getInstance().findMany(
+      const recordDocs = await AppMiddlewareChain.getInstance().findMany(
         { path, action },
         { transaction: db },
       );
-      if (!chain) {
-        for (const record of records) {
-          await AppMiddlewareChain.getInstance().deleteOne(
-            { _id: record._id },
-            { transaction: db },
-          );
+      const plan = planMiddlewarePatch({
+        path,
+        action,
+        patch: middlewares,
+        caller: moduleUrl,
+        served,
+        held,
+        stored: {
+          rows: rowDocs as unknown as StoredMiddleware[],
+          record: indexStoredChains(recordDocs as unknown as StoredChain[]).get(key),
+        },
+        declared,
+        isRegistered: name => this._internalRouter.hasMiddleware(name),
+        check: (route, patch, caller) =>
+          this._internalRouter.filterMiddlewaresPatch(route, patch, caller) as [
+            string[],
+            string[],
+          ],
+      });
+      this.assertRegistered(plan.injected);
+      const rows = AppMiddleware.getInstance();
+      const records = AppMiddlewareChain.getInstance();
+      for (const write of patchWrites(
+        plan,
+        rowDocs as unknown as { _id: string; middleware: string; position: number }[],
+        recordDocs as unknown as { _id: string }[],
+        moduleUrl,
+      )) {
+        switch (write.op) {
+          case 'createRow':
+            await rows.create(
+              {
+                path,
+                action,
+                middleware: write.middleware,
+                position: write.position,
+                owner: write.owner,
+              },
+              { transaction: db },
+            );
+            break;
+          case 'moveRow':
+            await rows.findByIdAndUpdate(
+              write.id,
+              { position: write.position },
+              { transaction: db },
+            );
+            break;
+          case 'deleteRow':
+            await rows.deleteOne({ _id: write.id }, { transaction: db });
+            break;
+          case 'createRecord':
+            await records.create({ path, action, ...write.data }, { transaction: db });
+            break;
+          case 'updateRecord':
+            await records.findByIdAndUpdate(write.id, write.data, { transaction: db });
+            break;
+          case 'deleteRecord':
+            await records.deleteOne({ _id: write.id }, { transaction: db });
+            break;
         }
-        return;
       }
-      const data = {
-        base: chain.base,
-        removed: chain.removed,
-        order: chain.order,
-      };
-      const [first, ...duplicates] = records;
-      if (first) {
-        await AppMiddlewareChain.getInstance().findByIdAndUpdate(first._id, data, {
-          transaction: db,
-        });
-      } else {
-        await AppMiddlewareChain.getInstance().create(
-          { path, action, ...data },
-          { transaction: db },
-        );
-      }
-      for (const duplicate of duplicates) {
-        await AppMiddlewareChain.getInstance().deleteOne(
-          { _id: duplicate._id },
-          { transaction: db },
-        );
-      }
+      await this.updateStateForMiddlewarePatch(plan.patched, path, action);
+      return plan;
     });
   }
 
@@ -1103,6 +1148,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         next,
         isRegistered,
         { previous: previousChain, next: nextChain },
+        this._registeredBase.get(key),
       );
       // Rows left out for a middleware that is not registered yet are for the apply run,
       // which retries until it is.
@@ -1166,7 +1212,11 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           continue;
         }
         // a copy: the chain in use is only replaced once the patch went through
-        const chain = effectiveChain(middlewares, stored, record);
+        const chain = effectiveChain(
+          this._registeredBase.get(routeKey(action, path)) ?? middlewares,
+          stored,
+          record,
+        );
         if (isDeepStrictEqual(chain, middlewares ?? [])) {
           continue;
         }

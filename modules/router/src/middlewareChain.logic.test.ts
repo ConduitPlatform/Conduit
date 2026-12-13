@@ -197,11 +197,15 @@ describe('patchedRoute', () => {
 
   it('deletes the record when the original chain is restored', () => {
     const first = patch(['a', 'b', 'c'], ['c', 'a'], [], ['b']);
-    // the caller puts b back where it was: b is injected again, but it is a base name
+    // the caller puts b back where it was: the record goes, and b gets a row of its own
+    // (harmless while the module declares b, and what keeps b if the module drops it)
     const back = patch(['c', 'a'], ['a', 'b', 'c'], ['b'], [], first.rows, first.chain!);
     assert.equal(back.chain, null);
-    assert.deepEqual(back.rows, []);
-    assert.deepEqual(back.injectedRows, []);
+    assert.deepEqual(
+      back.rows.map(r => [r.middleware, r.position]),
+      [['b', 1]],
+    );
+    assert.deepEqual(back.injectedRows, ['b']);
   });
 
   it('deletes the record when a reorder is undone', () => {
@@ -219,12 +223,61 @@ describe('patchedRoute', () => {
 
   it('forgets a removed name the module no longer declares', () => {
     const first = patch(['a', 'b', 'c'], ['a', 'c'], [], ['b']);
-    // a later release dropped b: the served chain is all that is left of it
-    const next = patch(['c', 'a'], ['c', 'a'], [], [], first.rows, {
-      ...first.chain!,
-      base: ['a', 'c'],
+    // a later release dropped b and reordered; the record is the one stored, unedited
+    const next = patchedRoute({
+      path: P,
+      action: 'GET',
+      current: ['c', 'a'],
+      patched: ['c', 'a'],
+      injected: [],
+      removed: [],
+      rows: first.rows,
+      chain: first.chain!,
+      declared: ['c', 'a'],
     });
+    // what is left is a record without the dropped name, and the base it is gone from
     assert.deepEqual(next.chain?.removed, []);
+    assert.deepEqual(next.chain?.base, ['c', 'a']);
+  });
+
+  it('keeps a removal of a name the registered chain still declares', () => {
+    const first = patch(['a', 'b', 'c'], ['a', 'c'], [], ['b']);
+    const next = patchedRoute({
+      path: P,
+      action: 'GET',
+      current: ['c', 'a'],
+      patched: ['c', 'a'],
+      injected: [],
+      removed: [],
+      rows: first.rows,
+      chain: first.chain!,
+      declared: ['a', 'b', 'c'],
+    });
+    assert.deepEqual(next.chain?.removed, ['b']);
+  });
+
+  it('writes a row for a re-injected name the module stopped declaring', () => {
+    const first = patch(['a', 'b'], ['a'], [], ['b']);
+    // release 2 no longer declares b; an admin injects b
+    const second = patchedRoute({
+      path: P,
+      action: 'GET',
+      current: ['a'],
+      patched: ['b', 'a'],
+      injected: ['b'],
+      removed: [],
+      rows: first.rows,
+      chain: first.chain!,
+      declared: ['a'],
+      owner: 'router:1',
+    });
+    assert.deepEqual(second.injectedRows, ['b']);
+    // b is no longer removed; the record only follows the module's new base
+    assert.deepEqual(second.chain?.removed, []);
+    assert.deepEqual(second.chain?.base, ['a']);
+    // replayed from the registered chain, with the rows as stored, b is served
+    assert.deepEqual(effectiveChain(['a'], second.rows, second.chain!), ['b', 'a']);
+    assert.deepEqual(effectiveChain(['a'], second.rows, undefined), ['b', 'a']);
   });
 });
 

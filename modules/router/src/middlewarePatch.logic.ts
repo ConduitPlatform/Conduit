@@ -90,7 +90,12 @@ export function storedAfterPatch(
 ): StoredMiddleware[] {
   const kept = (current ?? [])
     .filter(row => !removed.includes(row.middleware))
-    .map(row => ({ ...row, position: middlewares.indexOf(row.middleware) }));
+    // a row the chain does not hold (its middleware is not registered here) keeps its
+    // position: -1 would make every replica ignore it from then on
+    .map(row => {
+      const position = middlewares.indexOf(row.middleware);
+      return { ...row, position: position < 0 ? row.position : position };
+    });
   const added = injected.map(middleware => ({
     path,
     action,
@@ -277,6 +282,8 @@ export function reappliedChain(
   next: readonly StoredMiddleware[] | undefined,
   isRegistered?: (name: string) => boolean,
   chains?: { previous?: StoredChain; next?: StoredChain },
+  /** The chain the module registered, when this replica holds it. */
+  declared?: readonly string[],
 ): string[] | null {
   // A row that is still stored but not registered here was left out, so a same-named
   // middleware in the chain is not what that row put there (the module's own): it is
@@ -295,16 +302,58 @@ export function reappliedChain(
   );
   // removed base middlewares are not in the current chain: they come back from the
   // previous record, so that a reverted removal restores them where they were
-  const base = reconstructBase(current, patched, chains?.previous);
+  // a middleware the module declares itself is not what a row put there: with the
+  // registered chain known, a deleted row never takes it off the route
+  // The current chain may already hold the next rows' middlewares (it came over the bus
+  // from the sender): they are no more base than the previous rows' are.
   const usable = (next ?? []).filter(
     row => !isRegistered || isRegistered(row.middleware),
   );
+  // The newest record knows the module's order (a release may have changed it since the
+  // previous record was made); the names removed before are still the ones to restore.
+  const recorded = chains?.next?.base?.length ? chains.next : chains?.previous;
+  const hint = recorded
+    ? {
+        base: recorded.base,
+        removed: unique([
+          ...(chains?.previous?.removed ?? []),
+          ...(chains?.next?.removed ?? []),
+        ]),
+      }
+    : undefined;
+  let base = declared
+    ? unique(declared)
+    : reconstructBase(current, [...patched, ...usable.map(row => row.middleware)], hint);
+  // a removed name that the next rows put back is placed by its row, not by the record
+  if (!declared) {
+    const rowNames = usable.map(row => row.middleware);
+    const putBack = (chains?.previous?.removed ?? []).filter(name =>
+      rowNames.includes(name),
+    );
+    base = base.filter(name => !putBack.includes(name));
+  }
   const chain = effectiveChain(base, usable, chains?.next);
   return isDeepStrictEqual(chain, current ?? []) ? null : chain;
 }
 
 function unique(names: readonly string[] | undefined): string[] {
   return [...new Set(names ?? [])];
+}
+
+/**
+ * A record is keyed by path and action only. When another module registered the path
+ * since, its chain shares nothing with the one the record was made for, and the removals
+ * and order of that other module must not carry over. An empty chain on either side
+ * cannot tell, and then the record does no harm (it removes only names the base holds).
+ */
+function usableRecord<T extends { base?: string[] }>(
+  base: readonly string[],
+  record: T | undefined,
+): T | undefined {
+  if (!record) return undefined;
+  const recorded = record.base ?? [];
+  if (recorded.length === 0 || base.length === 0) return record;
+  return base.some(name => recorded.includes(name)) ? record : undefined;
 }
 
 /** `name` goes right after the nearest of its predecessors in `reference` that `result` holds. */
@@ -335,8 +384,14 @@ function placeAfterAnchor(result: string[], name: string, reference: readonly st
 export function effectiveChain(
   base: readonly string[] | undefined,
   rows: readonly Pick<StoredMiddleware, 'middleware' | 'position'>[] | undefined,
-  chain: Pick<StoredChain, 'removed' | 'order'> | undefined,
+  record: (Pick<StoredChain, 'removed' | 'order'> & { base?: string[] }) | undefined,
 ): string[] {
+  // names the rows put on the route say nothing about whose chain this is
+  const rowNames = (rows ?? []).map(row => row.middleware);
+  const chain = usableRecord(
+    unique(base).filter(name => !rowNames.includes(name)),
+    record,
+  );
   const removed = new Set(chain?.removed ?? []);
   const kept = unique(base).filter(name => !removed.has(name));
   if (!chain || !chain.order || chain.order.length === 0) {
@@ -365,10 +420,20 @@ export function effectiveChain(
 export function reconstructBase(
   current: readonly string[] | undefined,
   patched: ReadonlySet<string> | readonly string[],
-  chain: Pick<StoredChain, 'base' | 'removed'> | undefined,
+  record: Pick<StoredChain, 'base' | 'removed'> | undefined,
+  /** The chain the module registered, when known: it is the base, as it is. */
+  declared?: readonly string[],
 ): string[] {
+  if (declared) return unique(declared);
   const patchedNames = new Set(patched);
   const served = unique(current).filter(name => !patchedNames.has(name));
+  // the record of another module that had this path: not this base's
+  const chain =
+    served.length === 0 ||
+    !record?.base?.length ||
+    record.base.some(name => served.includes(name))
+      ? record
+      : undefined;
   if (!chain || !chain.base || chain.base.length === 0) return served;
   const removed = new Set(chain.removed ?? []);
   const result = unique(chain.base).filter(
@@ -431,8 +496,10 @@ export function indexStoredChains(records: readonly StoredChain[]): StoredChainI
 export interface PatchedRoute {
   /** The route's rows after the patch. */
   rows: StoredMiddleware[];
-  /** Names that get a new row: injected ones, except a removed base middleware put back. */
+  /** Names that get a new row: every injected one. */
   injectedRows: string[];
+  /** Names whose rows are deleted. */
+  deletedRows: string[];
   /** The record to store, null when the patch left nothing the rows do not carry. */
   chain: StoredChain | null;
 }
@@ -441,6 +508,11 @@ export interface PatchedRoute {
  * What persisting a patch writes for a route: rows as before, plus the record of the
  * base middlewares it removed and the order it left, or none when the rows alone
  * reproduce the patched chain (a revert to the original deletes the record).
+ *
+ * An injected name always gets a row, even when it is a removed base middleware put
+ * back: the row survives the module no longer declaring it, and costs nothing while
+ * it does (`applyStoredChain` skips a present name). The record's `removed` keeps only
+ * names the registered chain declares, so a name the module dropped is forgotten here.
  */
 export function patchedRoute(args: {
   path: string;
@@ -454,17 +526,19 @@ export function patchedRoute(args: {
   rows: readonly StoredMiddleware[] | undefined;
   chain: StoredChain | undefined;
   owner?: string;
+  /** The chain the module registered, when known (else it is read off `current`). */
+  declared?: readonly string[];
 }): PatchedRoute {
   const { path, action, current, patched, injected, removed, chain } = args;
   const rows = args.rows ?? [];
   const rowNames = rows.map(row => row.middleware);
-  const base = reconstructBase(current, rowNames, chain);
-  // a base middleware that was removed and is injected again is a base middleware again
-  const injectedRows = injected.filter(name => !(chain?.removed ?? []).includes(name));
+  const base = reconstructBase(current, rowNames, chain, args.declared);
   const removedRows = removed.filter(name => rowNames.includes(name));
+  const kept = rowNames.filter(name => !removedRows.includes(name));
+  const injectedRows = unique(injected).filter(name => !kept.includes(name));
   const removedBase = unique([
     ...(chain?.removed ?? []),
-    ...removed.filter(name => !rowNames.includes(name)),
+    ...removed.filter(name => base.includes(name)),
   ]).filter(name => !patched.includes(name) && base.includes(name));
   const after = storedAfterPatch(
     rows,
@@ -476,16 +550,22 @@ export function patchedRoute(args: {
     args.owner,
   );
   const plain = applyStoredChain(base, after);
+  // A record whose base is no longer the module's (a release changed or dropped names)
+  // is replaced, not deleted: replicas that cannot see the registered chain read the
+  // base off the newest record, and a missing one would read as their removal undone.
+  const rebased = !!chain && !isDeepStrictEqual(chain.base, base);
   const record: StoredChain | null =
-    removedBase.length === 0 && isDeepStrictEqual(plain, patched)
+    removedBase.length === 0 && !rebased && isDeepStrictEqual(plain, patched)
       ? null
       : { path, action, base, removed: removedBase, order: [...patched] };
-  return { rows: after, injectedRows, chain: record };
+  return { rows: after, injectedRows, deletedRows: unique(removedRows), chain: record };
 }
 
 /**
  * Splits a patch's removals: a middleware the caller itself injected (its row is owned
- * by the caller) may be taken out again by it, whoever registered the middleware.
+ * by the caller) may be taken out again by it, whoever registered the middleware, unless
+ * the registered chain (`base`) declares it too: then it is the module's, the removal
+ * stays an ordinary one and is checked against the middleware's owner.
  * `route` is what the permission check must see: the chain without those names.
  */
 export function splitOwnRemovals(
@@ -493,13 +573,82 @@ export function splitOwnRemovals(
   patch: readonly string[],
   rows: readonly StoredMiddleware[] | undefined,
   caller: string,
+  base: readonly string[] = [],
 ): { route: string[]; own: string[] } {
   const own = (route ?? []).filter(
     name =>
       !patch.includes(name) &&
+      !base.includes(name) &&
       (rows ?? []).some(row => row.middleware === name && row.owner === caller),
   );
   return { route: (route ?? []).filter(name => !own.includes(name)), own };
+}
+
+export interface MiddlewarePatchPlan extends PatchedRoute {
+  /** The chain the patch asked for, which is what is served once it is stored. */
+  patched: string[];
+  /** The chain the patch was measured against: what the stored data serves right now. */
+  current: string[];
+  injected: string[];
+  /** Everything taken off the route: others' (permission-checked) and the caller's own. */
+  removed: string[];
+}
+
+/**
+ * Decides a patch from the rows and the record as they are stored (read inside the
+ * transaction that writes them), not from a replica's copy that a lost bus message or a
+ * concurrent patch may have left behind. When the stored data serves another chain than
+ * `served`, the patch is measured against what is stored: removals it implies are
+ * permission-checked and fail closed. `check` is the permission check of the patch
+ * (it throws when denied); nothing is written before it returned.
+ */
+export function planMiddlewarePatch(args: {
+  path: string;
+  action: string;
+  patch: readonly string[];
+  caller: string;
+  /** The chain this replica serves. */
+  served: readonly string[];
+  /** The copy of rows and record that `served` was built from. */
+  held: { rows?: readonly StoredMiddleware[]; record?: StoredChain };
+  /** The rows and record as stored now. */
+  stored: { rows: readonly StoredMiddleware[]; record?: StoredChain };
+  /** The chain the module registered, when this replica holds it. */
+  declared?: readonly string[];
+  isRegistered?: (name: string) => boolean;
+  check: (route: string[], patch: string[], caller: string) => [string[], string[]];
+}): MiddlewarePatchPlan {
+  const { path, action, served, stored, held, caller } = args;
+  const patch = [...args.patch];
+  const usable = (rows: readonly StoredMiddleware[] | undefined) =>
+    (rows ?? []).filter(row => !args.isRegistered || args.isRegistered(row.middleware));
+  const base = reconstructBase(
+    served,
+    (held.rows ?? []).map(row => row.middleware),
+    held.record,
+    args.declared,
+  );
+  const fromHeld = effectiveChain(base, usable(held.rows), held.record);
+  const fromStored = effectiveChain(base, usable(stored.rows), stored.record);
+  // the copy agrees with the database: the served chain stands as it is
+  const current = isDeepStrictEqual(fromHeld, fromStored) ? [...served] : fromStored;
+  const split = splitOwnRemovals(current, patch, stored.rows, caller, base);
+  const [injected, removedOthers] = args.check(split.route, patch, caller);
+  const removed = [...removedOthers, ...split.own];
+  const planned = patchedRoute({
+    path,
+    action,
+    current,
+    patched: patch,
+    injected,
+    removed,
+    rows: stored.rows,
+    chain: stored.record,
+    owner: caller,
+    // the base the decision above used, so that deciding and writing agree
+    declared: base,
+  });
+  return { ...planned, patched: patch, current, injected, removed };
 }
 
 /** What the middleware-patched bus event carries: the route, never the chain. */
@@ -520,4 +669,75 @@ export function parseMiddlewarePatchedEvent(
     // dropped by the caller
   }
   return null;
+}
+
+/** One database write of a stored patch. */
+export type PatchWrite =
+  | { op: 'createRow'; middleware: string; position: number; owner?: string }
+  | { op: 'moveRow'; id: string; position: number }
+  | { op: 'createRecord'; data: Pick<StoredChain, 'base' | 'removed' | 'order'> }
+  | {
+      op: 'updateRecord';
+      id: string;
+      data: Pick<StoredChain, 'base' | 'removed' | 'order'>;
+    }
+  | { op: 'deleteRecord'; id: string }
+  | { op: 'deleteRow'; id: string };
+
+/**
+ * The writes of a planned patch, in the order that is safe to stop in. On a database
+ * without transactions (standalone MongoDB) a failure leaves the earlier writes behind,
+ * and the next refresh serves them although the caller was told the patch failed. So
+ * whatever can only add enforcement comes first, whatever takes it away last:
+ *   1. rows for injected middlewares (adds)
+ *   2. new positions of kept rows (order only)
+ *   3. the record: replaced with the new removals and order, or deleted when the rows
+ *      alone reproduce the chain (a deleted record restores removed names: adds)
+ *   4. deleted rows (takes away; a row the new record's order does not list is still
+ *      served at its stored position, so step 3 never drops it by itself)
+ *   5. duplicate records
+ * Every prefix of these writes serves at least the middlewares the old chain and the
+ * patch have in common.
+ */
+export function patchWrites(
+  plan: Pick<MiddlewarePatchPlan, 'patched' | 'injectedRows' | 'deletedRows' | 'chain'>,
+  rowDocs: readonly { _id: string; middleware: string; position: number }[],
+  recordDocs: readonly { _id: string }[],
+  owner?: string,
+): PatchWrite[] {
+  const writes: PatchWrite[] = [];
+  for (const middleware of plan.injectedRows) {
+    writes.push({
+      op: 'createRow',
+      middleware,
+      position: plan.patched.indexOf(middleware),
+      ...(owner === undefined ? {} : { owner }),
+    });
+  }
+  const deleted = rowDocs.filter(doc => plan.deletedRows.includes(doc.middleware));
+  for (const doc of rowDocs) {
+    if (plan.deletedRows.includes(doc.middleware)) continue;
+    const position = plan.patched.indexOf(doc.middleware);
+    if (position >= 0 && position !== doc.position) {
+      writes.push({ op: 'moveRow', id: doc._id, position });
+    }
+  }
+  const [first, ...duplicates] = recordDocs;
+  if (plan.chain) {
+    const data = {
+      base: plan.chain.base,
+      removed: plan.chain.removed,
+      order: plan.chain.order,
+    };
+    writes.push(
+      first ? { op: 'updateRecord', id: first._id, data } : { op: 'createRecord', data },
+    );
+  } else {
+    for (const doc of recordDocs) writes.push({ op: 'deleteRecord', id: doc._id });
+  }
+  for (const doc of deleted) writes.push({ op: 'deleteRow', id: doc._id });
+  if (plan.chain) {
+    for (const doc of duplicates) writes.push({ op: 'deleteRecord', id: doc._id });
+  }
+  return writes;
 }
