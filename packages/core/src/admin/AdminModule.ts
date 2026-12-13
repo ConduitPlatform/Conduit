@@ -73,7 +73,6 @@ import {
   adminRoutesToAdd,
   adminRoutesToRepair,
   addMissingAdminRoutes,
-  isAdminRouteStored,
   sameAdminRoutes,
   upsertAdminRoute,
 } from './adminRouteRecovery.js';
@@ -81,11 +80,11 @@ import {
   changedStoredKeys,
   applyStateChains,
   declaredFromRoutes,
-  keepDeclared,
-  newerRegistration,
-  routesWithoutMiddlewares,
+  readGeneration,
+  RouteRegistry,
+  upsertGenerated,
+  type StateChain,
   staleStateChains,
-  declaredToAdopt,
   type DeclaredChains,
   effectiveChain,
   indexStoredChains,
@@ -128,15 +127,13 @@ export default class AdminModule {
   private _storedMiddleware: StoredPatchIndex | null = null;
   // The same for the removals and orders of patches (AdminMiddlewareChain), read together.
   private _storedChains: StoredChainIndex | null = null;
-  // The chain each route was registered with (before stored patches), by `routeKey`:
-  // from the module's registration here, or from the `declared` an entry carries. Absent
-  // when neither is known (entries from before the field): the legacy fallback.
-  private _registeredBase = new Map<string, string[]>();
-  // urls whose base came from the module's own registration here: newer than the state
-  private _declaredHere = new Set<string>();
-  // When each url's registration was stamped (by the core that received it): the newer
-  // one wins when two cores disagree, see newerRegistration.
-  private _registeredAt = new Map<string, number>();
+  // What is known about the registrations this core holds: the chain each route was
+  // registered with (before stored patches), which came from the module's own
+  // registration here, their generations. See RouteRegistry.
+  private _registry = new RouteRegistry();
+  private get _registeredBase() {
+    return this._registry.base;
+  }
   private _refreshTimeout: NodeJS.Timeout | null = null;
   private stopped = false;
   readonly configManager: any;
@@ -339,7 +336,7 @@ export default class AdminModule {
         call.request.routerUrl!,
         moduleName as string,
         declaredFromRoutes(call.request.routes),
-        this._registeredAt.get(call.request.routerUrl!),
+        { token: this._registry.tokenOf(call.request.routerUrl!) },
       );
       if (plan.changed && this.databaseHandled) {
         this.scheduleMiddlewareApply(plan.needsApply ? 0 : undefined);
@@ -411,8 +408,9 @@ export default class AdminModule {
     trusted = false,
     // what the sender says the module declared (bus, state); absent in older entries
     declared?: DeclaredChains,
-    // the stamp of the registration (bus, state); stamped now for the module's own
-    registeredAt?: number,
+    // the generation of the registration (bus, state); the module's own is numbered by
+    // the state write, see updateState
+    generation?: number,
   ): RegistrationPlan<RegisterAdminRouteRequest_PathDefinition> {
     // Modules announce their routes again whenever core may have lost them (a core
     // rollout, for every replica): identical routes must not rebuild the router. The
@@ -431,23 +429,15 @@ export default class AdminModule {
         });
     // what the module declares, not what the patches made of it: it tells a middleware
     // the module declares from one an admin injected, whose removal is its own to make
-    if (trusted) this._declaredHere.delete(url);
-    else this._declaredHere.add(url);
-    if (!trusted) this._registeredAt.set(url, registeredAt ?? Date.now());
-    else if (registeredAt !== undefined) this._registeredAt.set(url, registeredAt);
-    for (const incoming of originalRoutes) {
-      const options = incoming.options;
-      if (!options?.path || !options.action) continue;
-      const key = routeKey(options.action, options.path);
-      // An entry without the field keeps what was known, unless its chain is another
-      // release's (see keepDeclared): never erased for a field that is merely missing.
-      const known = trusted
-        ? (declared?.[key] ??
-          keepDeclared(this._registeredBase.get(key), options.middlewares))
-        : options.middlewares;
-      if (known) this._registeredBase.set(key, [...known]);
-      else this._registeredBase.delete(key);
-    }
+    this._registry.register({
+      url,
+      routes: originalRoutes,
+      trusted,
+      declared,
+      generation,
+      storedNames: key =>
+        (this._storedMiddleware?.get(key) ?? []).map(row => row.middleware),
+    });
     if (!plan.changed) return plan;
     routes = plan.routes;
     if (plan.needsApply) {
@@ -626,7 +616,7 @@ export default class AdminModule {
           entry.moduleName,
           true,
           entry.declared,
-          entry.registeredAt,
+          entry.generation,
         );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
@@ -647,15 +637,16 @@ export default class AdminModule {
 
   /**
    * Anti-entropy for the routes this core holds, against the shared state. Silent when
-   * everything agrees; no write happens without a real difference, and every decision is a
-   * pure function of data all cores share, so two cores cannot undo each other:
-   *  - a registration stamped later than the one held is taken (routes and declared chain);
-   *    one stamped earlier than a registration received here is written over it
-   *  - a url whose declared chain the state knows and this core does not adopts it,
-   *    unless the held registration is the newer
-   *  - served and shared chains of routes with a known declared chain are the chain the
-   *    declared chain and the stored patches give, wherever they differ: a state entry
-   *    left behind by a lost or late write, or a chain recovered from one
+   * everything agrees; no write happens without a real difference. The decisions are
+   * pure functions of data all cores share (see reconcileAction), so two cores cannot
+   * undo each other:
+   *  - an entry with a higher generation than the registration held is taken; a lower
+   *    one is written over (a state that lost a write), never over a newer entry
+   *  - the module's own registration whose state write never returned is written
+   *  - an unstamped side (a core or an entry from before generations) is taken as sent
+   *    and never a reason to write or to drop
+   *  - chains are corrected only for the registration the state entry confirms, see
+   *    reconcileChains
    */
   private async reconcileHeldRoutes(state: unknown) {
     const urlToModule = new Map<string, string>();
@@ -666,25 +657,18 @@ export default class AdminModule {
       const url = entry.url;
       const held = this._grpcRoutes[url];
       if (!held) continue;
-      const newer = newerRegistration(this._registeredAt.get(url), entry.registeredAt);
-      const differs =
-        !sameAdminRoutes(
-          routesWithoutMiddlewares(entry.routes),
-          routesWithoutMiddlewares(held),
-        ) ||
-        (entry.declared !== undefined &&
-          Object.keys(
-            declaredToAdopt(entry.declared, key => this._registeredBase.get(key)),
-          ).length > 0);
-      if (newer === 'shared' && differs) {
-        try {
+      try {
+        const generation = readGeneration(entry.generation);
+        const differs = this._registry.entryDiffers(held, entry, sameAdminRoutes);
+        const action = this._registry.reconcile(url, generation, differs);
+        if (action === 'take') {
           const plan = this.internalRegisterRoute(
             entry.routes,
             url,
             entry.moduleName,
             true,
             entry.declared,
-            entry.registeredAt,
+            generation,
           );
           this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
             key => key !== url,
@@ -694,51 +678,59 @@ export default class AdminModule {
           ConduitGrpcSdk.Logger.warn(
             `Took the newer registration of ${url} from the state`,
           );
-        } catch (err) {
-          ConduitGrpcSdk.Logger.error(err as Error);
+        } else if (action === 'learn') {
+          this._registry.adoptGeneration(url, generation);
+          this._registry.adoptDeclared(url, entry.declared);
+        } else if (action === 'rewrite' || action === 'register') {
+          // the write of this registration was lost, or an older one landed after it
+          this.updateState(
+            held,
+            url,
+            urlToModule.get(url),
+            this.declaredOfUrl(url),
+            action === 'rewrite'
+              ? { rewriteOf: this._registry.generationOf(url) }
+              : { token: this._registry.tokenOf(url) },
+          );
+        } else if (
+          generation !== undefined &&
+          generation === this._registry.generationOf(url)
+        ) {
+          this._registry.adoptDeclared(url, entry.declared);
         }
-        continue;
-      }
-      if (newer === 'local' && differs && this._declaredHere.has(url)) {
-        // the write of this registration was lost, or an older one landed after it
-        this.updateState(
-          held,
-          url,
-          urlToModule.get(url),
-          this.declaredOfUrl(url),
-          this._registeredAt.get(url),
-        );
-        continue;
-      }
-      if (newer !== 'local' && entry.declared) {
-        for (const [key, chain] of Object.entries(
-          declaredToAdopt(entry.declared, key => this._registeredBase.get(key)),
-        )) {
-          this._registeredBase.set(key, chain);
-        }
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
     await this.reconcileChains(state);
   }
 
-  /** The chain each held route serves according to its declared chain and the stored patches. */
-  private expectedChains() {
+  /**
+   * The chain each held route serves according to its declared chain and the stored
+   * patches. `forState` leaves the rows of middlewares this core has not registered in:
+   * the shared chain is the same on every core, what a core serves is not.
+   */
+  private expectedChains(forState: boolean) {
     const expected = new Map<string, string[]>();
     if (!this._storedMiddleware || !this._storedChains) return expected;
-    for (const routes of Object.values(this._grpcRoutes)) {
+    for (const [url, routes] of Object.entries(this._grpcRoutes)) {
+      // a declared chain kept across an entry that did not confirm it plans patches,
+      // it does not correct chains
+      if (!this._registry.isConfirmed(url)) continue;
       for (const route of routes) {
         const options = route.options;
         if (route.isMiddleware || !options?.path || !options.action) continue;
         const key = routeKey(options.action, options.path);
         const declared = this._registeredBase.get(key);
         if (!declared) continue;
+        const rows = this._storedMiddleware.get(key) ?? [];
         expected.set(
           key,
           effectiveChain(
             declared,
-            (this._storedMiddleware.get(key) ?? []).filter(row =>
-              this._router.hasMiddleware(row.middleware),
-            ),
+            forState
+              ? rows
+              : rows.filter(row => this._router.hasMiddleware(row.middleware)),
             this._storedChains.get(key),
           ),
         );
@@ -749,15 +741,16 @@ export default class AdminModule {
 
   private async reconcileChains(state: unknown) {
     if (this._patchesInFlight > 0) return;
-    const expected = this.expectedChains();
-    if (expected.size === 0) return;
+    const served = this.expectedChains(false);
+    if (served.size === 0) return;
     // memory: a chain recovered from a stale entry, or left by a lost bus message
     for (const [url, routes] of Object.entries(this._grpcRoutes)) {
       for (const route of routes) {
         const options = route.options;
         if (route.isMiddleware || !options?.path || !options.action) continue;
-        const chain = expected.get(routeKey(options.action, options.path));
-        if (chain && !isDeepStrictEqual(options.middlewares ?? [], chain)) {
+        const chain = served.get(routeKey(options.action, options.path));
+        if (!chain || isDeepStrictEqual(options.middlewares ?? [], chain)) continue;
+        try {
           ConduitGrpcSdk.Logger.warn(
             `Chain of ${options.action} ${options.path} corrected to what its module declared and the stored patches give`,
           );
@@ -767,17 +760,50 @@ export default class AdminModule {
             action: options.action as ConduitRouteActions,
             middlewares: chain,
           });
+        } catch (err) {
+          // one route's failure must not keep the others from being corrected
+          ConduitGrpcSdk.Logger.error(err as Error);
         }
       }
     }
-    // state: the same, once, under the lock and only where it still differs
-    const stale = staleStateChains(adminRoutesFromState(state), key => expected.get(key));
-    if (stale.length === 0) return;
+    // state: the same, once, under the lock, from the entry as read there and only where
+    // it still differs; only an entry that is this core's registration
+    if (this.staleStateByUrl(state).size === 0) return;
     await this.writeBounded(() =>
       this.grpcSdk.state!.modifyState(async (existing: Indexable) => {
-        return applyStateChains(existing ?? {}, stale).state;
+        if (this._patchesInFlight > 0) return existing ?? {};
+        let next = existing ?? {};
+        for (const [url, chains] of this.staleStateByUrl(existing)) {
+          next = applyStateChains(next, url, chains).state;
+        }
+        return next;
       }),
     );
+  }
+
+  /**
+   * The chains of state entries that are not what their registration and the stored
+   * patches give, for the entries that are this core's registration (the entry confirms
+   * the declared chain, has the generation held, and no other content).
+   */
+  private staleStateByUrl(state: unknown) {
+    const byUrl = new Map<string, StateChain[]>();
+    const expected = this.expectedChains(true);
+    if (expected.size === 0) return byUrl;
+    for (const entry of adminRoutesFromState(state)) {
+      const url = entry.url;
+      const held = this._grpcRoutes[url];
+      if (!held) continue;
+      const differs = this._registry.entryDiffers(held, entry, sameAdminRoutes);
+      const ours =
+        entry.declared !== undefined &&
+        this._registry.holds(url, entry.generation, differs);
+      const stale = staleStateChains([entry], () =>
+        ours ? key => expected.get(key) : undefined,
+      );
+      if (stale.length > 0) byUrl.set(url, stale);
+    }
+    return byUrl;
   }
 
   /**
@@ -804,7 +830,7 @@ export default class AdminModule {
               moduleName,
               routes,
               declared: this.declaredOfUrl(url),
-              registeredAt: this._registeredAt.get(url),
+              generation: this._registry.generationOf(url),
             },
           ]
         : [];
@@ -901,7 +927,7 @@ export default class AdminModule {
           entry.moduleName,
           true,
           entry.declared,
-          entry.registeredAt,
+          entry.generation,
         );
         this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
           key => key !== entry.url,
@@ -929,13 +955,9 @@ export default class AdminModule {
       ConduitGrpcSdk.Logger.error('Dropping admin bus message without routes and url');
       return;
     }
-    // a registration older than the one held (a core that got one earlier, late)
-    if (
-      newerRegistration(
-        this._registeredAt.get(parsed.entry.url),
-        parsed.entry.registeredAt,
-      ) === 'local'
-    ) {
+    // a registration older than the one held (a message that arrived late); an
+    // unnumbered one (an older core) is taken as sent
+    if (this._registry.onBus(parsed.entry.url, parsed.entry.generation) === 'drop') {
       return;
     }
     try {
@@ -947,7 +969,7 @@ export default class AdminModule {
         parsed.entry.moduleName,
         true,
         parsed.entry.declared,
-        parsed.entry.registeredAt,
+        parsed.entry.generation,
       );
       this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(
         key => key !== parsed.entry!.url,
@@ -960,36 +982,63 @@ export default class AdminModule {
     this.cleanupRoutes();
   }
 
+  /**
+   * Writes a registration to the shared state and tells the other cores. The state
+   * numbers it under its lock (see upsertGenerated); this core learns the number from
+   * the result. A write that fails or times out leaves the registration unnumbered
+   * ("pending"): it is served as sent, and the next anti-entropy cycle writes it.
+   * `token` is the module's own registration (a fresh one: the registration that reaches
+   * the lock last wins); `rewriteOf` is an anti-entropy rewrite of the generation held,
+   * which never overwrites a newer entry.
+   */
   private updateState(
     routes: RegisterAdminRouteRequest_PathDefinition[],
     url: string,
     moduleName?: string,
     declared?: DeclaredChains,
-    registeredAt?: number,
+    origin: { token?: number; rewriteOf?: number } = {},
   ) {
-    let unchanged = false;
-    this.grpcSdk.state
-      ?.modifyState(async (existingState: Indexable) => {
-        // a replay of what is already stored: nothing to write or tell the other cores
-        unchanged = isAdminRouteStored(existingState, {
-          routes,
-          url,
-          moduleName,
-          declared,
-        });
-        return unchanged
-          ? existingState
-          : upsertAdminRoute(existingState, {
+    let result: { changed: boolean; refused: boolean; generation?: number } | undefined;
+    if (!this.grpcSdk.state) return;
+    this.writeBounded(() =>
+      this.grpcSdk.state!.modifyState(async (existingState: Indexable) => {
+        const stored = adminRoutesFromState(existingState).find(e => e.url === url);
+        // a replay of what is already stored writes nothing and tells nobody
+        const upsert = upsertGenerated(
+          adminRoutesFromState(existingState),
+          { routes, url, moduleName, declared },
+          stored && moduleName !== undefined && stored.moduleName !== moduleName
+            ? () => false
+            : sameAdminRoutes,
+          { rewriteOf: origin.rewriteOf },
+        );
+        result = upsert;
+        return upsert.changed
+          ? upsertAdminRoute(existingState, {
               routes,
               url,
               moduleName,
               declared,
-              registeredAt,
-            });
-      })
+              generation: upsert.generation,
+            })
+          : existingState;
+      }),
+    )
       .then(() => {
-        if (!unchanged) {
-          this.publishAdminRouteData(routes, url, moduleName, declared, registeredAt);
+        if (!result || result.refused) return;
+        if (origin.token !== undefined) {
+          this._registry.learn(url, origin.token, result.generation);
+        } else {
+          this._registry.adoptGeneration(url, result.generation);
+        }
+        if (result.changed) {
+          this.publishAdminRouteData(
+            routes,
+            url,
+            moduleName,
+            declared,
+            result.generation,
+          );
         }
         ConduitGrpcSdk.Logger.log('Updated state');
       })
@@ -1003,7 +1052,7 @@ export default class AdminModule {
     url: string,
     moduleName?: string,
     declared?: DeclaredChains,
-    registeredAt?: number,
+    generation?: number,
   ) {
     this.grpcSdk.bus!.publish(
       'admin',
@@ -1012,7 +1061,7 @@ export default class AdminModule {
         url,
         moduleName,
         declared,
-        registeredAt,
+        generation,
       }),
     );
   }
@@ -1469,12 +1518,17 @@ export default class AdminModule {
           { transaction: db },
         )) as unknown as StoredChain[],
       ).get(key);
+      // judged on everything stored, not on what this core serves: a row of a module
+      // that is not registered here is no race
+      const written = effectiveChain(plan.base, plan.rows, plan.chain ?? undefined);
+      if (isDeepStrictEqual(effectiveChain(plan.base, rowsAfter, recordAfter), written)) {
+        return plan;
+      }
       const settled = effectiveChain(
         plan.base,
         rowsAfter.filter(row => this._router.hasMiddleware(row.middleware)),
         recordAfter,
       );
-      if (isDeepStrictEqual(settled, plan.patched)) return plan;
       ConduitGrpcSdk.Logger.warn(
         `Middleware patch of ${action} ${path} raced another one: the stored chain is served`,
       );

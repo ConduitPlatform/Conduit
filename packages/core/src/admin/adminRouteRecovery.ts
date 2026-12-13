@@ -9,8 +9,8 @@ export type PersistedAdminRoutes<T = unknown> = {
   moduleName?: string;
   /** Absent in entries written before the field existed. */
   declared?: DeclaredChains;
-  /** When the registration was stamped by the core that received it. */
-  registeredAt?: number;
+  /** Numbered by the state under its lock; absent in entries written before the field. */
+  generation?: number;
 };
 
 /** Entries without the field, or with a damaged one, read as absent. */
@@ -45,16 +45,19 @@ export function readPersistedAdminRoutes<T = unknown>(
   const moduleName =
     typeof record.moduleName === 'string' ? record.moduleName : undefined;
   const declared = readDeclaredChains(record.declared);
-  const registeredAt =
-    typeof record.registeredAt === 'number' && Number.isFinite(record.registeredAt)
-      ? record.registeredAt
+  // a stamp (`registeredAt`) of the version that used wall clocks is ignored
+  const generation =
+    typeof record.generation === 'number' &&
+    Number.isInteger(record.generation) &&
+    record.generation > 0
+      ? record.generation
       : undefined;
   return {
     routes: record.routes as T[],
     url: record.url,
     moduleName,
     ...(declared ? { declared } : {}),
-    ...(registeredAt !== undefined ? { registeredAt } : {}),
+    ...(generation !== undefined ? { generation } : {}),
   };
 }
 
@@ -135,7 +138,7 @@ export function upsertAdminRoute<T>(
     url: entry.url,
     moduleName: entry.moduleName,
     ...(entry.declared ? { declared: entry.declared } : {}),
-    ...(entry.registeredAt !== undefined ? { registeredAt: entry.registeredAt } : {}),
+    ...(entry.generation !== undefined ? { generation: entry.generation } : {}),
   };
   if (index === -1) existing.push(stored);
   else existing[index] = stored;

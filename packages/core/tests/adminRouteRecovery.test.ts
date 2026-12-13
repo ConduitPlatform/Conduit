@@ -244,19 +244,27 @@ describe('declared chains in admin route entries', () => {
   });
 });
 
-describe('registration stamps in admin route entries', () => {
+describe('generations in admin route entries', () => {
   const base = (): PersistedAdminRoutes<Route> =>
     entry(authenticationUrl, 'authentication', ['/a']);
 
-  it('are stored and read back; a non-number reads as absent', () => {
-    const state = upsertAdminRoute(null, { ...base(), registeredAt: 100 });
-    assert.equal(adminRoutesFromState(state)[0].registeredAt, 100);
-    const garbage = { routes: [{ ...base(), registeredAt: 'now' }] };
-    assert.equal(adminRoutesFromState(garbage)[0].registeredAt, undefined);
+  it('are stored and read back; anything but a positive integer reads as absent', () => {
+    const state = upsertAdminRoute(null, { ...base(), generation: 3 });
+    assert.equal(adminRoutesFromState(state)[0].generation, 3);
+    for (const bad of ['now', 0, -1, 1.5]) {
+      const garbage = { routes: [{ ...base(), generation: bad }] };
+      assert.equal(adminRoutesFromState(garbage)[0].generation, undefined);
+    }
+  });
+
+  it('a stamp of the wall-clock version is ignored', () => {
+    const old = { routes: [{ ...base(), registeredAt: 5e12 }] };
+    assert.equal(adminRoutesFromState(old)[0].generation, undefined);
+    assert.equal('registeredAt' in adminRoutesFromState(old)[0], false);
   });
 
   it('are no change by themselves', () => {
-    const state = upsertAdminRoute(null, { ...base(), registeredAt: 100 });
-    assert.equal(isAdminRouteStored(state, { ...base(), registeredAt: 200 }), true);
+    const state = upsertAdminRoute(null, { ...base(), generation: 1 });
+    assert.equal(isAdminRouteStored(state, { ...base(), generation: 2 }), true);
   });
 });

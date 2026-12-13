@@ -58,7 +58,7 @@ describe('addMissingRoutes', () => {
     assert.equal(out.state.other, 1);
     assert.deepEqual(out.state.routes, [
       { url: 'a:1', routes: [r('newer')] },
-      { url: 'b:1', routes: [r('b')] },
+      { url: 'b:1', routes: [r('b')], generation: 1 },
     ]);
   });
 
@@ -73,7 +73,7 @@ describe('addMissingRoutes', () => {
 
   it('creates the routes array when the state has none', () => {
     const out = addMissingRoutes({}, { 'c:1': [r('c')] }, registered);
-    assert.deepEqual(out.state.routes, [{ url: 'c:1', routes: [r('c')] }]);
+    assert.deepEqual(out.state.routes, [{ url: 'c:1', routes: [r('c')], generation: 1 }]);
   });
 });
 
@@ -83,7 +83,9 @@ describe('upsertRouteEntry', () => {
   it('adds a missing entry and reports a change', () => {
     const result = upsertRouteEntry({ routes: [] }, 'a:1', [r('a')], eq);
     assert.equal(result.changed, true);
-    assert.deepEqual(result.state.routes, [{ routes: [r('a')], url: 'a:1' }]);
+    assert.deepEqual(result.state.routes, [
+      { routes: [r('a')], url: 'a:1', generation: 1 },
+    ]);
     assert.equal(upsertRouteEntry(null, 'a:1', [r('a')], eq).changed, true);
   });
 
@@ -104,7 +106,7 @@ describe('upsertRouteEntry', () => {
     const result = upsertRouteEntry(state, 'a:1', [r('a')], eq);
     assert.equal(result.changed, true);
     assert.deepEqual(result.state.routes, [
-      { routes: [r('a')], url: 'a:1' },
+      { routes: [r('a')], url: 'a:1', generation: 1 },
       { url: 'b:1', routes: [r('b')] },
     ]);
   });
@@ -152,7 +154,9 @@ describe('declared chains in route entries', () => {
   it('writes them with the routes and stays silent on a replay', () => {
     const first = upsertRouteEntry(null, 'a:1', [r('a')], same, declared);
     assert.equal(first.changed, true);
-    assert.deepEqual(first.state.routes, [{ routes: [r('a')], url: 'a:1', declared }]);
+    assert.deepEqual(first.state.routes, [
+      { routes: [r('a')], url: 'a:1', declared, generation: 1 },
+    ]);
     assert.equal(
       upsertRouteEntry(first.state, 'a:1', [r('a')], same, declared).changed,
       false,
@@ -183,36 +187,57 @@ describe('declared chains in route entries', () => {
       registered,
       url => (url === 'a:1' ? declared : undefined),
     );
-    assert.deepEqual(result.state.routes, [{ url: 'a:1', routes: [r('a')], declared }]);
+    assert.deepEqual(result.state.routes, [
+      { url: 'a:1', routes: [r('a')], declared, generation: 1 },
+    ]);
   });
 });
 
-describe('registration stamps in route entries', () => {
+describe('generations in route entries', () => {
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   const declared = { 'GET /a': ['x'] };
 
-  it('are written with a change and are no change by themselves', () => {
-    const first = upsertRouteEntry(null, 'a:1', [r('a')], same, declared, 100);
-    assert.equal(first.state.routes![0].registeredAt, 100);
-    // a replay of the same content at another time writes and publishes nothing
-    assert.equal(
-      upsertRouteEntry(first.state, 'a:1', [r('a')], same, declared, 200).changed,
-      false,
-    );
-    // new content carries the new stamp
-    const next = upsertRouteEntry(first.state, 'a:1', [r('b')], same, declared, 300);
+  it('are assigned under the lock, one more with every change', () => {
+    const first = upsertRouteEntry(null, 'a:1', [r('a')], same, declared);
+    assert.equal(first.generation, 1);
+    assert.equal(first.state.routes![0].generation, 1);
+    // a replay of the same content writes and publishes nothing, and says the number
+    const replay = upsertRouteEntry(first.state, 'a:1', [r('a')], same, declared);
+    assert.equal(replay.changed, false);
+    assert.equal(replay.generation, 1);
+    const next = upsertRouteEntry(first.state, 'a:1', [r('b')], same, declared);
     assert.equal(next.changed, true);
-    assert.equal(next.state.routes![0].registeredAt, 300);
+    assert.equal(next.generation, 2);
   });
 
-  it('are written back with the entries that were missing', () => {
+  it('a stamp of the wall-clock version in an entry is ignored', () => {
+    const state = { routes: [{ url: 'a:1', routes: [r('a')], registeredAt: 5e12 }] };
+    const next = upsertRouteEntry(state as never, 'a:1', [r('b')], same);
+    assert.equal(next.generation, 1);
+    assert.equal('registeredAt' in next.state.routes![0], false);
+  });
+
+  it('a rewrite never overwrites a newer entry, and never numbers below what it holds', () => {
+    const first = upsertRouteEntry(null, 'a:1', [r('a')], same, declared);
+    const newer = upsertRouteEntry(first.state, 'a:1', [r('b')], same, declared);
+    const refused = upsertRouteEntry(newer.state, 'a:1', [r('a')], same, declared, 1);
+    assert.equal(refused.refused, true);
+    assert.equal(refused.changed, false);
+    // a state that went back (snapshot): the rewrite brings the number up to the one held
+    const back = upsertRouteEntry(first.state, 'a:1', [r('a')], same, declared, 7);
+    assert.equal(back.changed, true);
+    assert.equal(back.generation, 7);
+  });
+
+  it('are given to the entries that were missing, at least the number held', () => {
     const result = addMissingRoutes(
       { routes: [] },
       { 'a:1': [r('a')] },
       registered,
       () => declared,
-      () => 100,
+      () => 4,
     );
-    assert.equal(result.state.routes![0].registeredAt, 100);
+    assert.equal(result.state.routes![0].generation, 4);
+    assert.deepEqual(result.generations, { 'a:1': 4 });
   });
 });

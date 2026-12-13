@@ -899,34 +899,107 @@ export function declaredToAdopt(
 
 /**
  * The declared chain a replica keeps for a route when an entry that carries none arrives
- * (a sender or a state entry from before the field): what it knew stays, unless the
- * incoming chain lacks one of its names, which says it is another release's chain. Then
- * it is unknown again, and the route is on the legacy fallback until the next registration.
+ * (a sender or a state entry from before the field, a router of the previous release
+ * during a rolling update): what it knew stays, unless the incoming chain has a name
+ * that neither the known chain nor a stored row explains. That name is a middleware
+ * the module added, so it is another release's chain, and the route is back on the
+ * legacy fallback (undefined) until the module's own registration says otherwise.
  */
 export function keepDeclared(
   previous: readonly string[] | undefined,
   incoming: readonly string[] | undefined,
+  storedNames: readonly string[] = [],
 ): string[] | undefined {
   if (!previous) return undefined;
-  const chain = incoming ?? [];
-  return previous.every(name => chain.includes(name)) ? [...previous] : undefined;
+  const explained = new Set([...previous, ...storedNames]);
+  return (incoming ?? []).every(name => explained.has(name)) ? [...previous] : undefined;
 }
 
 /**
- * Which of two registrations of a url is the newer, by the time the receiving replica
- * stamped it: the shared entry's (`shared`), the one held (`local`), or neither (`same`:
- * equal stamps, or none on both sides). The newer one wins on every replica, so two
- * replicas that got a registration each agree on which one that is, and an entry without
- * a stamp (older than the field) is older than any stamped one.
+ * Which of two registrations of a url is the newer, by the generation the shared state
+ * numbered them with (see upsertGenerated): the shared entry's (`shared`), the one held
+ * (`local`), or neither (`same`: equal generations, or one of them unknown). A missing
+ * generation is an unstamped registration (a replica or an entry from before the
+ * field, or one whose state write is still pending): nothing says it is older or
+ * newer, so it is taken as sent, as before generations existed.
  */
 export function newerRegistration(
   local: number | undefined,
   shared: number | undefined,
 ): 'local' | 'shared' | 'same' {
-  if (local === shared) return 'same';
-  if (shared === undefined) return 'local';
-  if (local === undefined) return 'shared';
-  return shared > local ? 'shared' : local > shared ? 'local' : 'same';
+  if (local === undefined || shared === undefined || local === shared) return 'same';
+  return shared > local ? 'shared' : 'local';
+}
+
+/** Generations are small positive integers; anything else reads as unstamped. */
+export function readGeneration(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+    ? value
+    : undefined;
+}
+
+export interface GeneratedEntry {
+  url: string;
+  routes: unknown[];
+  declared?: DeclaredChains;
+  /** Numbered under the state lock; absent in entries written by an older version. */
+  generation?: number;
+}
+
+export interface GeneratedUpsert<E> {
+  entries: E[];
+  /** The state has to be written (and the other replicas told). */
+  changed: boolean;
+  /** The generation the entry has after the write, or the one it already had. */
+  generation?: number;
+  /** A rewrite was refused: the entry is newer than the registration it would undo. */
+  refused: boolean;
+}
+
+/**
+ * Writes a registration into the entries of the shared state, numbering it. Meant for
+ * the state modifier, so the number is assigned under the lock: the registration that
+ * reaches the lock last is the newest, whatever its replica's clock says (a module
+ * registers again on reconnect, so its latest registration is the source of truth).
+ *  - the same content as stored changes nothing, the stored generation is returned
+ *  - otherwise the generation is the stored one plus one
+ *  - a rewrite (anti-entropy, not a fresh registration) says which generation it holds
+ *    (`rewriteOf`): it never overwrites an entry that is newer than that, and it never
+ *    numbers the entry below what the replica holds, so a state that went back (a lost
+ *    write, a restored snapshot) cannot make newer registrations look older
+ */
+export function upsertGenerated<E extends GeneratedEntry>(
+  entries: readonly E[],
+  next: Omit<E, 'generation'>,
+  same: (a: unknown, b: unknown) => boolean,
+  options: { rewriteOf?: number; match?: (entry: E) => boolean } = {},
+): GeneratedUpsert<E> {
+  const list = [...entries];
+  const index = list.findIndex(
+    options.match ?? (entry => !!entry && entry.url === next.url),
+  );
+  const existing = index === -1 ? undefined : list[index];
+  const stored = readGeneration(existing?.generation);
+  if (
+    options.rewriteOf !== undefined &&
+    stored !== undefined &&
+    stored > options.rewriteOf
+  ) {
+    return { entries: list, changed: false, generation: stored, refused: true };
+  }
+  const sameContent =
+    !!existing &&
+    same(existing.routes, next.routes) &&
+    (next.declared === undefined || same(existing.declared, next.declared));
+  const floor = options.rewriteOf ?? 0;
+  if (sameContent && (options.rewriteOf === undefined || (stored ?? 0) >= floor)) {
+    return { entries: list, changed: false, generation: stored, refused: false };
+  }
+  const generation = Math.max((stored ?? 0) + 1, floor);
+  const entry = { ...next, generation } as unknown as E;
+  if (index === -1) list.push(entry);
+  else list[index] = entry;
+  return { entries: list, changed: true, generation, refused: false };
 }
 
 /** Routes without their middleware chains: what a registration says apart from patches. */
@@ -947,16 +1020,23 @@ export interface StateChain {
 }
 
 /**
- * The routes of shared entries whose chain is not the one `expected` says (a pure
+ * The routes of shared entries whose chain is not the one `expectedFor` says (a pure
  * function of the declared chain and the stored patches, so every replica agrees).
- * Routes it knows nothing about are left alone.
+ * `expectedFor` answers per entry and is where a replica says whether it holds exactly
+ * that registration: an entry it returns nothing for (no declared chain in it, another
+ * generation, another content) is not touched.
  */
 export function staleStateChains(
-  entries: readonly { routes?: readonly unknown[] }[],
-  expected: (key: string) => readonly string[] | undefined,
+  entries: readonly { url?: string; routes?: readonly unknown[] }[],
+  expectedFor: (entry: {
+    url?: string;
+    routes?: readonly unknown[];
+  }) => ((key: string) => readonly string[] | undefined) | undefined,
 ): StateChain[] {
   const stale: StateChain[] = [];
   for (const entry of entries) {
+    const expected = expectedFor(entry);
+    if (!expected) continue;
     for (const route of entry?.routes ?? []) {
       const options = (route as RouteLike)?.options;
       if (!options?.path || !options.action) continue;
@@ -970,17 +1050,19 @@ export function staleStateChains(
 }
 
 /**
- * Writes the chains into a state's route entries, only where they still differ (the
- * state is read under the lock, so one that was repaired meanwhile is not written again).
+ * Writes the chains into one url's route entry, only where they still differ (the
+ * state is read under the lock, so one that was repaired meanwhile is not written
+ * again). Other entries are left alone.
  */
 export function applyStateChains<S extends { routes?: unknown }>(
   state: S,
+  url: string,
   chains: readonly StateChain[],
 ): { state: S; changed: number } {
   if (!Array.isArray(state?.routes)) return { state, changed: 0 };
   let changed = 0;
-  const entries = (state.routes as { routes?: unknown[] }[]).map(entry => {
-    if (!Array.isArray(entry?.routes)) return entry;
+  const entries = (state.routes as { url?: string; routes?: unknown[] }[]).map(entry => {
+    if (entry?.url !== url || !Array.isArray(entry.routes)) return entry;
     let touched = false;
     const routes = entry.routes.map(route => {
       const options = (route as RouteLike)?.options;
@@ -1001,4 +1083,235 @@ export function applyStateChains<S extends { routes?: unknown }>(
     return touched ? { ...entry, routes } : entry;
   });
   return { state: { ...state, routes: entries }, changed };
+}
+
+export type ReconcileAction =
+  /** nothing to do */
+  | 'none'
+  /** the state holds a newer registration that differs: take it */
+  | 'take'
+  /** the state holds the same registration with a newer number: learn the number */
+  | 'learn'
+  /** the state is behind what this replica holds (or lost this registration): write it */
+  | 'rewrite'
+  /** this replica's own registration never got its number: write it */
+  | 'register';
+
+/**
+ * What a replica does about a held url whose shared entry is `shared` (its generation),
+ * for the registration it holds (`local`, undefined when unstamped), `pending` when that
+ * is the module's own registration here whose state write has not returned (or failed),
+ * `differs` when the contents differ. An unstamped side is never a reason to write over
+ * the other, or to drop it: only a pending own registration is written, since the
+ * module is the source of truth.
+ */
+export function reconcileAction(args: {
+  local: number | undefined;
+  shared: number | undefined;
+  pending: boolean;
+  differs: boolean;
+}): ReconcileAction {
+  const { local, shared, pending, differs } = args;
+  if (local === undefined) {
+    if (pending) return differs ? 'register' : shared !== undefined ? 'learn' : 'none';
+    return !differs && shared !== undefined ? 'learn' : 'none';
+  }
+  if (shared === undefined) return 'none';
+  const newer = newerRegistration(local, shared);
+  if (newer === 'shared') return differs ? 'take' : 'learn';
+  if (newer === 'local') return 'rewrite';
+  return 'none';
+}
+
+/**
+ * What a replica knows about the registrations of the urls it holds, apart from the
+ * routes themselves: the declared chains (the unpatched chains the modules registered
+ * with), which of them came from the module's own registration here, the generation of
+ * each registration and whether the declared chains were confirmed by the entry they
+ * came with. Pure: Router and AdminModule make every registration decision here, so
+ * the tests run the code the replicas run.
+ */
+export class RouteRegistry {
+  /** The chain each route was registered with, by `routeKey`. */
+  readonly base = new Map<string, string[]>();
+  private own = new Set<string>();
+  private confirmed = new Set<string>();
+  private generations = new Map<string, number>();
+  private keys = new Map<string, Set<string>>();
+  private seq = new Map<string, number>();
+
+  /** Identifies the latest registration of a url, for `learn`. */
+  tokenOf(url: string): number {
+    return this.seq.get(url) ?? 0;
+  }
+
+  generationOf(url: string): number | undefined {
+    return this.generations.get(url);
+  }
+
+  /** The registration here is the module's own and its state write has not returned. */
+  isPending(url: string): boolean {
+    return this.own.has(url) && !this.generations.has(url);
+  }
+
+  isOwn(url: string): boolean {
+    return this.own.has(url);
+  }
+
+  /**
+   * The declared chains of this url may be used to correct a chain: they came with the
+   * module's registration here, or with an entry that carried them. A chain kept from
+   * before an entry that carried none (an older sender) is used for planning patches
+   * only.
+   */
+  isConfirmed(url: string): boolean {
+    return this.confirmed.has(url);
+  }
+
+  /**
+   * Records a registration. `routes` are the definitions as received; `declared` is
+   * what a bus message or state entry says the module declared; `generation` its number.
+   * A registration of the module here is unstamped until `learn` gives it its number.
+   * Returns a token for `learn`.
+   */
+  register(args: {
+    url: string;
+    routes: readonly RouteLike[];
+    trusted: boolean;
+    declared?: DeclaredChains;
+    generation?: number;
+    storedNames?: (key: string) => readonly string[];
+  }): number {
+    const { url, routes, trusted, declared } = args;
+    const token = (this.seq.get(url) ?? 0) + 1;
+    this.seq.set(url, token);
+    if (trusted) {
+      this.own.delete(url);
+      const generation = readGeneration(args.generation);
+      if (generation === undefined) this.generations.delete(url);
+      else this.generations.set(url, generation);
+    } else {
+      this.own.add(url);
+      this.generations.delete(url);
+    }
+    const present = new Set<string>();
+    let confirmed = !trusted;
+    for (const route of routes) {
+      const options = route?.options;
+      if (!options?.path || !options.action) continue;
+      const key = routeKey(options.action, options.path);
+      present.add(key);
+      let known: readonly string[] | undefined;
+      if (!trusted) known = options.middlewares ?? [];
+      else if (declared?.[key]) {
+        known = declared[key];
+        confirmed = true;
+      } else {
+        known = keepDeclared(
+          this.base.get(key),
+          options.middlewares,
+          args.storedNames?.(key) ?? [],
+        );
+      }
+      if (known) this.base.set(key, [...known]);
+      else this.base.delete(key);
+    }
+    // routes the module no longer has: their declared chains go with them
+    for (const key of this.keys.get(url) ?? []) {
+      if (!present.has(key)) this.base.delete(key);
+    }
+    this.keys.set(url, present);
+    if (confirmed) this.confirmed.add(url);
+    else this.confirmed.delete(url);
+    return token;
+  }
+
+  /**
+   * The state write of a registration returned: the registration is numbered, unless a
+   * newer one was recorded meanwhile (then the number is not this replica's to learn).
+   */
+  learn(url: string, token: number, generation: number | undefined): boolean {
+    const value = readGeneration(generation);
+    if (value === undefined || this.seq.get(url) !== token) return false;
+    this.generations.set(url, value);
+    return true;
+  }
+
+  /** The state numbered the entry this replica holds: take the number, nothing else. */
+  adoptGeneration(url: string, generation: number | undefined) {
+    const value = readGeneration(generation);
+    if (value !== undefined && value > (this.generations.get(url) ?? 0)) {
+      this.generations.set(url, value);
+    }
+  }
+
+  /** Declared chains of a shared entry that this replica lacks, taken over. */
+  adoptDeclared(url: string, shared: DeclaredChains | undefined) {
+    const adopt = declaredToAdopt(shared, key => this.base.get(key));
+    for (const [key, chain] of Object.entries(adopt)) this.base.set(key, [...chain]);
+    if (shared && Object.keys(shared).length > 0) this.confirmed.add(url);
+  }
+
+  /** A bus message for a url: dropped when the one held is newer. */
+  onBus(url: string, generation: number | undefined): 'take' | 'drop' {
+    return newerRegistration(this.generations.get(url), readGeneration(generation)) ===
+      'local'
+      ? 'drop'
+      : 'take';
+  }
+
+  reconcile(url: string, shared: number | undefined, differs: boolean): ReconcileAction {
+    return reconcileAction({
+      local: this.generations.get(url),
+      shared: readGeneration(shared),
+      pending: this.isPending(url),
+      differs,
+    });
+  }
+
+  /**
+   * A shared entry is this replica's registration to correct: it carries declared
+   * chains, has the generation held, and says nothing different from what is held.
+   */
+  holds(url: string, entryGeneration: unknown, differs: boolean): boolean {
+    const generation = readGeneration(entryGeneration);
+    return (
+      !differs &&
+      this.confirmed.has(url) &&
+      generation !== undefined &&
+      generation === this.generations.get(url)
+    );
+  }
+
+  /**
+   * Whether a shared entry says something else than the registration held: other routes
+   * (apart from the chains patches wrote) or a declared chain this replica does not
+   * hold. A release that only adds a middleware to a route differs by the latter.
+   */
+  entryDiffers(
+    held: readonly unknown[],
+    entry: { routes?: readonly unknown[]; declared?: DeclaredChains },
+    same: (a: unknown, b: unknown) => boolean,
+  ): boolean {
+    return (
+      !same(
+        routesWithoutMiddlewares(entry.routes ?? []),
+        routesWithoutMiddlewares(held),
+      ) ||
+      Object.keys(declaredToAdopt(entry.declared, key => this.base.get(key))).length > 0
+    );
+  }
+
+  /** The declared chains for the routes of a url, or undefined when none is known. */
+  declaredOf(url: string, routes: readonly RouteLike[]): DeclaredChains | undefined {
+    const declared: DeclaredChains = {};
+    for (const route of routes) {
+      const options = route?.options;
+      if (!options?.path || !options.action) continue;
+      const key = routeKey(options.action, options.path);
+      const chain = this.base.get(key);
+      if (chain) declared[key] = [...chain];
+    }
+    return Object.keys(declared).length > 0 ? declared : undefined;
+  }
 }

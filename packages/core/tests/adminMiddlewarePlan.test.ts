@@ -513,24 +513,29 @@ describe('legacy replicas fail closed', () => {
 });
 
 describe('registrations and the shared state', () => {
-  it('the newer stamp wins, an unstamped entry is the older', () => {
+  it('the higher generation wins, an unnumbered side is taken as sent', () => {
     assert.equal(newerRegistration(1, 2), 'shared');
     assert.equal(newerRegistration(2, 1), 'local');
     assert.equal(newerRegistration(5, 5), 'same');
     assert.equal(newerRegistration(undefined, undefined), 'same');
-    assert.equal(newerRegistration(5, undefined), 'local');
-    assert.equal(newerRegistration(undefined, 5), 'shared');
+    // unstamped on either side: taken as sent, nothing is older or newer
+    assert.equal(newerRegistration(5, undefined), 'same');
+    assert.equal(newerRegistration(undefined, 5), 'same');
   });
 
   it('two replicas that each got a registration agree on the winner', () => {
-    // A stamped 10, B stamped 20: seen from A the state's is newer, from B it is its own
+    // generations are numbered by the state: both replicas agree on the winner
     assert.equal(newerRegistration(10, 20), 'shared');
     assert.equal(newerRegistration(20, 10), 'local');
   });
 
   it('keeps the declared chain when an entry brings none, unless it is another chain', () => {
-    assert.deepEqual(keepDeclared(['a', 'b'], ['b', 'a', 'x']), ['a', 'b']);
-    assert.equal(keepDeclared(['a', 'b'], ['a']), undefined);
+    // a name nothing explains is another release's chain
+    assert.equal(keepDeclared(['a', 'b'], ['b', 'a', 'x']), undefined);
+    // a name a stored row explains is an injection
+    assert.deepEqual(keepDeclared(['a', 'b'], ['b', 'a', 'x'], ['x']), ['a', 'b']);
+    // a removal leaves the declared chain as it was
+    assert.deepEqual(keepDeclared(['a', 'b'], ['a']), ['a', 'b']);
     assert.equal(keepDeclared(undefined, ['a']), undefined);
   });
 
@@ -548,18 +553,18 @@ describe('registrations and the shared state', () => {
       ['GET /a', ['authMiddleware', 'x']],
       ['GET /b', ['y']],
     ]);
-    const stale = staleStateChains(state.routes, key => expected.get(key));
+    const stale = staleStateChains(state.routes, () => key => expected.get(key));
     assert.deepEqual(stale, [
       { path: '/a', action: 'GET', chain: ['authMiddleware', 'x'] },
     ]);
-    const repaired = applyStateChains(state, stale);
+    const repaired = applyStateChains(state, 'm:1', stale);
     assert.equal(repaired.changed, 1);
     assert.deepEqual(
-      staleStateChains(repaired.state.routes, key => expected.get(key)),
+      staleStateChains(repaired.state.routes, () => key => expected.get(key)),
       [],
     );
     // a state repaired meanwhile is not written again
-    assert.equal(applyStateChains(repaired.state, stale).changed, 0);
+    assert.equal(applyStateChains(repaired.state, 'm:1', stale).changed, 0);
   });
 
   it('compares routes apart from their chains', () => {

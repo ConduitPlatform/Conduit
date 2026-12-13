@@ -1,12 +1,12 @@
-import type { DeclaredChains } from './middlewarePatch.logic.js';
+import { upsertGenerated, type DeclaredChains } from './middlewarePatch.logic.js';
 
 export interface StateRouteEntry {
   url: string;
   routes: unknown[];
   /** The chains the module declared, by route; absent in entries older than the field. */
   declared?: DeclaredChains;
-  /** When the registration was stamped by the replica that received it. */
-  registeredAt?: number;
+  /** Numbered by the state under its lock; absent in entries older than the field. */
+  generation?: number;
 }
 
 export interface RouterState {
@@ -44,34 +44,40 @@ export function urlsMissingFromState(
 
 /**
  * Meant to run inside the state modifier, so the decision is taken against the state
- * that is actually about to be overwritten. Adds missing entries only.
+ * that is actually about to be overwritten. Adds missing entries only, numbered like
+ * any other write (at least the generation the replica holds for the url).
  */
 export function addMissingRoutes(
   state: RouterState,
   held: Readonly<Record<string, readonly unknown[]>>,
   registeredUrls: ReadonlySet<string>,
   declaredOf?: (url: string) => DeclaredChains | undefined,
-  registeredAt?: (url: string) => number | undefined,
-): { state: RouterState; added: string[] } {
+  generationOf?: (url: string) => number | undefined,
+): { state: RouterState; added: string[]; generations: Record<string, number> } {
   const added = urlsMissingFromState(held, state, registeredUrls);
-  if (added.length === 0) return { state, added };
-  const routes = Array.isArray(state.routes) ? [...state.routes] : [];
+  const generations: Record<string, number> = {};
+  if (added.length === 0) return { state, added, generations };
+  let entries: StateRouteEntry[] = Array.isArray(state.routes) ? [...state.routes] : [];
   for (const url of added) {
     const declared = declaredOf?.(url);
-    routes.push({
-      url,
-      routes: [...held[url]],
-      ...(declared ? { declared } : {}),
-      ...(registeredAt?.(url) !== undefined ? { registeredAt: registeredAt?.(url) } : {}),
-    });
+    const result = upsertGenerated(
+      entries,
+      { url, routes: [...held[url]], ...(declared ? { declared } : {}) },
+      () => false,
+      { rewriteOf: generationOf?.(url) },
+    );
+    entries = result.entries;
+    if (result.generation !== undefined) generations[url] = result.generation;
   }
-  return { state: { ...state, routes }, added };
+  return { state: { ...state, routes: entries }, added, generations };
 }
 
 /**
  * Writes the url's routes into the state unless the entry already holds exactly these.
  * Meant for the state modifier: `changed` tells whether anything has to be written and
- * published, so a replay of what is stored stays silent.
+ * published, so a replay of what is stored stays silent. A write numbers the entry (see
+ * upsertGenerated); `rewriteOf` marks an anti-entropy rewrite, which never overwrites a
+ * newer entry (`refused`).
  */
 export function upsertRouteEntry(
   state: RouterState | null | undefined,
@@ -79,29 +85,30 @@ export function upsertRouteEntry(
   routes: unknown[],
   same: (a: unknown, b: unknown) => boolean,
   declared?: DeclaredChains,
-  registeredAt?: number,
-): { state: RouterState; changed: boolean } {
+  rewriteOf?: number,
+): { state: RouterState; changed: boolean; generation?: number; refused: boolean } {
   const base: RouterState = state && typeof state === 'object' ? state : {};
-  const entries = Array.isArray(base.routes) ? [...base.routes] : [];
-  const index = entries.findIndex(entry => entry.url === url);
-  // a different `declared` is a difference too: an entry from before the field is
-  // upgraded by the module's next registration, and a replay of the same is silent
-  if (
-    index !== -1 &&
-    same(entries[index].routes, routes) &&
-    (declared === undefined || same(entries[index].declared, declared))
-  ) {
-    return { state: base, changed: false };
+  const entries: StateRouteEntry[] = Array.isArray(base.routes) ? base.routes : [];
+  const result = upsertGenerated(
+    entries,
+    { url, routes, ...(declared ? { declared } : {}) },
+    same,
+    { rewriteOf },
+  );
+  if (!result.changed) {
+    return {
+      state: base,
+      changed: false,
+      generation: result.generation,
+      refused: result.refused,
+    };
   }
-  const entry = {
-    routes,
-    url,
-    ...(declared ? { declared } : {}),
-    ...(registeredAt !== undefined ? { registeredAt } : {}),
+  return {
+    state: { ...base, routes: result.entries },
+    changed: true,
+    generation: result.generation,
+    refused: false,
   };
-  if (index !== -1) entries[index] = entry;
-  else entries.push(entry);
-  return { state: { ...base, routes: entries }, changed: true };
 }
 
 /**

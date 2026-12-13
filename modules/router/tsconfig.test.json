@@ -32,6 +32,7 @@
     "src/middlewarePatch.logic.test.ts",
     "src/middlewareChain.logic.test.ts",
     "src/middlewarePatchPlan.logic.test.ts",
+    "src/routeWiring.logic.test.ts",
     "src/singleFlight.ts",
     "src/singleFlight.test.ts",
     "src/security/rateLimit.logic.ts",

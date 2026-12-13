@@ -86,9 +86,11 @@ export default class ConfigManager {
     this.adminModule = adminModule;
     // other cores learn module admin routes from the bus; repair a lost message
     this.serviceDiscovery.onStateSynced(state => {
+      // the stored rows first: the routes taken and the chains corrected below are
+      // measured against them
+      adminModule.refreshStoredMiddlewareCopy();
       adminModule.syncRoutesFromState(state);
       adminModule.repairRoutesInState(state);
-      adminModule.refreshStoredMiddlewareCopy();
     });
   }
 
