@@ -112,7 +112,7 @@ export type ReconnectAction = 'disconnect' | 'destroy' | 'none';
  * `masterEndpoints` are the endpoints the sentinels' answer resolves to (`null`: not
  * resolvable, so nothing is known and nothing is done). With `comparable` false (NAT
  * mapping, where socket and sentinel addresses differ) only a change of the answer
- * counts and every open client is reconnected, as before.
+ * counts and every open client is reconnected.
  *
  * Otherwise a client whose socket is not on the master is reconnected when the answer
  * changed, so clients ioredis already moved (killed master) and answers that merely

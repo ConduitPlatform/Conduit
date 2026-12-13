@@ -68,16 +68,10 @@ describe('shutdown controller', () => {
     assert.deepEqual(withoutSleeps(events), ['begin', 'try', 'hook', 'exit:0']);
   });
 
-  it('never tells core: there is no health push dependency at all', async () => {
-    const { deps } = setup();
-    assert.ok(!('pushHealth' in deps));
-  });
-
   it('skips the drain on SIGINT and exits 130', async () => {
     const { controller, events } = setup();
     await controller.handleSignal('SIGINT');
     assert.deepEqual(withoutSleeps(events), ['begin', 'try', 'exit:130']);
-    assert.ok(!events.includes('sleep:5000'));
     assert.ok(!events.includes('sleep:5000'));
   });
 

@@ -23,6 +23,7 @@ import {
   registerWithRetry,
   registrationRetryDelayMs,
 } from './utilities/registrationRetry.js';
+import { sleepUnref } from './utilities/sleepUnref.js';
 import { createReplayScheduler } from './utilities/replayScheduler.js';
 import {
   CORE_REPLAY_REQUESTED_CHANNEL,
@@ -171,14 +172,10 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
    */
   private installReRegistrationReplay() {
     if (this._cancelReplays) return;
-    const sleep = (ms: number) =>
-      new Promise<void>(resolve => {
-        setTimeout(resolve, ms).unref();
-      });
     const schedulerFor = (what: string, run: () => Promise<void>) =>
       createReplayScheduler({
         run,
-        sleep,
+        sleep: sleepUnref,
         now: () => Date.now(),
         shouldStop: () => this.shuttingDown,
         quietMs: REPLAY_QUIET_MS,
@@ -327,10 +324,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       isInteractive: () => Boolean(process.stdin.isTTY),
       now: () => Date.now(),
       timeoutMs: parseNonNegativeIntEnv(process.env.SHUTDOWN_TIMEOUT_MS, 15000),
-      sleep: ms =>
-        new Promise<void>(resolve => {
-          setTimeout(resolve, ms).unref();
-        }),
+      sleep: sleepUnref,
       hooks: () => this._shutdownHooks.splice(0),
       tryShutdownServer: async () => this.grpcServer?.tryShutdown(),
       forceShutdownServer: () => this.grpcServer?.forceShutdown(),
@@ -495,19 +489,15 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       this._lastPeerBatchStates = next;
       for (const [mod, s] of fire) {
         // overrides often start async work: a failure there is logged, never unhandled
-        try {
-          const result: unknown = this.onDeclaredPeerConnectionUpdate(mod, s);
-          if (result instanceof Promise) {
-            result.catch(err =>
-              ConduitGrpcSdk.Logger.error(
-                `Peer update for "${mod}" failed: ${(err as Error)?.message ?? err}`,
-              ),
-            );
-          }
-        } catch (err) {
+        const report = (err: unknown) =>
           ConduitGrpcSdk.Logger.error(
             `Peer update for "${mod}" failed: ${(err as Error)?.message ?? err}`,
           );
+        try {
+          const result: unknown = this.onDeclaredPeerConnectionUpdate(mod, s);
+          if (result instanceof Promise) result.catch(report);
+        } catch (err) {
+          report(err);
         }
       }
     };

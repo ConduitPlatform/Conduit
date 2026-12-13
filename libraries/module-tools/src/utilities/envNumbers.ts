@@ -28,8 +28,8 @@ export const MIN_MAX_CONNECTION_AGE_MS = 10_000;
  * connection age a client channel never discovers replicas added behind a headless
  * Service. `GRPC_MAX_CONNECTION_AGE_MS=0` disables the limit; other values below
  * MIN_MAX_CONNECTION_AGE_MS are raised to it (`warn` is told once). `defaultAgeMs` applies
- * when the env var is unset or invalid (core passes 0: its connections are not cut by default). A grace of 0 cuts
- * streams immediately when the age is reached.
+ * when the env var is unset or invalid (core passes 0: its connections are not cut by
+ * default). A grace of 0 cuts streams immediately when the age is reached.
  */
 export function connectionAgeOptions(
   env: Record<string, string | undefined>,

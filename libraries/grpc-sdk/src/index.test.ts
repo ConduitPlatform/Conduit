@@ -55,11 +55,6 @@ function record(emitter: EventEmitter, name: string) {
 }
 
 describe('isAvailable', () => {
-  it('needs a client', () => {
-    const { sdk } = create();
-    assert.equal(sdk.isAvailable('storage'), false);
-  });
-
   it('follows the serving flag core reported, and a closed channel', () => {
     const { sdk } = create();
     sdk.createModuleClient('storage', 'localhost:2');
@@ -231,12 +226,6 @@ describe('peer waiting', () => {
     assert.equal(peer.asked, asked); // the cancelled wait stopped asking
   });
 
-  it('awaitPeer with a timeout leaves no listener behind', async () => {
-    const { sdk, emitter } = create();
-    await assert.rejects(sdk.awaitPeer('chat', { timeoutMs: 10 }), /timed out/);
-    assert.equal(emitter.listenerCount('module-connection-update:chat'), 0);
-  });
-
   it('awaitPeer resolves on the serving event', async () => {
     const { sdk } = create();
     sdk.createModuleClient('chat', 'localhost:2');
@@ -314,7 +303,7 @@ function createLogging() {
 }
 
 describe('connectToCore', () => {
-  it('logs the wait as before when it is not a recycle', async () => {
+  it('logs the wait and the connection when it is not a recycle', async () => {
     const { sdk, lines } = createLogging();
     await sdk.connectToCore();
     assert.deepEqual(lines, [

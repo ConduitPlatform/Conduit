@@ -24,6 +24,7 @@ import { authErrors } from '../utilities/authErrors.js';
 import { GrpcServer } from '../classes/index.js';
 import { createUserHydrator, UserHydrator, UserResolver } from './hydrateUser.js';
 import { RoutingController } from './RoutingController.js';
+import { sleepUnref } from '../utilities/sleepUnref.js';
 import { RouteLedger, startRouteRegistration } from '../utilities/routeRegistration.js';
 import {
   isPermanentRegistrationError,
@@ -267,10 +268,7 @@ export class RoutingManager {
     const { first, done } = startRouteRegistration({
       // the newest paths: a retry started before a newer registerRoutes() must not undo it
       register: () => this._router.register((this._lastPaths ?? paths) as any),
-      sleep: ms =>
-        new Promise<void>(resolve => {
-          setTimeout(resolve, ms).unref();
-        }),
+      sleep: sleepUnref,
       // A routing manager is built again on every config update, so the newer
       // registration of the same routes may belong to another instance: once the
       // ledger holds that one instead of this one, this one's retries are stale and

@@ -389,7 +389,7 @@ describe('Config.watchModules orchestration', () => {
     config.closeConnection();
   });
 
-  it('logs as before when the stream did not live long', async () => {
+  it('logs the failure and core as unhealthy when the stream did not live long', async () => {
     const { config, fake } = createConfig();
     fake.stream = async function* () {
       throw grpcError(14);

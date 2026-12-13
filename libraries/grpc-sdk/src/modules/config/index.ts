@@ -42,12 +42,12 @@ const TRANSIENT_CODES = new Set<number>([
  */
 export type CoreStatusDetail = { quiet: boolean; onSlow: () => void };
 
-/** Emitted on the module watcher each time core accepted a repeated registration. */
 // An older core (it sends no instance id) cannot tell a recycled connection from a
 // restart. A re-registration this soon after an expected stream recycle is taken as the
 // former: a restarting core needs longer, and recovers what it knew from Redis.
 const QUIET_RECYCLE_WINDOW_MS = 10_000;
 
+/** Emitted on the module watcher each time core accepted a repeated registration. */
 export const RE_REGISTERED_EVENT = 'module-re-registered';
 
 export type ReRegisteredInfo = {

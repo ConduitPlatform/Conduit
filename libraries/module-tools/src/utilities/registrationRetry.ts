@@ -7,9 +7,12 @@ export function isPermanentRegistrationError(err: unknown): boolean {
   return typeof code === 'number' && PERMANENT_CODES.has(code);
 }
 
+const backoffMs = (attempt: number, capMs: number) =>
+  Math.min(500 * 2 ** Math.min(attempt, 10), capMs);
+
 /** 500ms doubling, capped at 10s. */
 export function registrationRetryDelayMs(attempt: number): number {
-  return Math.min(500 * 2 ** Math.min(attempt, 10), 10_000);
+  return backoffMs(attempt, 10_000);
 }
 
 const INTERNAL_CODE = 13;
@@ -23,7 +26,7 @@ const INTERNAL_CODE = 13;
 export function registrationRetryDelayForError(attempt: number, err: unknown): number {
   const code = (err as { code?: unknown } | null | undefined)?.code;
   if (code !== INTERNAL_CODE) return registrationRetryDelayMs(attempt);
-  return Math.min(500 * 2 ** Math.min(attempt, 10), 60_000);
+  return backoffMs(attempt, 60_000);
 }
 
 /**
