@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { describe, it } from 'node:test';
 import { ReadinessService } from './ReadinessService.js';
 import { ServiceRegistry } from '../service-discovery/ServiceRegistry.js';
 
-function makeService(ping: () => Promise<string>) {
+function makeService(ping: () => Promise<string>, status = 'ready') {
   const state = { created: 0, disconnected: 0 };
+  const events = new EventEmitter();
+  const client = Object.assign(events, {
+    status,
+    ping,
+    disconnect: () => {
+      state.disconnected++;
+    },
+  });
   const grpcSdk = {
     redisManager: {
       getClient: () => {
         state.created++;
-        return {
-          ping,
-          disconnect: () => {
-            state.disconnected++;
-          },
-        };
+        return client;
       },
     },
   };
@@ -23,7 +27,7 @@ function makeService(ping: () => Promise<string>) {
     { initialized: true, isGrpcServing: () => true },
     { redisTimeoutMs: 50 } as never,
   );
-  return { service, state };
+  return { service, state, client };
 }
 
 const checkRedis = (service: ReadinessService) =>
@@ -32,24 +36,51 @@ const checkRedis = (service: ReadinessService) =>
   ).checkRedis(50);
 
 describe('ReadinessService redis check', () => {
-  it('closes its connection after a successful ping', async () => {
+  it('reuses one connection for every probe and never closes it', async () => {
     const { service, state } = makeService(async () => 'PONG');
-    assert.equal((await checkRedis(service)).status, 'pass');
-    assert.deepEqual(state, { created: 1, disconnected: 1 });
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await checkRedis(service)).status, 'pass');
+    }
+    assert.deepEqual(state, { created: 1, disconnected: 0 });
   });
 
-  it('closes its connection when the ping fails', async () => {
+  it('fails when the ping fails and keeps using the same connection', async () => {
+    let fail = true;
     const { service, state } = makeService(async () => {
-      throw new Error('down');
+      if (fail) throw new Error('down');
+      return 'PONG';
     });
     assert.equal((await checkRedis(service)).status, 'fail');
-    assert.deepEqual(state, { created: 1, disconnected: 1 });
+    fail = false;
+    assert.equal((await checkRedis(service)).status, 'pass');
+    assert.equal(state.created, 1);
   });
 
-  it('closes its connection when the ping times out', async () => {
-    const { service, state } = makeService(() => new Promise(() => undefined));
+  it('fails when the ping times out', async () => {
+    const { service } = makeService(() => new Promise(() => undefined));
     assert.equal((await checkRedis(service)).status, 'fail');
-    assert.deepEqual(state, { created: 1, disconnected: 1 });
+  });
+
+  it('fails without pinging while the connection is down, leaving no listener behind', async () => {
+    let pings = 0;
+    const { service, client } = makeService(async () => {
+      pings++;
+      return 'PONG';
+    }, 'reconnecting');
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await checkRedis(service)).status, 'fail');
+    }
+    assert.equal(pings, 0);
+    assert.equal(client.listenerCount('ready'), 0);
+  });
+
+  it('passes as soon as a connecting client becomes ready within the timeout', async () => {
+    const { service, client } = makeService(async () => 'PONG', 'connecting');
+    const probe = checkRedis(service);
+    client.status = 'ready';
+    client.emit('ready');
+    assert.equal((await probe).status, 'pass');
+    assert.equal(client.listenerCount('ready'), 0);
   });
 });
 

@@ -63,22 +63,25 @@ export type WatchedClient = {
 
 /**
  * What to do with a client when the master moved. `ready`/`connect`: the socket points
- * at the old master, `disconnect(true)` closes it and ioredis reconnects (re-resolving
- * the master). `connecting` with a socket still mid-handshake: the SYN goes to the old
- * address and would wait for `connectTimeout`; destroying that socket is a failed
- * connection attempt, which ioredis retries with a fresh resolution. Any other state
- * (`wait`, `reconnecting`, `connecting` while resolving, `close`, `end`) resolves the
- * master anew on its own or was closed on purpose, and `disconnect(true)` there could
- * end a client that is only resolving.
+ * at the old master. It is destroyed rather than `disconnect(true)`d: that sends a FIN
+ * and waits `disconnectTimeout` (2s) for the peer to close, which a frozen master never
+ * does; destroying is what a connection reset looks like to ioredis, which then
+ * reconnects (commands in flight are resent, subscriptions restored) and re-resolves
+ * the master through the sentinels. `connecting` with a socket still mid-handshake: the
+ * SYN goes to the old address and would wait for `connectTimeout`; same treatment. Any
+ * other state (`wait`, `reconnecting`, `connecting` while resolving, `close`, `end`)
+ * resolves the master anew on its own or was closed on purpose, and `disconnect(true)`
+ * there could end a client that is only resolving.
  */
 export function reconnectAction(
   client: WatchedClient,
 ): 'disconnect' | 'destroy' | 'none' {
-  if (client.status === 'ready' || client.status === 'connect') return 'disconnect';
-  if (client.status === 'connecting' && client.stream?.connecting === true) {
-    return 'destroy';
-  }
-  return 'none';
+  const open =
+    client.status === 'ready' ||
+    client.status === 'connect' ||
+    (client.status === 'connecting' && client.stream?.connecting === true);
+  if (!open) return 'none';
+  return client.stream ? 'destroy' : 'disconnect';
 }
 
 export type FailoverWatchdogDeps = {

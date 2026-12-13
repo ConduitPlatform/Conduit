@@ -32,7 +32,32 @@ function withTimeout<T>(
   });
 }
 
+type ReadinessRedisClient = ReturnType<ConduitGrpcSdk['redisManager']['getClient']>;
+
+/**
+ * Resolves once the client is ready, rejects after `timeoutMs`. Probing a client that is
+ * reconnecting by queueing a PING would leave one stale PING per probe in its offline
+ * queue for the whole outage.
+ */
+function waitUntilReady(client: ReadinessRedisClient, timeoutMs: number): Promise<void> {
+  if (client.status === 'ready') return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onReady = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      client.removeListener('ready', onReady);
+      reject(new Error(`Redis PING timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    client.once('ready', onReady);
+  });
+}
+
 export class ReadinessService {
+  /** One connection for all probes: /ready runs every few seconds per replica. */
+  private redisClient?: ReadinessRedisClient;
+
   constructor(
     private readonly grpcSdk: ConduitGrpcSdk,
     private readonly coreHealth: CoreHealthProvider,
@@ -100,10 +125,14 @@ export class ReadinessService {
 
   private async checkRedis(timeoutMs: number): Promise<ReadinessCheck> {
     const start = Date.now();
-    let client: ReturnType<ConduitGrpcSdk['redisManager']['getClient']> | undefined;
     try {
-      client = this.grpcSdk.redisManager.getClient();
-      const pong = await withTimeout(client.ping(), timeoutMs, 'Redis PING');
+      const client = (this.redisClient ??= this.grpcSdk.redisManager.getClient());
+      await waitUntilReady(client, timeoutMs);
+      const pong = await withTimeout(
+        client.ping(),
+        Math.max(1, timeoutMs - (Date.now() - start)),
+        'Redis PING',
+      );
       if (pong !== 'PONG') {
         return {
           name: 'redis',
@@ -124,9 +153,6 @@ export class ReadinessService {
         message: err instanceof Error ? err.message : 'Redis check failed',
         latencyMs: Date.now() - start,
       };
-    } finally {
-      // getClient() opens a new connection; the probe runs on every /ready call.
-      client?.disconnect();
     }
   }
 

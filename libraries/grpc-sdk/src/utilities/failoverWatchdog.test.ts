@@ -116,6 +116,8 @@ describe('FailoverWatchdog', () => {
     const dialing = h.mk('connecting') as WatchedClient & { stream?: unknown };
     let destroyed = 0;
     dialing.stream = { connecting: true, destroy: () => destroyed++ };
+    const withSocket = h.mk('ready') as WatchedClient & { stream?: unknown };
+    withSocket.stream = { destroy: () => destroyed++ };
     const ended = h.mk('end');
     h.wd.start();
     await h.wd.tick();
@@ -125,8 +127,8 @@ describe('FailoverWatchdog', () => {
     assert.deepEqual(down.calls, []);
     assert.deepEqual(ended.calls, []);
     assert.equal(h.logs.length, 1);
-    assert.equal(destroyed, 1);
-    assert.match(h.logs[0], /changed from a:1 to b:1; reconnecting 3/);
+    assert.equal(destroyed, 2);
+    assert.match(h.logs[0], /changed from a:1 to b:1; reconnecting 4/);
   });
 
   it('warns once per outage, keeps clients, informs on recovery', async () => {
@@ -183,21 +185,27 @@ describe('FailoverWatchdog', () => {
 
 describe('reconnectAction', () => {
   const d = () => {};
-  it('disconnects ready and connect clients', () => {
+  const stream = (connecting = false) => ({ connecting, destroy: d });
+  it('destroys the socket of ready and connect clients', () => {
+    for (const status of ['ready', 'connect']) {
+      assert.equal(
+        reconnectAction({ status, disconnect: d, stream: stream() }),
+        'destroy',
+      );
+    }
+  });
+  it('falls back to disconnect(true) when there is no socket object', () => {
     assert.equal(reconnectAction({ status: 'ready', disconnect: d }), 'disconnect');
-    assert.equal(reconnectAction({ status: 'connect', disconnect: d }), 'disconnect');
   });
   it('destroys a socket that is still connecting to the old address', () => {
-    const stream = { connecting: true, destroy: d };
     assert.equal(
-      reconnectAction({ status: 'connecting', disconnect: d, stream }),
+      reconnectAction({ status: 'connecting', disconnect: d, stream: stream(true) }),
       'destroy',
     );
   });
   it('leaves everything else alone', () => {
-    const stale = { connecting: false, destroy: d };
     for (const status of ['connecting', 'reconnecting', 'wait', 'close', 'end']) {
-      assert.equal(reconnectAction({ status, disconnect: d, stream: stale }), 'none');
+      assert.equal(reconnectAction({ status, disconnect: d, stream: stream() }), 'none');
       assert.equal(reconnectAction({ status, disconnect: d }), 'none');
     }
   });
