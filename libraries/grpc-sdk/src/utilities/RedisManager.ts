@@ -1,6 +1,13 @@
 import { Cluster, ClusterOptions, Redis, RedisOptions } from 'ioredis';
 import { getLogger } from './GrpcSdkContext.js';
-import { FailoverWatchdog, parseFailoverCheckInterval } from './failoverWatchdog.js';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import {
+  FailoverWatchdog,
+  normalizeEndpoint,
+  WatchedClient,
+  parseFailoverCheckInterval,
+} from './failoverWatchdog.js';
 
 type RedisClusterDetails = {
   nodes: { host: string; port: number }[];
@@ -41,15 +48,17 @@ export function withRedisConnectionDefaults(options: RedisOptions): RedisOptions
  * Asks the sentinels for the master's address (`host:port`), through one connection that
  * is reused while its sentinel answers (so two sentinels that disagree during a failover
  * cannot make the answer flap) and replaced when it fails. Throws when no sentinel could
- * answer. The connection has an error listener and never retries by itself.
+ * answer. The connection has an error listener, never retries by itself and does not keep
+ * the process alive. Timeouts follow `connectTimeout`/`sentinelCommandTimeout`.
  */
-export function createSentinelMasterResolver(
-  options: RedisOptions,
-  timeoutMs = 2000,
-): { resolve: () => Promise<string>; close: () => void } {
+export function createSentinelMasterResolver(options: RedisOptions): {
+  resolve: () => Promise<string>;
+  close: () => void;
+} {
   const sentinels = options.sentinels ?? [];
   let current = 0;
   let client: Redis | undefined;
+  let closed = false;
   const drop = () => {
     client?.disconnect();
     client = undefined;
@@ -57,7 +66,7 @@ export function createSentinelMasterResolver(
   const open = (i: number) => {
     if (client) return client;
     const s = sentinels[i];
-    client = new Redis({
+    const c = new Redis({
       host: s.host,
       port: s.port ?? 26379,
       family: s.family ?? options.family,
@@ -66,17 +75,21 @@ export function createSentinelMasterResolver(
       tls: options.sentinelTLS,
       retryStrategy: () => null,
       enableReadyCheck: false,
-      connectTimeout: timeoutMs,
-      commandTimeout: timeoutMs,
+      connectTimeout: options.connectTimeout ?? DEFAULT_SENTINEL_TIMEOUT_MS,
+      commandTimeout: options.sentinelCommandTimeout ?? DEFAULT_SENTINEL_TIMEOUT_MS,
     });
-    client.on('error', () => {});
-    return client;
+    c.on('error', () => {});
+    // so that a process whose clients all quit can exit
+    c.once('connect', () => c.stream?.unref());
+    client = c;
+    return c;
   };
   return {
     async resolve() {
       let lastError = 'no sentinel configured';
-      for (let k = 0; k < sentinels.length; k++) {
+      for (let k = 0; k < sentinels.length && !closed; k++) {
         const i = (current + k) % sentinels.length;
+        const where = `sentinel ${sentinels[i].host}:${sentinels[i].port ?? 26379}`;
         // a connection to another sentinel than the one tried now is not reused
         if (k > 0) drop();
         try {
@@ -85,21 +98,68 @@ export function createSentinelMasterResolver(
             'get-master-addr-by-name',
             options.name as string,
           );
+          if (closed) break;
           if (Array.isArray(reply) && reply.length >= 2) {
             current = i;
             return `${reply[0]}:${reply[1]}`;
           }
-          lastError = `sentinel ${sentinels[i].host}:${sentinels[i].port} does not know master '${options.name}'`;
+          lastError = `${where} does not know master '${options.name}'`;
         } catch (err) {
-          lastError = `sentinel ${sentinels[i].host}:${sentinels[i].port}: ${(err as Error)?.message}`;
+          lastError = `${where}: ${(err as Error)?.message}`;
         }
         drop();
       }
-      throw new Error(lastError);
+      if (closed) drop();
+      throw new Error(closed ? 'closed' : lastError);
     },
-    close: drop,
+    close() {
+      closed = true;
+      drop();
+    },
   };
 }
+
+const DEFAULT_SENTINEL_TIMEOUT_MS = 2000;
+
+/**
+ * The endpoints (`ip:port`) a sentinel's master address stands for, `null` if the host
+ * cannot be resolved (nothing is then known and the watchdog does nothing).
+ */
+export async function lookupEndpoints(address: string): Promise<string[] | null> {
+  const i = address.lastIndexOf(':');
+  const host = address.slice(0, i);
+  const port = address.slice(i + 1);
+  if (isIP(host)) return [normalizeEndpoint(host, port)!];
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const found = await Promise.race([
+      dnsLookup(host, { all: true }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('dns timeout')), 2000);
+        timer.unref();
+      }),
+    ]);
+    return found.map(a => normalizeEndpoint(a.address, port)!);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * ioredis reports "All sentinels are unreachable. Retrying from scratch" while the
+ * sentinels still flag the old master as down right after a failover, i.e. while a client
+ * the watchdog just moved resolves the new one. That is not an outage of Redis.
+ */
+export function isSentinelRetryNotice(err: unknown): boolean {
+  return !!(err as Error | undefined)?.message?.includes(
+    'All sentinels are unreachable. Retrying from scratch',
+  );
+}
+
+/** How long after a watchdog-forced reconnect `isSentinelRetryNotice` errors are not reported. */
+export const FORCED_RECONNECT_GRACE_MS = 10_000;
 
 /** At most one forced reconnect-and-resend per client in this window. */
 export const READONLY_RECONNECT_WINDOW_MS = 10_000;
@@ -191,13 +251,15 @@ export function hasOutageLogger(client: unknown): boolean {
 export function attachOutageLogger(
   client: Pick<Redis, 'on'> | Pick<Cluster, 'on'>,
   log: (message: string) => void = m => getLogger().warn(m),
+  /** errors that are expected right now and say nothing about Redis being away */
+  ignore: (err: Error) => boolean = () => false,
 ) {
   let reported = false;
   const emitter = client as {
     on: (event: string, listener: (...args: any[]) => void) => unknown;
   };
   emitter.on('error', (err: Error) => {
-    if (reported) return;
+    if (reported || ignore(err)) return;
     reported = true;
     log(
       `Redis connection error (further errors suppressed until it recovers): ${err?.message}`,
@@ -234,6 +296,7 @@ export class RedisManager {
   private readonly tracked = new Set<Redis>();
   private watchdog?: FailoverWatchdog;
   private closed = false;
+  private readonly forcedAt = new WeakMap<object, number>();
   private resolver?: ReturnType<typeof createSentinelMasterResolver>;
 
   /**
@@ -284,7 +347,10 @@ export class RedisManager {
       this.resolver = createSentinelMasterResolver(conn);
       this.watchdog = new FailoverWatchdog({
         resolve: this.resolver.resolve,
-        clients: () => this.tracked,
+        // behind NAT the socket's address is not the one the sentinel announces
+        lookup: conn.natMap ? undefined : lookupEndpoints,
+        clients: () => this.tracked as unknown as Iterable<WatchedClient>,
+        onReconnect: client => this.forcedAt.set(client, Date.now()),
         intervalMs,
         log: {
           warn: m => getLogger().warn(m),
@@ -294,16 +360,16 @@ export class RedisManager {
     }
   }
 
-  /** Stops the failover watchdog (graceful shutdown); clients are left to their owners. */
-  beginShutdown() {
+  /**
+   * Stops the failover watchdog for good; clients are left to their owners. Not tied to
+   * `beginShutdown`: a frozen master during the shutdown drain stalls hooks, so the
+   * watchdog keeps working until the manager is closed.
+   */
+  close() {
     this.closed = true;
     this.watchdog?.stop();
     this.resolver?.close();
     this.tracked.clear();
-  }
-
-  close() {
-    this.beginShutdown();
   }
 
   /**
@@ -312,7 +378,8 @@ export class RedisManager {
    * failover watchdog. Untracked on `end`.
    */
   private track(client: Redis): Redis {
-    if (!this.watchdog || this.closed) return client;
+    // a replica reader is deliberately not on the master
+    if (!this.watchdog || this.closed || client.options.role === 'slave') return client;
     this.tracked.add(client);
     client.once('end', () => this.tracked.delete(client));
     const duplicate = client.duplicate.bind(client);
@@ -372,7 +439,13 @@ export class RedisManager {
     };
     standaloneOptions.reconnectOnError ??= createReadonlyReconnect();
     const client = new Redis(standaloneOptions);
-    attachOutageLogger(client);
+    attachOutageLogger(
+      client,
+      undefined,
+      err =>
+        isSentinelRetryNotice(err) &&
+        Date.now() - (this.forcedAt.get(client) ?? -Infinity) < FORCED_RECONNECT_GRACE_MS,
+    );
     return this.track(client);
   }
 }

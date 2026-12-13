@@ -86,19 +86,26 @@ own risk.
 **Sentinel failover watchdog.** A master that freezes without closing its sockets (paused
 container, SIGSTOP, partition) leaves every client stuck on it, because `maxRetriesPerRequest` is
 `null` and blocking commands never time out. For Sentinel configs (`sentinels` and `name` set,
-`role` not `slave`) `RedisManager` therefore runs one watchdog per process: every
+`role` not `slave`) `RedisManager` therefore runs one watchdog per process. Every
 `REDIS_FAILOVER_CHECK_INTERVAL_MS` (default `3000`, `0` disables it) it asks the sentinels for the
-address of the configured master (`SENTINEL get-master-addr-by-name`) and, when it differs from the
-previous answer, reconnects every client the manager created, duplicates (BullMQ, the Socket.IO
-adapter) included; ioredis then resolves the new master itself. It reconnects nothing on the first
-answer, when the master is merely slow, when sentinels are unreachable (it keeps the last answer,
-logs one warning per outage and one info line on recovery), or when another master group monitored
-by the same sentinels fails over. At idle it costs one sentinel round trip per interval per
-process, over one extra connection to one sentinel (reused while it answers), and writes nothing
-to Redis and logs nothing. Commands in flight are resent and subscriptions restored like after any
-connection loss; a non-idempotent command whose reply was lost may therefore run twice, as with
-any reconnect. Measured with a paused master (`down-after-milliseconds 5000`): clients resume
-about 7.4 s after the pause, versus not until the master is unpaused with the watchdog off.
+address of the configured master (`SENTINEL get-master-addr-by-name`) and makes every client the
+manager created (duplicates, e.g. BullMQ's and the Socket.IO adapter's, included) be on it: when
+the answer changed, clients whose socket is not on the new master are reconnected, and so is a
+client left stuck connecting to the old master (for example through a sentinel that lags) after a
+full interval; ioredis then resolves the master itself. Addresses are compared as resolved
+`ip:port` endpoints against each socket's remote address, so a changed notation of the same master
+(`127.0.0.1` vs `localhost`) or a client ioredis already moved after a killed master is left alone
+(a reconnect resends commands in flight, and a non-idempotent command whose reply was lost may run
+twice). With `natMap` the addresses cannot be compared and every client is reconnected on a change
+of the answer. Nothing happens on the first answer, for a merely slow master, when the sentinels
+are unreachable or do not know the master (the last answer is kept, one warning per outage, one
+info line on recovery) or when another master group on the same sentinels fails over. At idle it
+costs one sentinel round trip per interval per process, over one extra connection to one sentinel
+(reused while it answers), and writes nothing to Redis and logs nothing. It keeps running through
+the shutdown drain and stops when the manager is closed. Each process fails over independently,
+within about one interval of the sentinels announcing the new master. Pub/sub messages published
+between a master freezing and each subscriber's resubscription to the new master are lost, as with
+any reconnect.
 
 ioredis' own `failoverDetector` is not enabled by default and stays available through
 `REDIS_CONFIG` (`"failoverDetector": true`). Caveats: it reconnects every client on **any**

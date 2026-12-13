@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
 import { Cluster, Redis, RedisOptions } from 'ioredis';
 import { EventEmitter } from 'node:events';
+import net from 'node:net';
 import {
   attachOutageLogger,
+  createSentinelMasterResolver,
+  isSentinelRetryNotice,
   hasOutageLogger,
   createReadonlyReconnect,
   decideReadonlyReconnect,
@@ -408,10 +411,122 @@ describe('RedisManager failover watchdog wiring', () => {
     d.disconnect();
     await new Promise(r => setImmediate(r));
     assert.equal(trackedOf(m).has(d), false);
-    m.beginShutdown();
+    m.close();
     assert.equal(watchdogOf(m)!.started, false);
     const late = track(m.getClient());
     assert.equal(trackedOf(m).has(late as Redis), false);
     assert.equal(watchdogOf(m)!.started, false);
+  });
+});
+
+describe('sentinel master resolver', () => {
+  /** answers every command with `reply` (a raw RESP string) */
+  function fakeSentinel(reply: () => string | undefined) {
+    const socks = new Set<net.Socket>();
+    const server = net.createServer(sock => {
+      socks.add(sock);
+      sock.on('error', () => {});
+      sock.on('data', chunk => {
+        // ioredis pipelines CLIENT SETINFO before the command: one reply per command
+        for (const cmd of chunk.toString().split(/(?=\*\d+\r\n\$)/)) {
+          const r = cmd.includes('get-master-addr-by-name') ? reply() : '+OK\r\n';
+          if (r !== undefined) sock.write(r);
+        }
+      });
+    });
+    return new Promise<{ port: number; close: () => void }>(resolve =>
+      server.listen(0, '127.0.0.1', () =>
+        resolve({
+          port: (server.address() as net.AddressInfo).port,
+          close: () => {
+            socks.forEach(x => x.destroy());
+            server.close();
+          },
+        }),
+      ),
+    );
+  }
+  const addr = (h: string, p: string) =>
+    `*2\r\n$${h.length}\r\n${h}\r\n$${p.length}\r\n${p}\r\n`;
+
+  it('returns host:port, and says so when the sentinel does not know the master', async () => {
+    const good = await fakeSentinel(() => addr('10.0.0.5', '6379'));
+    const unknown = await fakeSentinel(() => '*-1\r\n');
+    const a = createSentinelMasterResolver({
+      sentinels: [{ host: '127.0.0.1', port: good.port }],
+      name: 'm',
+    });
+    assert.equal(await a.resolve(), '10.0.0.5:6379');
+    a.close();
+    const b = createSentinelMasterResolver({
+      sentinels: [{ host: '127.0.0.1', port: unknown.port }],
+      name: 'nope',
+    });
+    await assert.rejects(b.resolve(), /does not know master 'nope'/);
+    b.close();
+    good.close();
+    unknown.close();
+  });
+
+  it('falls through to the next sentinel and honours sentinelCommandTimeout', async () => {
+    const silent = await fakeSentinel(() => undefined);
+    const good = await fakeSentinel(() => addr('10.0.0.5', '6379'));
+    const r = createSentinelMasterResolver({
+      sentinels: [
+        { host: '127.0.0.1', port: silent.port },
+        { host: '127.0.0.1', port: good.port },
+      ],
+      name: 'm',
+      sentinelCommandTimeout: 100,
+    });
+    const t = Date.now();
+    assert.equal(await r.resolve(), '10.0.0.5:6379');
+    assert.ok(Date.now() - t < 1500);
+    r.close();
+    silent.close();
+    good.close();
+  });
+
+  it('opens no further connection when closed during a resolve', async () => {
+    let connections = 0;
+    const socks = new Set<net.Socket>();
+    const server = net.createServer(sock => {
+      connections++;
+      socks.add(sock);
+      sock.on('error', () => {});
+    });
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as net.AddressInfo).port;
+    const r = createSentinelMasterResolver({
+      sentinels: [
+        { host: '127.0.0.1', port },
+        { host: '127.0.0.1', port },
+      ],
+      name: 'm',
+      sentinelCommandTimeout: 100,
+    });
+    const p = r.resolve();
+    r.close();
+    await assert.rejects(p, /closed/);
+    await new Promise(res => setTimeout(res, 300));
+    assert.ok(connections <= 1);
+    socks.forEach(x => x.destroy());
+    server.close();
+  });
+});
+
+describe('outage logger transient notices', () => {
+  it('does not report an ignored error and still reports a real one', () => {
+    const e = new EventEmitter();
+    const logs: string[] = [];
+    attachOutageLogger(e as never, m => logs.push(m), isSentinelRetryNotice);
+    e.emit(
+      'error',
+      new Error('All sentinels are unreachable. Retrying from scratch after 10ms'),
+    );
+    assert.deepEqual(logs, []);
+    e.emit('error', new Error('connect ECONNREFUSED'));
+    e.emit('error', new Error('again'));
+    assert.equal(logs.length, 1);
   });
 });

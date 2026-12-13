@@ -71,7 +71,25 @@ describe('ReadinessService redis check', () => {
       assert.equal((await checkRedis(service)).status, 'fail');
     }
     assert.equal(pings, 0);
+    assert.equal(client.listenerCount('ready'), 1); // shared by all probes, not one each
+  });
+
+  it('adds one ready listener however many probes run concurrently', async () => {
+    const { service, client } = makeService(async () => 'PONG', 'connecting');
+    const probes = Array.from({ length: 25 }, () => checkRedis(service));
+    assert.equal(client.listenerCount('ready'), 1);
+    client.status = 'ready';
+    client.emit('ready');
+    for (const p of await Promise.all(probes)) assert.equal(p.status, 'pass');
     assert.equal(client.listenerCount('ready'), 0);
+  });
+
+  it('replaces a client that has ended', async () => {
+    const { service, state, client } = makeService(async () => 'PONG');
+    await checkRedis(service);
+    client.status = 'end';
+    await checkRedis(service);
+    assert.equal(state.created, 2);
   });
 
   it('passes as soon as a connecting client becomes ready within the timeout', async () => {

@@ -34,29 +34,11 @@ function withTimeout<T>(
 
 type ReadinessRedisClient = ReturnType<ConduitGrpcSdk['redisManager']['getClient']>;
 
-/**
- * Resolves once the client is ready, rejects after `timeoutMs`. Probing a client that is
- * reconnecting by queueing a PING would leave one stale PING per probe in its offline
- * queue for the whole outage.
- */
-function waitUntilReady(client: ReadinessRedisClient, timeoutMs: number): Promise<void> {
-  if (client.status === 'ready') return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const onReady = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      client.removeListener('ready', onReady);
-      reject(new Error(`Redis PING timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    client.once('ready', onReady);
-  });
-}
-
 export class ReadinessService {
   /** One connection for all probes: /ready runs every few seconds per replica. */
   private redisClient?: ReadinessRedisClient;
+  /** Shared by concurrent probes of a client that is not ready: one listener, not one each. */
+  private pendingReady?: Promise<void>;
 
   constructor(
     private readonly grpcSdk: ConduitGrpcSdk,
@@ -123,11 +105,36 @@ export class ReadinessService {
     };
   }
 
+  /** A client that ended (closed for good) is replaced; others reconnect by themselves. */
+  private getRedisClient(): ReadinessRedisClient {
+    if (this.redisClient?.status === 'end') {
+      this.redisClient = undefined;
+      this.pendingReady = undefined;
+    }
+    return (this.redisClient ??= this.grpcSdk.redisManager.getClient());
+  }
+
+  /**
+   * Resolves once the client is ready, rejects after `timeoutMs`. Probing a client that
+   * is reconnecting by queueing a PING would leave one stale PING per probe in its
+   * offline queue for the whole outage.
+   */
+  private untilReady(client: ReadinessRedisClient, timeoutMs: number): Promise<void> {
+    if (client.status === 'ready') return Promise.resolve();
+    this.pendingReady ??= new Promise<void>(resolve => {
+      client.once('ready', () => {
+        this.pendingReady = undefined;
+        resolve();
+      });
+    });
+    return withTimeout(this.pendingReady, timeoutMs, 'Redis PING');
+  }
+
   private async checkRedis(timeoutMs: number): Promise<ReadinessCheck> {
     const start = Date.now();
     try {
-      const client = (this.redisClient ??= this.grpcSdk.redisManager.getClient());
-      await waitUntilReady(client, timeoutMs);
+      const client = this.getRedisClient();
+      await this.untilReady(client, timeoutMs);
       const pong = await withTimeout(
         client.ping(),
         Math.max(1, timeoutMs - (Date.now() - start)),

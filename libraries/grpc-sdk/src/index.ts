@@ -406,7 +406,6 @@ class ConduitGrpcSdk {
     if (this._shuttingDown) return;
     this._shuttingDown = true;
     this._config?.beginShutdown();
-    this._redisManager?.beginShutdown();
   }
 
   /** Set by `beginShutdown`: long-running retries of the module's own should stop. */
