@@ -51,7 +51,14 @@ describe('reconcilePeerSchema', () => {
   it('keeps the message when the row matches or is absent', () => {
     expect(reconcilePeerSchema(message, null)).toBe(message);
     expect(reconcilePeerSchema(message, undefined)).toBe(message);
-    expect(reconcilePeerSchema(message, { fields: { a: 1 } })).toBe(message);
+  });
+  it('prefers the row when only an extension changed (fields are the same)', () => {
+    const out = reconcilePeerSchema(
+      { ...message, compiledFields: { a: 1 }, extensions: [] },
+      { fields: { a: 1 }, compiledFields: { a: 1, ext: 2 }, extensions: [{ n: 1 }] },
+    );
+    expect(out.compiledFields).toEqual({ a: 1, ext: 2 });
+    expect((out as any).extensions).toEqual([{ n: 1 }]);
   });
   it('compiles the stored definition when a newer version is stored', () => {
     const out = reconcilePeerSchema(message, {

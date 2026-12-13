@@ -1,5 +1,3 @@
-import { isEqual } from 'lodash-es';
-
 /** Whether a locally created schema is announced to the other database instances. */
 export function shouldPublishSchema(o: {
   instanceSync: boolean;
@@ -39,13 +37,14 @@ export function isStaleSchemaSync(
 /**
  * A create message can arrive after a newer version was stored (messages of different
  * replicas are unordered), and then compiling it would leave an older definition in
- * memory. The `_DeclaredSchema` row is what the replicas share, so when its fields differ
- * from the message the row's definition is the one to compile.
+ * memory. Rows are written before they are announced and read from the primary, so a row
+ * is never older than a message: whenever one exists its definition is the one to
+ * compile (`fields` alone is not enough: extensions change `compiledFields` only).
  */
 export function reconcilePeerSchema<
   S extends { fields: unknown; compiledFields?: unknown },
 >(message: S, row: Record<string, any> | null | undefined): S {
-  if (!row || !row.fields || isEqual(row.fields, message.fields)) return message;
+  if (!row || !row.fields) return message;
   const current: Record<string, unknown> = {};
   for (const key of [
     'fields',

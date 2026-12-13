@@ -219,11 +219,17 @@ export abstract class DatabaseAdapter<T extends Schema> {
     await this.addExtensionsFromSchemaModel(schema, gRPC);
     stitchSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
     const schemaUpdate = this.registeredSchemas.has(schema.name);
-    const createdSchema = await this._createSchemaFromAdapter(
-      schema,
-      !instanceSync,
-      instanceSync,
-    );
+    let createdSchema: Schema;
+    try {
+      createdSchema = await this._createSchemaFromAdapter(
+        schema,
+        !instanceSync,
+        instanceSync,
+      );
+    } catch (e) {
+      await this.restoreDeclaredModel(schema, e);
+      throw e;
+    }
     this.hashSchemaFields(schema as ConduitDatabaseSchema); // @dirty-type-cast
     if (!instanceSync && !schemaUpdate) {
       ConduitGrpcSdk.Metrics?.increment('registered_schemas_total', 1, {
@@ -234,6 +240,30 @@ export abstract class DatabaseAdapter<T extends Schema> {
       this.publishSchema(schema as ConduitDatabaseSchema); // @dirty-type-cast
     }
     return createdSchema;
+  }
+
+  /**
+   * A registration that lost a create race to another owner fails when it stores its row,
+   * after its model was already compiled and recorded. Memory must match the row, so the
+   * winner's definition is compiled again (no DDL, nothing stored or published).
+   */
+  private async restoreDeclaredModel(schema: ConduitSchema, error: unknown) {
+    const row = (error as { declaredRow?: Record<string, any> } | undefined)?.declaredRow;
+    if (!row?.fields) return;
+    try {
+      const winner = {
+        ...reconcilePeerSchema(schema as ConduitDatabaseSchema, row),
+      } as ConduitDatabaseSchema;
+      if (!winner.compiledFields) winner.compiledFields = winner.fields;
+      // compared against itself, so no field change of the loser's can veto it
+      this.snapshotRegisteredSchema(winner);
+      await this._createSchemaFromAdapter(winner, false, true);
+      this.hashSchemaFields(winner);
+    } catch (restoreError) {
+      ConduitGrpcSdk.Logger.error(
+        `Could not restore ${schema.name} as stored by its owner: ${(restoreError as Error).message}`,
+      );
+    }
   }
 
   async createViewFromAdapter(
@@ -844,7 +874,10 @@ export abstract class DatabaseAdapter<T extends Schema> {
         // The ownership check ran before the row necessarily existed; a peer may have
         // stored it since (lost create race), so it applies to what is there now.
         if (!mayStoreOverDeclaredSchema(model, schema.ownerModule)) {
-          throw new ModuleError(errors.SCHEMA_NOT_OWNED);
+          // carries the winner's row so the caller can put the winner's model back
+          throw Object.assign(new ModuleError(errors.SCHEMA_NOT_OWNED), {
+            declaredRow: model,
+          });
         }
         schema.modelOptions.indexes = keepDeclaredIndexExtras(
           schema.modelOptions.indexes ?? [],
