@@ -103,47 +103,72 @@ export function buildMysqlModify(
   escape: (value: string) => string,
 ): MysqlModifyResult {
   const extra = info.extra ?? '';
-  if (/generated/i.test(extra) && !/default_generated/i.test(extra)) {
-    return { skip: 'generated column' };
-  }
   const nullable = change.nullable ?? info.nullable;
-  if (/auto_increment/i.test(extra) && nullable) {
-    return { skip: 'AUTO_INCREMENT columns cannot be nullable' };
-  }
-  const type = change.type ? renderStringType(change.type) : info.columnType;
   const hasDefault =
     info.defaultValue !== null &&
     !(dialect === 'mariadb' && info.defaultValue === 'NULL');
+  const skip = mysqlModifySkipReason(dialect, extra, change, nullable, hasDefault);
+  if (skip) return { skip };
+  const type = change.type ? renderStringType(change.type) : info.columnType;
+  let sql = `ALTER TABLE ${quotedTable} MODIFY COLUMN ${quote(column)} ${type}`;
+  sql += mysqlCharsetClause(info);
+  sql += nullable ? ' NULL' : ' NOT NULL';
+  if (hasDefault) sql += mysqlDefaultClause(dialect, info, escape);
+  sql += mysqlExtraClauses(extra);
+  if (info.comment) sql += ` COMMENT ${escape(info.comment)}`;
+  return { sql };
+}
+
+/** Why a column cannot be rebuilt faithfully with `change`, or undefined when it can. */
+function mysqlModifySkipReason(
+  dialect: 'mysql' | 'mariadb',
+  extra: string,
+  change: MysqlModify,
+  nullable: boolean,
+  hasDefault: boolean,
+): string | undefined {
   const generatedDefault = /default_generated/i.test(extra);
+  if (/generated/i.test(extra) && !generatedDefault) return 'generated column';
+  if (/auto_increment/i.test(extra) && nullable) {
+    return 'AUTO_INCREMENT columns cannot be nullable';
+  }
   if (
     change.type?.kind === 'text' &&
     hasDefault &&
     !generatedDefault &&
     dialect === 'mysql'
   ) {
-    return { skip: 'TEXT columns cannot have a literal default' };
+    return 'TEXT columns cannot have a literal default';
   }
-  let sql = `ALTER TABLE ${quotedTable} MODIFY COLUMN ${quote(column)} ${type}`;
-  if (info.characterSet && /char|text|enum|set/i.test(info.columnType)) {
-    sql += ` CHARACTER SET ${info.characterSet}`;
-    if (info.collation) sql += ` COLLATE ${info.collation}`;
-  }
-  sql += nullable ? ' NULL' : ' NOT NULL';
-  if (hasDefault) {
-    const value = info.defaultValue as string;
-    if (dialect === 'mariadb') sql += ` DEFAULT ${value}`;
-    else if (!generatedDefault) sql += ` DEFAULT ${escape(value)}`;
-    else
-      sql += /^current_timestamp/i.test(value)
-        ? ` DEFAULT ${value}`
-        : ` DEFAULT (${value})`;
-  }
+  return undefined;
+}
+
+function mysqlCharsetClause(info: MysqlColumnInfo): string {
+  if (!info.characterSet || !/char|text|enum|set/i.test(info.columnType)) return '';
+  const collation = info.collation ? ` COLLATE ${info.collation}` : '';
+  return ` CHARACTER SET ${info.characterSet}${collation}`;
+}
+
+/** The DEFAULT clause of a column that has a default. */
+function mysqlDefaultClause(
+  dialect: 'mysql' | 'mariadb',
+  info: MysqlColumnInfo,
+  escape: (value: string) => string,
+): string {
+  const value = info.defaultValue as string;
+  if (dialect === 'mariadb') return ` DEFAULT ${value}`;
+  if (!/default_generated/i.test(info.extra ?? '')) return ` DEFAULT ${escape(value)}`;
+  return /^current_timestamp/i.test(value) ? ` DEFAULT ${value}` : ` DEFAULT (${value})`;
+}
+
+/** AUTO_INCREMENT, ON UPDATE and INVISIBLE, as the column's EXTRA states them. */
+function mysqlExtraClauses(extra: string): string {
+  let sql = '';
   if (/auto_increment/i.test(extra)) sql += ' AUTO_INCREMENT';
   const onUpdate = /on update (\S+)/i.exec(extra);
   if (onUpdate) sql += ` ON UPDATE ${onUpdate[1]}`;
   if (/\binvisible\b/i.test(extra)) sql += ' INVISIBLE';
-  if (info.comment) sql += ` COMMENT ${escape(info.comment)}`;
-  return { sql };
+  return sql;
 }
 
 export function buildPostgresAlter(

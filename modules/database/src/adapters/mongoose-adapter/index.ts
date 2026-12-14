@@ -1154,7 +1154,7 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     return;
   }
 
-  async migrateSchema(_name: string) {
+  async migrateSchema() {
     return;
   }
 

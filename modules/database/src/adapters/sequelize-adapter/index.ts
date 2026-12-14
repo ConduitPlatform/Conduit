@@ -999,36 +999,8 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     for (const { column, reason } of relaxations) {
       const label = `${tableName}.${column}`;
       try {
-        let sql: string;
-        if (dialect === 'postgres') {
-          sql = buildPostgresAlter(
-            quotedTable,
-            queryInterface.queryGenerator.quoteIdentifier(column),
-            {
-              dropNotNull: true,
-            },
-          );
-        } else {
-          const info = await this.mysqlColumnInfo(tableName, column);
-          if (!info || info.nullable) continue;
-          const built = buildMysqlModify(
-            dialect as 'mysql' | 'mariadb',
-            quotedTable,
-            column,
-            info,
-            { nullable: true },
-            v => this.sequelize.escape(v),
-          );
-          if ('skip' in built) {
-            if (this.firstTime(`relax-skip.${label}`)) {
-              ConduitGrpcSdk.Logger.warn(
-                `Column ${label} is NOT NULL but the schema no longer requires it; not relaxed automatically (${built.skip}).`,
-              );
-            }
-            continue;
-          }
-          sql = built.sql;
-        }
+        const sql = await this.relaxNotNullSql(tableName, quotedTable, column);
+        if (sql === undefined) continue;
         await this.sequelize.query(sql);
         live[column].allowNull = true;
         if (this.firstTime(`relax.${label}`)) {
@@ -1048,6 +1020,48 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     }
   }
 
+  /**
+   * The statement that drops NOT NULL from a column on Postgres, MySQL or MariaDB, or
+   * undefined when there is nothing to do or it cannot be done safely (warned once).
+   */
+  private async relaxNotNullSql(
+    tableName: string,
+    quotedTable: string,
+    column: string,
+  ): Promise<string | undefined> {
+    const dialect = this.sequelize.getDialect();
+    if (dialect === 'postgres') {
+      return buildPostgresAlter(quotedTable, this.quoteColumn(column), {
+        dropNotNull: true,
+      });
+    }
+    const info = await this.mysqlColumnInfo(tableName, column);
+    if (!info || info.nullable) return undefined;
+    const built = buildMysqlModify(
+      dialect as 'mysql' | 'mariadb',
+      quotedTable,
+      column,
+      info,
+      { nullable: true },
+      v => this.sequelize.escape(v),
+    );
+    if (!('skip' in built)) return built.sql;
+    const label = `${tableName}.${column}`;
+    if (this.firstTime(`relax-skip.${label}`)) {
+      ConduitGrpcSdk.Logger.warn(
+        `Column ${label} is NOT NULL but the schema no longer requires it; not relaxed automatically (${built.skip}).`,
+      );
+    }
+    return undefined;
+  }
+
+  /** A column name quoted for the dialect in use. */
+  private quoteColumn(name: string): string {
+    return (this.sequelize.getQueryInterface() as any).queryGenerator.quoteIdentifier(
+      name,
+    ) as string;
+  }
+
   /** VARCHAR(n) -> VARCHAR(m > n) and VARCHAR -> TEXT. May rebuild the table on MySQL/MariaDB. */
   private async widenStringColumns(model: ModelStatic<any>, live: Record<string, any>) {
     const dialect = this.sequelize.getDialect();
@@ -1058,53 +1072,16 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     const quotedTable = queryInterface.queryGenerator.quoteTable(table) as string;
     const wanted = this.modelColumns(model);
     let indexedColumns: Set<string> | undefined;
+    const indexed = async () =>
+      (indexedColumns ??= await this.mysqlIndexedColumns(tableName));
     for (const [column, info] of Object.entries(live)) {
       if (!wanted[column] || wanted[column].primaryKey || info.primaryKey) continue;
       const target = selectWidening(String(info.type), wanted[column].sqlType);
       if (!target) continue;
       const label = `${tableName}.${column}`;
       try {
-        let sql: string;
-        if (dialect === 'postgres') {
-          sql = buildPostgresAlter(
-            quotedTable,
-            queryInterface.queryGenerator.quoteIdentifier(column),
-            {
-              type: target,
-            },
-          );
-        } else {
-          if (target.kind === 'text') {
-            indexedColumns ??= await this.mysqlIndexedColumns(tableName);
-            if (indexedColumns.has(column)) {
-              if (this.firstTime(`widen-skip.${label}`)) {
-                ConduitGrpcSdk.Logger.warn(
-                  `Column ${label} could be widened to TEXT but is part of an index or foreign key, which TEXT cannot back without a prefix length; migrate it manually if the change is intended.`,
-                );
-              }
-              continue;
-            }
-          }
-          const colInfo = await this.mysqlColumnInfo(tableName, column);
-          if (!colInfo) continue;
-          const built = buildMysqlModify(
-            dialect as 'mysql' | 'mariadb',
-            quotedTable,
-            column,
-            colInfo,
-            { type: target },
-            v => this.sequelize.escape(v),
-          );
-          if ('skip' in built) {
-            if (this.firstTime(`widen-skip.${label}`)) {
-              ConduitGrpcSdk.Logger.warn(
-                `Column ${label} could be widened but was not changed automatically (${built.skip}).`,
-              );
-            }
-            continue;
-          }
-          sql = built.sql;
-        }
+        const sql = await this.widenSql(tableName, quotedTable, column, target, indexed);
+        if (sql === undefined) continue;
         await this.sequelize.query(sql);
         const from = info.type;
         info.type = renderStringType(target);
@@ -1121,6 +1098,51 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
         }
       }
     }
+  }
+
+  /**
+   * The statement that widens a string column to `target` on Postgres, MySQL or MariaDB,
+   * or undefined when it cannot be done safely (warned once).
+   */
+  private async widenSql(
+    tableName: string,
+    quotedTable: string,
+    column: string,
+    target: NonNullable<ReturnType<typeof selectWidening>>,
+    indexedColumns: () => Promise<Set<string>>,
+  ): Promise<string | undefined> {
+    const dialect = this.sequelize.getDialect();
+    if (dialect === 'postgres') {
+      return buildPostgresAlter(quotedTable, this.quoteColumn(column), {
+        type: target,
+      });
+    }
+    const label = `${tableName}.${column}`;
+    if (target.kind === 'text' && (await indexedColumns()).has(column)) {
+      if (this.firstTime(`widen-skip.${label}`)) {
+        ConduitGrpcSdk.Logger.warn(
+          `Column ${label} could be widened to TEXT but is part of an index or foreign key, which TEXT cannot back without a prefix length; migrate it manually if the change is intended.`,
+        );
+      }
+      return undefined;
+    }
+    const colInfo = await this.mysqlColumnInfo(tableName, column);
+    if (!colInfo) return undefined;
+    const built = buildMysqlModify(
+      dialect as 'mysql' | 'mariadb',
+      quotedTable,
+      column,
+      colInfo,
+      { type: target },
+      v => this.sequelize.escape(v),
+    );
+    if (!('skip' in built)) return built.sql;
+    if (this.firstTime(`widen-skip.${label}`)) {
+      ConduitGrpcSdk.Logger.warn(
+        `Column ${label} could be widened but was not changed automatically (${built.skip}).`,
+      );
+    }
+    return undefined;
   }
 
   private async mysqlIndexedColumns(tableName: string) {
@@ -1209,19 +1231,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     if (dialect !== 'postgres' && dialect !== 'mysql' && dialect !== 'mariadb') {
       return result;
     }
-    const tables = new Map<string, string | undefined>();
-    const protectedNames = new Set<string>();
-    for (const model of Object.values(this.sequelize.models)) {
-      const table = model.getTableName();
-      const tableName = typeof table === 'string' ? table : table.tableName;
-      tables.set(tableName, typeof table === 'string' ? undefined : table.schema);
-      for (const index of (model as any).options?.indexes ?? []) {
-        if (index.name) protectedNames.add(index.name);
-      }
-      for (const key of Object.keys((model as any).uniqueKeys ?? {})) {
-        protectedNames.add(key);
-      }
-    }
+    const { tables, protectedNames } = this.declaredUniqueTables();
     if (tables.size === 0) return result;
     const names = [...tables.keys()];
     const infos =
@@ -1255,6 +1265,27 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       }
     }
     return result;
+  }
+
+  /**
+   * The tables of the registered models (name to schema) and the names of the indexes
+   * and unique keys the models declare, which deduplication must never drop.
+   */
+  private declaredUniqueTables() {
+    const tables = new Map<string, string | undefined>();
+    const protectedNames = new Set<string>();
+    for (const model of Object.values(this.sequelize.models)) {
+      const table = model.getTableName();
+      const tableName = typeof table === 'string' ? table : table.tableName;
+      tables.set(tableName, typeof table === 'string' ? undefined : table.schema);
+      for (const index of (model as any).options?.indexes ?? []) {
+        if (index.name) protectedNames.add(index.name);
+      }
+      for (const key of Object.keys((model as any).uniqueKeys ?? {})) {
+        protectedNames.add(key);
+      }
+    }
+    return { tables, protectedNames };
   }
 
   private async listPostgresUniques(

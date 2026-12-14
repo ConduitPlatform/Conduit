@@ -1752,43 +1752,52 @@ export default class AdminModule {
       if (this.hasAppliedMiddleware.includes(key)) {
         continue;
       }
-      let keyApplied = true;
-      for (const r of this._grpcRoutes[key] ?? []) {
-        if (r.isMiddleware) {
-          continue;
-        }
-        const { path, action, middlewares } = r.options!;
-        if (!path || !action) continue;
-        const stored = this._storedMiddleware?.get(routeKey(action, path));
-        const record = this._storedChains?.get(routeKey(action, path));
-        // Routes with a declared chain are checked even with nothing stored.
-        if (
-          (!stored || stored.length === 0) &&
-          !record &&
-          !this._registeredBase.has(routeKey(action, path))
-        ) {
-          continue;
-        }
-        const chain = effectiveChain(
-          this._registeredBase.get(routeKey(action, path)) ?? middlewares,
-          stored,
-          record,
-        );
-        if (isDeepStrictEqual(chain, middlewares ?? [])) {
-          continue;
-        }
-        try {
-          await this._patchRouteMiddlewares(path, action, chain, undefined, false);
-        } catch (err) {
-          keyApplied = false;
-          ConduitGrpcSdk.Logger.warn(
-            `Applying stored middleware to ${action} ${path} failed: ${(err as Error)?.message}`,
-          );
-        }
-      }
       // A failed patch leaves the url unmarked, so a later registration retries it.
-      if (keyApplied) this.hasAppliedMiddleware.push(key);
+      if (await this.applyStoredMiddlewareTo(key)) this.hasAppliedMiddleware.push(key);
     }
+  }
+
+  /** Applies the stored middleware to the routes of one url; false when a patch failed. */
+  private async applyStoredMiddlewareTo(key: string): Promise<boolean> {
+    let applied = true;
+    for (const r of this._grpcRoutes[key] ?? []) {
+      if (r.isMiddleware) {
+        continue;
+      }
+      const { path, action, middlewares } = r.options!;
+      if (!path || !action) continue;
+      const chain = this.storedChainFor(action, path, middlewares);
+      if (!chain || isDeepStrictEqual(chain, middlewares ?? [])) {
+        continue;
+      }
+      try {
+        await this._patchRouteMiddlewares(path, action, chain, undefined, false);
+      } catch (err) {
+        applied = false;
+        ConduitGrpcSdk.Logger.warn(
+          `Applying stored middleware to ${action} ${path} failed: ${(err as Error)?.message}`,
+        );
+      }
+    }
+    return applied;
+  }
+
+  /**
+   * The chain the stored middleware gives a route, or undefined when nothing is stored
+   * for it. Routes with a declared chain are checked even with nothing stored.
+   */
+  private storedChainFor(
+    action: string,
+    path: string,
+    middlewares: string[] | undefined,
+  ): string[] | undefined {
+    const key = routeKey(action, path);
+    const stored = this._storedMiddleware?.get(key);
+    const record = this._storedChains?.get(key);
+    if ((!stored || stored.length === 0) && !record && !this._registeredBase.has(key)) {
+      return undefined;
+    }
+    return effectiveChain(this._registeredBase.get(key) ?? middlewares, stored, record);
   }
 
   private async updateStateForMiddlewarePatch(

@@ -281,6 +281,39 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
     expect(bad).toEqual([]);
   }, 600_000);
 
+  /** What is wrong once two owners raced to register `name`, winner and loser fields. */
+  async function ownerRaceProblems(name: string, res: PromiseSettledResult<unknown>[]) {
+    const ok = res.filter(r => r.status === 'fulfilled').length;
+    const rejected = res.filter(
+      r => r.status === 'rejected' && /Not authorized/.test(reason(r)),
+    ).length;
+    const row: any = await a
+      .getSchemaModel('_DeclaredSchema')
+      .model.findOne(JSON.stringify({ name }));
+    const winnerField = row?.ownerModule === 'xrA' ? 'fa' : 'fb';
+    const loserField = winnerField === 'fa' ? 'fb' : 'fa';
+    const problems: string[] = [];
+    if (ok !== 1 || rejected !== 1) problems.push(`ok=${ok} notOwned=${rejected}`);
+    if (!row?.fields?.[winnerField] || row.fields[loserField]) problems.push('row');
+    for (const [label, adapter] of [
+      ['A', a],
+      ['B', b],
+    ] as const) {
+      const f = adapter.models[name]?.originalSchema.fields ?? {};
+      if (!f[winnerField] || f[loserField]) problems.push(`${label} memory`);
+    }
+    return { problems, loserField };
+  }
+
+  /** Whether the loser's column was added to the winner's table (SQL only). */
+  async function loserColumnInTable(name: string, loserField: string) {
+    if (dbType === 'mongodb') return false;
+    const cols = await (a as any).sequelize
+      .getQueryInterface()
+      .describeTable((a.models[name] as any).model.getTableName());
+    return !!cols[loserField];
+  }
+
   it('two different owners register the same new name at once: one wins, the other is rejected and serves the winner', async () => {
     const runs = Number(process.env.XR_RACE_RUNS ?? 100);
     const bad: string[] = [];
@@ -298,31 +331,8 @@ describeXr(`cross-replica schema registration (${dbType})`, () => {
         b.createSchemaFromAdapter(mk('xrB', 'fb'), false, true),
       ]);
       await drainBus();
-      const ok = res.filter(r => r.status === 'fulfilled').length;
-      const rejected = res.filter(
-        r => r.status === 'rejected' && /Not authorized/.test(reason(r)),
-      ).length;
-      const row: any = await a
-        .getSchemaModel('_DeclaredSchema')
-        .model.findOne(JSON.stringify({ name }));
-      const winnerField = row?.ownerModule === 'xrA' ? 'fa' : 'fb';
-      const loserField = winnerField === 'fa' ? 'fb' : 'fa';
-      const problems: string[] = [];
-      if (ok !== 1 || rejected !== 1) problems.push(`ok=${ok} notOwned=${rejected}`);
-      if (!row?.fields?.[winnerField] || row.fields[loserField]) problems.push('row');
-      for (const [label, adapter] of [
-        ['A', a],
-        ['B', b],
-      ] as const) {
-        const f = adapter.models[name]?.originalSchema.fields ?? {};
-        if (!f[winnerField] || f[loserField]) problems.push(`${label} memory`);
-      }
-      if (dbType !== 'mongodb') {
-        const cols = await (a as any).sequelize
-          .getQueryInterface()
-          .describeTable((a.models[name] as any).model.getTableName());
-        if (cols[loserField]) loserColumnsInTable++;
-      }
+      const { problems, loserField } = await ownerRaceProblems(name, res);
+      if (await loserColumnInTable(name, loserField)) loserColumnsInTable++;
       const key = problems.length ? `PROBLEM ${problems.join(', ')}` : 'ok';
       outcomes[key] = (outcomes[key] ?? 0) + 1;
       if (problems.length) bad.push(key);

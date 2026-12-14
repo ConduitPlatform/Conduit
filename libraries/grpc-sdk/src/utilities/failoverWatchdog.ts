@@ -247,61 +247,7 @@ export class FailoverWatchdog {
     if (this.running || this.stopped) return;
     this.running = true;
     try {
-      let address: string | null = null;
-      let failure = '';
-      try {
-        address = await this.deps.resolve();
-      } catch (err) {
-        failure = (err as Error)?.message ?? String(err);
-      }
-      let endpoints: string[] | null = null;
-      if (address !== null && this.deps.lookup) {
-        try {
-          endpoints = await this.deps.lookup(address);
-        } catch {
-          endpoints = null;
-        }
-      }
-      if (this.stopped) return;
-      const comparable = !!this.deps.lookup;
-      const key = endpoints ? [...endpoints].sort().join(',') : address;
-      const o = this.watch.observe(key);
-      if (o.outageStarted) {
-        this.deps.log.warn(
-          `Cannot get the Redis master from the sentinels (${failure}); keeping the ` +
-            `current Redis connections and retrying every ${this.deps.intervalMs}ms ` +
-            'until they answer again',
-        );
-      }
-      if (o.outageEnded) this.deps.log.info('Redis sentinels answer again');
-      if (address === null) return;
-      const clients = [...this.deps.clients()];
-      const actions = decideReconnects({
-        masterEndpoints: endpoints ? new Set(endpoints) : null,
-        comparable,
-        answerChanged: o.reconnect,
-        intervalMs: this.deps.intervalMs,
-        clients: clients.map(c => viewOf(c, this.msInState(c))),
-      });
-      let n = 0;
-      clients.forEach((client, i) => {
-        const action = actions[i];
-        if (action === 'none') return;
-        try {
-          this.deps.onReconnect?.(client);
-          if (action === 'destroy') client.stream!.destroy();
-          else client.disconnect(true);
-          n++;
-        } catch {
-          // a client that fails to disconnect is already closing
-        }
-      });
-      if (n > 0) {
-        this.deps.log.info(
-          `Redis master is ${o.to ?? address}${o.reconnect ? ` (was ${o.from})` : ''}; ` +
-            `reconnected ${n} client(s) that were not connected to it`,
-        );
-      }
+      await this.check();
     } catch (err) {
       try {
         this.deps.log.warn(`Redis failover check failed: ${(err as Error)?.message}`);
@@ -312,5 +258,78 @@ export class FailoverWatchdog {
       this.running = false;
       this.arm(this.deps.intervalMs);
     }
+  }
+
+  private async check(): Promise<void> {
+    const { address, failure, endpoints } = await this.readMaster();
+    if (this.stopped) return;
+    const key = endpoints ? [...endpoints].sort().join(',') : address;
+    const o = this.watch.observe(key);
+    if (o.outageStarted) {
+      this.deps.log.warn(
+        `Cannot get the Redis master from the sentinels (${failure}); keeping the ` +
+          `current Redis connections and retrying every ${this.deps.intervalMs}ms ` +
+          'until they answer again',
+      );
+    }
+    if (o.outageEnded) this.deps.log.info('Redis sentinels answer again');
+    if (address === null) return;
+    const n = this.reconnectStale(endpoints, o.reconnect);
+    if (n > 0) {
+      this.deps.log.info(
+        `Redis master is ${o.to ?? address}${o.reconnect ? ` (was ${o.from})` : ''}; ` +
+          `reconnected ${n} client(s) that were not connected to it`,
+      );
+    }
+  }
+
+  /** The master the sentinels name and, when a lookup is set, its endpoints. */
+  private async readMaster(): Promise<{
+    address: string | null;
+    failure: string;
+    endpoints: string[] | null;
+  }> {
+    let address: string | null = null;
+    let failure = '';
+    try {
+      address = await this.deps.resolve();
+    } catch (err) {
+      failure = (err as Error)?.message ?? String(err);
+    }
+    let endpoints: string[] | null = null;
+    if (address !== null && this.deps.lookup) {
+      try {
+        endpoints = await this.deps.lookup(address);
+      } catch {
+        endpoints = null;
+      }
+    }
+    return { address, failure, endpoints };
+  }
+
+  /** Reconnects the clients that are not on the master; returns how many it reconnected. */
+  private reconnectStale(endpoints: string[] | null, answerChanged: boolean): number {
+    const clients = [...this.deps.clients()];
+    const actions = decideReconnects({
+      masterEndpoints: endpoints ? new Set(endpoints) : null,
+      comparable: !!this.deps.lookup,
+      answerChanged,
+      intervalMs: this.deps.intervalMs,
+      clients: clients.map(c => viewOf(c, this.msInState(c))),
+    });
+    let n = 0;
+    clients.forEach((client, i) => {
+      const action = actions[i];
+      if (action === 'none') return;
+      try {
+        this.deps.onReconnect?.(client);
+        if (action === 'destroy') client.stream!.destroy();
+        else client.disconnect(true);
+        n++;
+      } catch {
+        // a client that fails to disconnect is already closing
+      }
+    });
+    return n;
   }
 }

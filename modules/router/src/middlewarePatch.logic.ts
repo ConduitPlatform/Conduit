@@ -285,12 +285,33 @@ export function reappliedChain(
   /** The chain the module registered, when this replica holds it. */
   declared?: readonly string[],
 ): string[] | null {
-  // A row that is still stored but not registered here was left out, so a same-named
-  // middleware in the chain is not what that row put there (the module's own): it is
-  // kept. A row that is gone is subtracted whether registered or not, so that
-  // a middleware whose module went away is cleaned off the route.
+  const patched = previouslyPatched(previous, next, isRegistered);
+  // The current chain may already hold the next rows' middlewares (it came over the bus
+  // from the sender): they are no more base than the previous rows' are.
+  const usable = (next ?? []).filter(
+    row => !isRegistered || isRegistered(row.middleware),
+  );
+  const base = declared
+    ? unique(declared)
+    : reconstructedBase(current, previous, patched, usable, chains);
+  const chain = effectiveChain(base, usable, chains?.next);
+  return isDeepStrictEqual(chain, current ?? []) ? null : chain;
+}
+
+/**
+ * The middlewares the previous rows put on the route. A row that is still stored but
+ * not registered here was left out, so a same-named middleware in the chain is not what
+ * that row put there (the module's own): it is kept. A row that is gone is subtracted
+ * whether registered or not, so that a middleware whose module went away is cleaned off
+ * the route.
+ */
+function previouslyPatched(
+  previous: readonly StoredMiddleware[] | undefined,
+  next: readonly StoredMiddleware[] | undefined,
+  isRegistered?: (name: string) => boolean,
+): Set<string> {
   const stillStored = new Set((next ?? []).map(row => row.middleware));
-  const patched = new Set(
+  return new Set(
     (previous ?? [])
       .filter(
         row =>
@@ -300,53 +321,71 @@ export function reappliedChain(
       )
       .map(row => row.middleware),
   );
-  // The current chain may already hold the next rows' middlewares (it came over the bus
-  // from the sender): they are no more base than the previous rows' are.
-  const usable = (next ?? []).filter(
-    row => !isRegistered || isRegistered(row.middleware),
-  );
-  // The newest record knows the module's order (a release may have changed it since the
-  // previous record was made); the names removed before are still the ones to restore.
-  const recorded = chains?.next?.base?.length ? chains.next : chains?.previous;
-  const hint = recorded
-    ? {
-        base: recorded.base,
-        removed: unique([
-          ...(chains?.previous?.removed ?? []),
-          ...(chains?.next?.removed ?? []),
-        ]),
-      }
-    : undefined;
-  let base = declared
-    ? unique(declared)
-    : reconstructBase(current, [...patched, ...usable.map(row => row.middleware)], hint);
-  // A deleted row whose name the newest record's base declares was the module's all
-  // along (it only hid behind the row): it stays on the route.
-  if (!declared && chains?.next?.base?.length) {
-    const kept = new Set(usable.map(row => row.middleware));
-    const nextRemoved = chains.next.removed ?? [];
-    for (const row of previous ?? []) {
-      const name = row.middleware;
-      if (
-        !kept.has(name) &&
-        !base.includes(name) &&
-        chains.next.base.includes(name) &&
-        !nextRemoved.includes(name)
-      ) {
-        placeAfterAnchor(base, name, chains.next.base);
-      }
-    }
+}
+
+/** The registered chain, worked out from the current one when the module's is unknown. */
+function reconstructedBase(
+  current: readonly string[] | undefined,
+  previous: readonly StoredMiddleware[] | undefined,
+  patched: ReadonlySet<string>,
+  usable: readonly StoredMiddleware[],
+  chains: { previous?: StoredChain; next?: StoredChain } | undefined,
+): string[] {
+  const hint = recordHint(chains);
+  const rowNames = usable.map(row => row.middleware);
+  const base = reconstructBase(current, [...patched, ...rowNames], hint);
+  if (chains?.next?.base?.length) {
+    restoreDeclaredNames(base, previous, rowNames, chains.next);
   }
   // a removed name that the next rows put back is placed by its row, not by the record
-  if (!declared) {
-    const rowNames = usable.map(row => row.middleware);
-    const putBack = (chains?.previous?.removed ?? []).filter(name =>
-      rowNames.includes(name),
-    );
-    base = base.filter(name => !putBack.includes(name));
+  const putBack = (chains?.previous?.removed ?? []).filter(name =>
+    rowNames.includes(name),
+  );
+  return base.filter(name => !putBack.includes(name));
+}
+
+/**
+ * What the records know of the module's chain. The newest record knows the module's
+ * order (a release may have changed it since the previous record was made); the names
+ * removed before are still the ones to restore.
+ */
+function recordHint(
+  chains: { previous?: StoredChain; next?: StoredChain } | undefined,
+): { base: string[]; removed: string[] } | undefined {
+  const recorded = chains?.next?.base?.length ? chains.next : chains?.previous;
+  if (!recorded) return undefined;
+  return {
+    base: recorded.base,
+    removed: unique([
+      ...(chains?.previous?.removed ?? []),
+      ...(chains?.next?.removed ?? []),
+    ]),
+  };
+}
+
+/**
+ * A deleted row whose name the newest record's base declares was the module's all
+ * along (it only hid behind the row): it stays on the route.
+ */
+function restoreDeclaredNames(
+  base: string[],
+  previous: readonly StoredMiddleware[] | undefined,
+  rowNames: readonly string[],
+  record: StoredChain,
+): void {
+  const kept = new Set(rowNames);
+  const removed = record.removed ?? [];
+  for (const row of previous ?? []) {
+    const name = row.middleware;
+    if (
+      !kept.has(name) &&
+      !base.includes(name) &&
+      record.base.includes(name) &&
+      !removed.includes(name)
+    ) {
+      placeAfterAnchor(base, name, record.base);
+    }
   }
-  const chain = effectiveChain(base, usable, chains?.next);
-  return isDeepStrictEqual(chain, current ?? []) ? null : chain;
 }
 
 function unique(names: readonly string[] | undefined): string[] {
@@ -792,32 +831,15 @@ export function patchWrites(
 ): PatchWrite[] {
   const writes: PatchWrite[] = [];
   const surviving = rowDocs.filter(doc => !plan.deletedRows.includes(doc.middleware));
-  const moves: PatchWrite[] = [];
-  for (const doc of surviving) {
-    const position = plan.patched.indexOf(doc.middleware);
-    if (position >= 0 && position !== doc.position) {
-      moves.push({ op: 'moveRow', id: doc._id, position });
-    }
-  }
+  const moves = rowMoves(plan.patched, surviving);
   const [first, ...duplicates] = recordDocs;
   const data = plan.chain
     ? { base: plan.chain.base, removed: plan.chain.removed, order: plan.chain.order }
     : undefined;
-  let written: typeof data;
-  if (
-    moves.length > 0 ||
-    (plan.injectedRows.length > 0 && surviving.length > 0) ||
-    // the record is what orders the chain now: giving it up while rows still go would
-    // let their stale positions order it for the moment in between
-    (!data && recordDocs.length > 0 && plan.deletedRows.length > 0)
-  ) {
-    written = {
-      base: plan.base,
-      removed: first?.removed ?? [],
-      order: [...plan.patched],
-    };
-    writes.push({ op: 'setRecord', data: written });
-  }
+  const written = orderFirst(plan, moves, surviving, recordDocs, data)
+    ? { base: plan.base, removed: first?.removed ?? [], order: [...plan.patched] }
+    : undefined;
+  if (written) writes.push({ op: 'setRecord', data: written });
   for (const middleware of plan.injectedRows) {
     writes.push({
       op: 'createRow',
@@ -830,13 +852,7 @@ export function patchWrites(
   const deletes: PatchWrite[] = rowDocs
     .filter(doc => plan.deletedRows.includes(doc.middleware))
     .map(doc => ({ op: 'deleteRow', id: doc._id }));
-  const finalRecord: PatchWrite[] = [];
-  if (data) {
-    // not again when the first write was already it
-    if (!isDeepStrictEqual(data, written)) finalRecord.push({ op: 'setRecord', data });
-  } else if (recordDocs.length > 0 || written) {
-    finalRecord.push({ op: 'clearRecord' });
-  }
+  const finalRecord = finalRecordWrites(data, written, recordDocs.length > 0);
   // Rows that go are deleted before the record that makes the rows' positions count
   // again is given up: their positions were laid out for the chain without them.
   // Otherwise the record goes first, so that nothing takes away before it is safe.
@@ -845,6 +861,51 @@ export function patchWrites(
     for (const doc of duplicates) writes.push({ op: 'deleteRecord', id: doc._id });
   }
   return writes;
+}
+
+/** Moves of the kept rows whose position in the patched chain changed. */
+function rowMoves(
+  patched: readonly string[],
+  surviving: readonly { _id: string; middleware: string; position: number }[],
+): PatchWrite[] {
+  const moves: PatchWrite[] = [];
+  for (const doc of surviving) {
+    const position = patched.indexOf(doc.middleware);
+    if (position >= 0 && position !== doc.position) {
+      moves.push({ op: 'moveRow', id: doc._id, position });
+    }
+  }
+  return moves;
+}
+
+/** Whether a record with the new order (and the old removals) must be written first. */
+function orderFirst(
+  plan: Pick<MiddlewarePatchPlan, 'injectedRows' | 'deletedRows'>,
+  moves: readonly PatchWrite[],
+  surviving: readonly unknown[],
+  recordDocs: readonly unknown[],
+  data: unknown,
+): boolean {
+  return (
+    moves.length > 0 ||
+    (plan.injectedRows.length > 0 && surviving.length > 0) ||
+    // the record is what orders the chain now: giving it up while rows still go would
+    // let their stale positions order it for the moment in between
+    (!data && recordDocs.length > 0 && plan.deletedRows.length > 0)
+  );
+}
+
+/** The write that leaves the record as the patch wants it, if any. */
+function finalRecordWrites(
+  data: { base: string[]; removed: string[]; order: string[] } | undefined,
+  written: { base: string[]; removed: string[]; order: string[] } | undefined,
+  hasRecord: boolean,
+): PatchWrite[] {
+  if (data) {
+    // not again when the first write was already it
+    return isDeepStrictEqual(data, written) ? [] : [{ op: 'setRecord', data }];
+  }
+  return hasRecord || written ? [{ op: 'clearRecord' }] : [];
 }
 
 /**

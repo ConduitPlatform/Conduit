@@ -502,7 +502,30 @@ class Replica {
     gap?.();
     // the urls the modules are registered at
     const registered = new Set(Object.keys(net.modules));
-    // dropRoutesOfLeftUrls: the old address of a module that moved
+    this.dropRoutesOfLeftUrls(registered);
+    // state -> memory: a bus message of another replica's registration may have been lost
+    for (const entry of state.routes) {
+      if (
+        !this.routes[entry.url] &&
+        registered.has(entry.url) &&
+        entry.routes.length > 0
+      ) {
+        this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
+      }
+    }
+    const unsettled = new Set<string>();
+    for (const entry of state.routes) {
+      if (this.reconcileHeldRoute(entry, mark, registered)) unsettled.add(entry.url);
+    }
+    this.registry.sawState(state.routes, Object.keys(this.routes), unsettled);
+    if (refreshed) this.reconcileChains();
+    this.repairMissingEntries(state, registered);
+    // a request made within the interval of the last announcement is made now
+    if (this.limiter.flush(this.runs)) net.announce();
+  }
+
+  /** dropRoutesOfLeftUrls: the old address of a module that moved */
+  private dropRoutesOfLeftUrls(registered: Set<string>) {
     for (const { url, keys } of this.registry.pruneStale(
       u => registered.has(u),
       this.routes,
@@ -516,117 +539,114 @@ class Replica {
       } else this.routes[url] = kept;
       this.applied.delete(url);
     }
-    // state -> memory: a bus message of another replica's registration may have been lost
-    for (const entry of state.routes) {
-      if (
-        !this.routes[entry.url] &&
-        registered.has(entry.url) &&
-        entry.routes.length > 0
-      ) {
-        this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
-      }
+  }
+
+  /** reconcileHeldRoutes, for one entry; true when the entry is left unsettled */
+  private reconcileHeldRoute(
+    entry: Entry,
+    mark: ReturnType<RouteRegistry['mark']>,
+    registered: Set<string>,
+  ): boolean {
+    const net = this.net;
+    const held = this.routes[entry.url];
+    if (!held) return false;
+    if (this.registry.moved(mark, entry.url) || !registered.has(entry.url)) {
+      return true;
     }
-    // reconcileHeldRoutes
-    const unsettled = new Set<string>();
-    for (const entry of state.routes) {
-      const held = this.routes[entry.url];
-      if (!held) continue;
-      if (this.registry.moved(mark, entry.url) || !registered.has(entry.url)) {
-        unsettled.add(entry.url);
-        continue;
-      }
-      const differs = this.registry.entryDiffers(entry.url, held, entry, sameRoutes);
-      const action = this.registry.reconcile(entry.url, entryToken(entry), differs);
-      if (action === 'take') {
-        this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
-        net.log.push(`${this.name} took ${entry.url} from the state`);
-      } else if (action === 'restore') {
-        unsettled.add(entry.url);
-        // never an older copy over a newer entry, and only over a numbered one
-        assert.equal(typeof entry.generation, 'number', 'a numbered entry only');
-        assert.ok(
-          net.newness(held) >= (net.landedAt.get(maskedRoutes(entry.routes)) ?? 0),
-          `${this.name} restored an older copy of ${entry.url} over a newer entry`,
-        );
-        net.log.push(`${this.name} restored ${entry.url} into the state`);
-        this.updateState(held, entry.url, this.registry.declaredOf(held, entry.url), {
-          restore: true,
-          expect: entryToken(entry),
-        });
-        this.requestAnnounce();
-      } else if (action === 'clear') {
-        this.registry.written(entry.url, entryToken(entry));
-      } else if (action === 'retry') {
-        this.updateState(held, entry.url, this.registry.declaredOf(held, entry.url), {
-          token: this.registry.tokenOf(entry.url),
-          expect: this.registry.pendingOn(entry.url),
-        });
-      }
+    const differs = this.registry.entryDiffers(entry.url, held, entry, sameRoutes);
+    const action = this.registry.reconcile(entry.url, entryToken(entry), differs);
+    if (action === 'take') {
+      this.register(entry.url, entry.routes, true, entry.declared, entryToken(entry));
+      net.log.push(`${this.name} took ${entry.url} from the state`);
+    } else if (action === 'restore') {
+      // never an older copy over a newer entry, and only over a numbered one
+      assert.equal(typeof entry.generation, 'number', 'a numbered entry only');
+      assert.ok(
+        net.newness(held) >= (net.landedAt.get(maskedRoutes(entry.routes)) ?? 0),
+        `${this.name} restored an older copy of ${entry.url} over a newer entry`,
+      );
+      net.log.push(`${this.name} restored ${entry.url} into the state`);
+      this.updateState(held, entry.url, this.registry.declaredOf(held, entry.url), {
+        restore: true,
+        expect: entryToken(entry),
+      });
+      this.requestAnnounce();
+      return true;
+    } else if (action === 'clear') {
+      this.registry.written(entry.url, entryToken(entry));
+    } else if (action === 'retry') {
+      this.updateState(held, entry.url, this.registry.declaredOf(held, entry.url), {
+        token: this.registry.tokenOf(entry.url),
+        expect: this.registry.pendingOn(entry.url),
+      });
     }
-    this.registry.sawState(state.routes, Object.keys(this.routes), unsettled);
-    // reconcileChains
-    if (refreshed) {
-      const served = this.expected(false);
-      for (const [url, routes] of Object.entries(this.routes)) {
-        for (const route of routes) {
-          const chain = served
-            .get(url)
-            ?.get(routeKey(route.options.action, route.options.path));
-          if (chain && !isDeepStrictEqual(route.options.middlewares, chain)) {
-            net.log.push(
-              `${this.name} corrected a served chain to ${JSON.stringify(chain)}`,
-            );
-            route.options.middlewares = chain;
-          }
+    return false;
+  }
+
+  /** reconcileChains */
+  private reconcileChains() {
+    const net = this.net;
+    const served = this.expected(false);
+    for (const [url, routes] of Object.entries(this.routes)) {
+      for (const route of routes) {
+        const chain = served
+          .get(url)
+          ?.get(routeKey(route.options.action, route.options.path));
+        if (chain && !isDeepStrictEqual(route.options.middlewares, chain)) {
+          net.log.push(
+            `${this.name} corrected a served chain to ${JSON.stringify(chain)}`,
+          );
+          route.options.middlewares = chain;
         }
       }
-      if (this.staleByUrl(net.state).size > 0) {
-        net.modify(this, 'state chain', state => {
-          let next: { routes: Entry[]; highWater?: number } = state;
-          for (const [url, chains] of this.staleByUrl(state)) {
-            next = applyStateChains(next, url, chains).state;
-          }
-          state.routes = next.routes;
-        });
-      }
     }
-    // the repair of entries missing from the state: the first replica to find one writes it
+    if (this.staleByUrl(net.state).size > 0) {
+      net.modify(this, 'state chain', state => {
+        let next: { routes: Entry[]; highWater?: number } = state;
+        for (const [url, chains] of this.staleByUrl(state)) {
+          next = applyStateChains(next, url, chains).state;
+        }
+        state.routes = next.routes;
+      });
+    }
+  }
+
+  /** the repair of entries missing from the state: the first replica to find one writes it */
+  private repairMissingEntries(state: { routes: Entry[] }, registered: Set<string>) {
+    const net = this.net;
     const missing = Object.keys(this.routes).filter(
       url =>
         registered.has(url) &&
         this.routes[url].length > 0 &&
         !state.routes.some(e => e.url === url),
     );
-    if (missing.length > 0) {
-      let added: string[] = [];
-      let generations: Record<string, number | undefined> = {};
-      const ok = net.modify(this, `restore ${missing}`, s => {
-        added = [];
-        generations = {};
-        for (const url of missing) {
-          if (s.routes.some(e => e.url === url)) continue;
-          const declared = this.registry.declaredOf(this.routes[url], url);
-          const result = upsertGenerated(
-            s.routes,
-            { url, routes: clone(this.routes[url]), ...(declared ? { declared } : {}) },
-            () => false,
-            { floor: Math.max(s.highWater ?? 0, this.registry.highestSeen(url)) },
-          );
-          s.routes = result.entries;
-          if (result.generation !== undefined) s.highWater = result.generation;
-          added.push(url);
-          generations[url] = result.generation;
-        }
-      });
-      if (ok) {
-        for (const url of added)
-          this.registry.written(url, generations[url] ?? 'unnumbered');
-        // the copy written back is the first to arrive, not the module's newest
-        if (added.length > 0) this.requestAnnounce();
+    if (missing.length === 0) return;
+    let added: string[] = [];
+    let generations: Record<string, number | undefined> = {};
+    const ok = net.modify(this, `restore ${missing}`, s => {
+      added = [];
+      generations = {};
+      for (const url of missing) {
+        if (s.routes.some(e => e.url === url)) continue;
+        const declared = this.registry.declaredOf(this.routes[url], url);
+        const result = upsertGenerated(
+          s.routes,
+          { url, routes: clone(this.routes[url]), ...(declared ? { declared } : {}) },
+          () => false,
+          { floor: Math.max(s.highWater ?? 0, this.registry.highestSeen(url)) },
+        );
+        s.routes = result.entries;
+        if (result.generation !== undefined) s.highWater = result.generation;
+        added.push(url);
+        generations[url] = result.generation;
       }
+    });
+    if (ok) {
+      for (const url of added)
+        this.registry.written(url, generations[url] ?? 'unnumbered');
+      // the copy written back is the first to arrive, not the module's newest
+      if (added.length > 0) this.requestAnnounce();
     }
-    // a request made within the interval of the last announcement is made now
-    if (this.limiter.flush(this.runs)) net.announce();
   }
 
   served(url = 'm') {
@@ -676,43 +696,46 @@ function assertConverged(net: Net, where: string) {
       const theirs =
         entry.declared && Object.keys(entry.declared).length ? entry.declared : undefined;
       assert.deepEqual(mine, theirs, `${where}: ${r.name} declared chains`);
-      for (const route of held) {
-        const key = routeKey(route.options.action, route.options.path);
-        const declared = r.registry.chainOf(entry.url, key);
-        const served = route.options.middlewares;
-        if (declared) {
-          const floor = effectiveChain(
-            declared,
-            r.rowsFor(key).filter(x => r.has(x.middleware)),
-            undefined,
-          );
-          for (const name of floor)
-            assert.ok(
-              served.includes(name),
-              `${where}: ${r.name} serves ${key} without ${name}: ${JSON.stringify(served)}`,
-            );
-        } else {
-          // no declared chain: never less than what the sender served, nor than what the
-          // state has that is still stored
-          for (const name of r.asSent.get(`${entry.url} ${key}`) ?? []) {
-            assert.ok(
-              served.includes(name),
-              `${where}: ${r.name} serves ${key} without ${name} (legacy): ${JSON.stringify(served)}`,
-            );
-          }
-          const inState = entry.routes.find(
-            x => routeKey(x.options.action, x.options.path) === key,
-          );
-          for (const name of inState?.options.middlewares ?? []) {
-            if (r.has(name) && r.rowsFor(key).some(x => x.middleware === name)) {
-              assert.ok(
-                served.includes(name),
-                `${where}: ${r.name} serves ${key} without stored ${name} (legacy): ${JSON.stringify(served)}`,
-              );
-            }
-          }
-        }
-      }
+      for (const route of held) assertServesFloor(r, entry, route, where);
+    }
+  }
+}
+
+/** (c) for one route of a replica */
+function assertServesFloor(r: Replica, entry: Entry, route: Route, where: string) {
+  const key = routeKey(route.options.action, route.options.path);
+  const declared = r.registry.chainOf(entry.url, key);
+  const served = route.options.middlewares;
+  if (declared) {
+    const floor = effectiveChain(
+      declared,
+      r.rowsFor(key).filter(x => r.has(x.middleware)),
+      undefined,
+    );
+    for (const name of floor)
+      assert.ok(
+        served.includes(name),
+        `${where}: ${r.name} serves ${key} without ${name}: ${JSON.stringify(served)}`,
+      );
+    return;
+  }
+  // no declared chain: never less than what the sender served, nor than what the
+  // state has that is still stored
+  for (const name of r.asSent.get(`${entry.url} ${key}`) ?? []) {
+    assert.ok(
+      served.includes(name),
+      `${where}: ${r.name} serves ${key} without ${name} (legacy): ${JSON.stringify(served)}`,
+    );
+  }
+  const inState = entry.routes.find(
+    x => routeKey(x.options.action, x.options.path) === key,
+  );
+  for (const name of inState?.options.middlewares ?? []) {
+    if (r.has(name) && r.rowsFor(key).some(x => x.middleware === name)) {
+      assert.ok(
+        served.includes(name),
+        `${where}: ${r.name} serves ${key} without stored ${name} (legacy): ${JSON.stringify(served)}`,
+      );
     }
   }
 }
@@ -1534,6 +1557,91 @@ describe('route registration wiring, random faults', () => {
     [R(['authMiddleware', 'y', 'x'])],
   ];
 
+  /** what a random step works with */
+  type Fuzz = {
+    net: Net;
+    reps: Replica[];
+    rnd: () => number;
+    pick: <T>(list: T[]) => T;
+    stateLoss: boolean;
+  };
+
+  /** the faults: rows, failing or late writes, lost refreshes and bus messages */
+  function faultStep({ net, reps, rnd, pick }: Fuzz, op: number) {
+    if (op < 0.38) net.rows = rnd() < 0.5 ? [] : [row(pick(['m2', 'm3']))];
+    else if (op < 0.46) {
+      net.failWrites = !net.failWrites;
+      if (net.failWrites) net.faulted = true;
+    } else if (op < 0.5) {
+      net.queueWrites = !net.queueWrites;
+      if (net.queueWrites) net.faulted = true;
+    } else if (op < 0.56) {
+      const r = pick(reps);
+      if (!r.legacy) r.recover();
+    } else {
+      net.deaf.clear();
+      if (rnd() < 0.5) net.deaf.add(pick(reps).name);
+    }
+  }
+
+  /** the rest: lost state, moves, rolling updates and syncs; returns the module's url */
+  function lifecycleStep(fuzz: Fuzz, op: number, url: string): string {
+    const { net, reps, rnd, pick, stateLoss } = fuzz;
+    if (op < 0.66) pick(reps).cannotRefresh = rnd() < 0.5;
+    else if (op < 0.7 && stateLoss) {
+      if (rnd() < 0.5) {
+        net.flushall();
+        net.log.push('FLUSH');
+      } else net.loseLastWrite();
+    } else if (op < 0.73 && net.modules[url]) {
+      // the module changes its address
+      const next = url === 'm' ? 'm-moved' : 'm';
+      net.moveModule(url, next, pick(reps));
+      return next;
+    } else if (op < 0.77) net.answer();
+    else if (op < 0.8 && net.modules[url]) {
+      // a rolling update: the old release stays alive while the new one registers
+      net.oldPods[url] = clone(net.modules[url]);
+      pick(reps).grpcRegister(url, clone(pick(releases)));
+    } else if (op < 0.83) delete net.oldPods[url];
+    else if (op < 0.88 && stateLoss) {
+      // a registration lands while a sync awaits
+      const r = pick(reps);
+      r.apply();
+      r.cycle(() => pick(reps).grpcRegister(url, clone(pick(releases))));
+    } else {
+      const r = pick(reps);
+      r.apply();
+      r.cycle();
+    }
+    return url;
+  }
+
+  /** one random step; returns the module's url */
+  function step(fuzz: Fuzz, url: string): string {
+    const { net, reps, rnd, pick } = fuzz;
+    const op = rnd();
+    if (op < 0.3) pick(reps).grpcRegister(url, clone(pick(releases)));
+    else if (op < 0.62) faultStep(fuzz, op);
+    else url = lifecycleStep(fuzz, op, url);
+    if (net.queueWrites === false && net.queued.length > 0 && rnd() < 0.5) {
+      for (const late of net.queued) late();
+      net.queued = [];
+    }
+    return url;
+  }
+
+  /** what the net and the replicas ended with, for a failure's message */
+  function describeRun(net: Net, reps: Replica[]) {
+    const replicas = reps
+      .map(
+        r =>
+          `${r.name} ${JSON.stringify(r.routes)} pending ${r.registry.isPending('m')} seen ${r.registry.seenOf('m')}`,
+      )
+      .join('\n');
+    return `\n${net.log.join('\n')}\nstate ${JSON.stringify(net.state)}\nmodules ${JSON.stringify(net.modules)}\n${replicas}`;
+  }
+
   function run(seed: number, legacy: boolean, stateLoss: boolean, answers: boolean) {
     let s = seed;
     const rnd = () => {
@@ -1550,56 +1658,10 @@ describe('route registration wiring, random faults', () => {
     ];
     if (legacy) reps.push(new Replica('old', net, () => true, true));
     const current = reps.filter(r => !r.legacy);
+    const fuzz: Fuzz = { net, reps, rnd, pick, stateLoss };
     let url = 'm';
     const steps = 6 + Math.floor(rnd() * 12);
-    for (let i = 0; i < steps; i++) {
-      const op = rnd();
-      if (op < 0.3) pick(reps).grpcRegister(url, clone(pick(releases)));
-      else if (op < 0.38) net.rows = rnd() < 0.5 ? [] : [row(pick(['m2', 'm3']))];
-      else if (op < 0.46) {
-        net.failWrites = !net.failWrites;
-        if (net.failWrites) net.faulted = true;
-      } else if (op < 0.5) {
-        net.queueWrites = !net.queueWrites;
-        if (net.queueWrites) net.faulted = true;
-      } else if (op < 0.56) {
-        const r = pick(reps);
-        if (!r.legacy) r.recover();
-      } else if (op < 0.62) {
-        net.deaf.clear();
-        if (rnd() < 0.5) net.deaf.add(pick(reps).name);
-      } else if (op < 0.66) pick(reps).cannotRefresh = rnd() < 0.5;
-      else if (op < 0.7 && stateLoss) {
-        if (rnd() < 0.5) {
-          net.flushall();
-          net.log.push('FLUSH');
-        } else net.loseLastWrite();
-      } else if (op < 0.73 && net.modules[url]) {
-        // the module changes its address
-        const next = url === 'm' ? 'm-moved' : 'm';
-        net.moveModule(url, next, pick(reps));
-        url = next;
-      } else if (op < 0.77) net.answer();
-      else if (op < 0.8 && net.modules[url]) {
-        // a rolling update: the old release stays alive while the new one registers
-        net.oldPods[url] = clone(net.modules[url]);
-        pick(reps).grpcRegister(url, clone(pick(releases)));
-      } else if (op < 0.83) delete net.oldPods[url];
-      else if (op < 0.88 && stateLoss) {
-        // a registration lands while a sync awaits
-        const r = pick(reps);
-        r.apply();
-        r.cycle(() => pick(reps).grpcRegister(url, clone(pick(releases))));
-      } else {
-        const r = pick(reps);
-        r.apply();
-        r.cycle();
-      }
-      if (net.queueWrites === false && net.queued.length > 0 && rnd() < 0.5) {
-        for (const late of net.queued) late();
-        net.queued = [];
-      }
-    }
+    for (let i = 0; i < steps; i++) url = step(fuzz, url);
     net.failWrites = false;
     net.queueWrites = false;
     for (const late of net.queued) late();
@@ -1612,13 +1674,7 @@ describe('route registration wiring, random faults', () => {
       settle(net, 8);
       check(net, where, answers, current);
     } catch (err) {
-      (err as Error).message +=
-        `\n${net.log.join('\n')}\nstate ${JSON.stringify(net.state)}\nmodules ${JSON.stringify(net.modules)}\n${reps
-          .map(
-            r =>
-              `${r.name} ${JSON.stringify(r.routes)} pending ${r.registry.isPending('m')} seen ${r.registry.seenOf('m')}`,
-          )
-          .join('\n')}`;
+      (err as Error).message += describeRun(net, reps);
       throw err;
     }
   }
