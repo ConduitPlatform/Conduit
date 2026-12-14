@@ -20,7 +20,7 @@ import { authErrors, ConfigController, ModuleError } from '@conduitplatform/modu
 import { errors } from '../errors.js';
 import { assertEmailAllowed } from './emailRestrictions.js';
 import { getConfiguredSdk } from './sessionServices.js';
-import { assertUserData } from './userData.logic.js';
+import { assertModuleUserData, assertUserData } from './userData.logic.js';
 
 export namespace AuthUtils {
   export function randomToken(size = 64) {
@@ -332,6 +332,10 @@ export namespace AuthUtils {
       Object.keys(User.getInstance().fields),
       protectedUserFields(),
     );
+  }
+
+  export function checkModuleUserData(userData: Indexable) {
+    assertModuleUserData(userData, Object.keys(User.getInstance().fields));
   }
 
   let dummyPasswordHash: Promise<string> | undefined;
