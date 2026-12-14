@@ -1,25 +1,10 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import ConduitDefaultRouter from './Router.js';
 
 const peerManifestRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const router = new ConduitDefaultRouter(peerManifestRoot);
 
-function registerShutdownSignals(): void {
-  const shutdown = (signal: NodeJS.Signals) => {
-    void router
-      .shutdown()
-      .catch(err => {
-        ConduitGrpcSdk.Logger.error(err as Error);
-      })
-      .finally(() => {
-        process.exit(signal === 'SIGINT' ? 130 : 0);
-      });
-  };
-  process.once('SIGTERM', () => shutdown('SIGTERM'));
-  process.once('SIGINT', () => shutdown('SIGINT'));
-}
-
-registerShutdownSignals();
+// Cleanup runs from module-tools' shared SIGTERM/SIGINT handler, which drains, stops gRPC and exits.
+router.registerShutdownHook(() => router.shutdown());
 router.start();

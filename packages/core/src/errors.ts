@@ -202,6 +202,11 @@ export const errors = defineErrors({
     message: 'Module not found',
     description: 'No module with this name is registered',
   },
+  MODULE_NOT_REGISTERED: {
+    grpcCode: status.NOT_FOUND,
+    message: 'Module is not registered with this core, register it first',
+    description: 'A health probe came from a module core does not know',
+  },
   SERVER_CONFIG_NOT_FOUND: {
     grpcCode: status.NOT_FOUND,
     message: 'Server config not found',

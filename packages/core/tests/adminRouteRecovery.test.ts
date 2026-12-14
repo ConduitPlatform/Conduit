@@ -3,6 +3,8 @@ import { describe, it } from 'node:test';
 import {
   adminRouteFromBusMessage,
   adminRoutesFromState,
+  adminRoutesToAdd,
+  isAdminRouteStored,
   upsertAdminRoute,
   type PersistedAdminRoutes,
 } from '../src/admin/adminRouteRecovery.ts';
@@ -139,5 +141,130 @@ describe('admin routes after a core restart', () => {
     assert.equal(parsed.ok, false);
     if (parsed.ok) return;
     assert.match(parsed.error, /reconciling/);
+  });
+});
+
+describe('admin route sync from state only adds', () => {
+  const state = (...entries: PersistedAdminRoutes<Route>[]) => ({ routes: entries });
+  const memory = (urls: string[], modules: string[]) => ({
+    hasUrl: (url: string) => urls.includes(url),
+    hasModule: (name: string) => modules.includes(name),
+  });
+
+  it('adds an entry this core knows nothing about', () => {
+    const added = adminRoutesToAdd<Route>(
+      state(entry(storageUrl, 'storage', ['/storage/files'])),
+      memory([authenticationUrl], ['authentication']),
+    );
+    assert.deepEqual(
+      added.map(e => e.url),
+      [storageUrl],
+    );
+  });
+
+  it('never touches a url that has routes in memory, even if Redis differs', () => {
+    assert.deepEqual(
+      adminRoutesToAdd<Route>(
+        state(entry(storageUrl, 'storage', ['/storage/new'])),
+        memory([storageUrl], ['storage']),
+      ),
+      [],
+    );
+  });
+
+  it('never moves a module that already has a url here', () => {
+    // Redis names another url for storage (e.g. a stale or lost write)
+    assert.deepEqual(
+      adminRoutesToAdd<Route>(
+        state(entry('conduit-storage-old:5000', 'storage', ['/storage/files'])),
+        memory([storageUrl], ['storage']),
+      ),
+      [],
+    );
+  });
+
+  it('a module with a url here but no routes for it is still not touched', () => {
+    assert.deepEqual(
+      adminRoutesToAdd<Route>(
+        state(entry(storageUrl, 'storage', ['/storage/files'])),
+        memory([], ['storage']),
+      ),
+      [],
+    );
+  });
+
+  it('entries without a module name are judged by url alone', () => {
+    const anonymous = { url: 'x:1', routes: [] } as PersistedAdminRoutes<Route>;
+    assert.equal(adminRoutesToAdd<Route>(state(anonymous), memory([], ['x'])).length, 1);
+    assert.equal(
+      adminRoutesToAdd<Route>(state(anonymous), memory(['x:1'], [])).length,
+      0,
+    );
+  });
+
+  it('empty or missing state adds nothing', () => {
+    assert.deepEqual(adminRoutesToAdd(undefined, memory([], [])), []);
+    assert.deepEqual(adminRoutesToAdd({}, memory([], [])), []);
+    assert.deepEqual(adminRoutesToAdd({ routes: [] }, memory([], [])), []);
+  });
+});
+
+describe('declared chains in admin route entries', () => {
+  const declared = { 'GET /a': ['authMiddleware', 'x'] };
+  const base = (): PersistedAdminRoutes<Route> =>
+    entry(authenticationUrl, 'authentication', ['/a']);
+
+  it('are stored with the routes and read back; damaged ones read as absent', () => {
+    const state = upsertAdminRoute(null, { ...base(), declared });
+    assert.deepEqual(adminRoutesFromState(state)[0].declared, declared);
+    const damaged = { routes: [{ ...base(), declared: { 'GET /a': [1] } }] };
+    assert.deepEqual(adminRoutesFromState(damaged)[0].declared, {});
+    const legacy = { routes: [base()] };
+    assert.equal(adminRoutesFromState(legacy)[0].declared, undefined);
+    const garbage = { routes: [{ ...base(), declared: 'x' }] };
+    assert.equal(adminRoutesFromState(garbage)[0].declared, undefined);
+  });
+
+  it('reach a core through the bus message', () => {
+    const parsed = adminRouteFromBusMessage(JSON.stringify({ ...base(), declared }));
+    assert.ok(parsed.ok && parsed.entry?.declared);
+    assert.deepEqual(parsed.ok && parsed.entry?.declared, declared);
+  });
+
+  it('a different declared chain is a difference; a replay and a legacy caller are not', () => {
+    const state = upsertAdminRoute(null, { ...base(), declared });
+    assert.equal(isAdminRouteStored(state, { ...base(), declared }), true);
+    assert.equal(isAdminRouteStored(state, base()), true);
+    assert.equal(
+      isAdminRouteStored(state, { ...base(), declared: { 'GET /a': ['x'] } }),
+      false,
+    );
+    const legacy = upsertAdminRoute(null, base());
+    assert.equal(isAdminRouteStored(legacy, { ...base(), declared }), false);
+  });
+});
+
+describe('generations in admin route entries', () => {
+  const base = (): PersistedAdminRoutes<Route> =>
+    entry(authenticationUrl, 'authentication', ['/a']);
+
+  it('are stored and read back; anything but a positive integer reads as absent', () => {
+    const state = upsertAdminRoute(null, { ...base(), generation: 3 });
+    assert.equal(adminRoutesFromState(state)[0].generation, 3);
+    for (const bad of ['now', 0, -1, 1.5]) {
+      const garbage = { routes: [{ ...base(), generation: bad }] };
+      assert.equal(adminRoutesFromState(garbage)[0].generation, undefined);
+    }
+  });
+
+  it('a stamp of the wall-clock version is ignored', () => {
+    const old = { routes: [{ ...base(), registeredAt: 5e12 }] };
+    assert.equal(adminRoutesFromState(old)[0].generation, undefined);
+    assert.equal('registeredAt' in adminRoutesFromState(old)[0], false);
+  });
+
+  it('are no change by themselves', () => {
+    const state = upsertAdminRoute(null, { ...base(), generation: 1 });
+    assert.equal(isAdminRouteStored(state, { ...base(), generation: 2 }), true);
   });
 });

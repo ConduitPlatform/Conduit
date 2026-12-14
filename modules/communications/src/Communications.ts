@@ -242,7 +242,9 @@ export default class Communications extends ManagedModule<Config> {
 
       // Initialize queue controller and workers
       const queueController = QueueController.getInstance(this.grpcSdk);
-      queueController.addEmailStatusWorker();
+      queueController.addEmailStatusWorker(messageId =>
+        this.emailService.getEmailStatus(messageId),
+      );
       queueController.addEmailCleanupWorker();
       this.isRunning = true;
       this.registerDeclaredPeerWatches();

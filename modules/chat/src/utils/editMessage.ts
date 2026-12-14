@@ -3,6 +3,7 @@ import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
 import { isNil } from 'lodash-es';
 import { ChatMessage } from '../models/index.js';
 import { errors } from '../errors.js';
+import { socketPushFailed } from './socketPushFailed.js';
 
 export async function editChatMessage(
   grpcSdk: ConduitGrpcSdk,
@@ -27,16 +28,18 @@ export async function editChatMessage(
     })
     .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
 
-  grpcSdk.router?.socketPush({
-    event: 'message-edited',
-    receivers: [],
-    rooms: [message.room as string],
-    data: JSON.stringify({
-      messageId,
-      message: newMessage,
-      room: message.room,
-    }),
-  });
+  grpcSdk.router
+    ?.socketPush({
+      event: 'message-edited',
+      receivers: [],
+      rooms: [message.room as string],
+      data: JSON.stringify({
+        messageId,
+        message: newMessage,
+        room: message.room,
+      }),
+    })
+    ?.catch(socketPushFailed);
 
   grpcSdk.bus?.publish(
     'chat:edit:ChatMessage',

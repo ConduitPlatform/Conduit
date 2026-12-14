@@ -102,6 +102,8 @@ message RegisterModuleRequest {
 
 message RegisterModuleResponse {
   bool result = 1;
+  // random per core process; "" from cores that predate it
+  string coreInstanceId = 2;
 }
 
 message ModuleListResponse {

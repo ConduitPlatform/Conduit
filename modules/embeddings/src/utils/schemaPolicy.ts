@@ -36,11 +36,13 @@ export const DATABASE_SYSTEM_SCHEMA_NAMES = new Set([
 export const PLATFORM_INTERNAL_SCHEMA_NAMES = new Set([
   'Admin',
   'AdminMiddleware',
+  'AdminMiddlewareChain',
   'AdminApiToken',
   'AdminTwoFactorSecret',
   'Config',
   'Client',
   'AppMiddleware',
+  'AppMiddlewareChain',
   'ResourceDefinition',
   'Relationship',
   'ObjectIndex',

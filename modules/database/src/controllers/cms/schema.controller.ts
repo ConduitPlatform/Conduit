@@ -88,36 +88,22 @@ export class SchemaController {
       });
     if (schema.modelOptions.conduit?.authorization?.enabled) {
       if (this.grpcSdk.isAvailable('authorization')) {
-        this.grpcSdk.authorization?.defineResource({
-          name: schema.name,
-          relations: [
-            { name: 'owner', resourceType: ['User', '*'] },
-            { name: 'reader', resourceType: ['User', '*'] },
-            { name: 'editor', resourceType: ['User', '*'] },
-          ],
-          permissions: [
-            {
-              name: 'read',
-              roles: [
-                'reader',
-                'reader->read',
-                'editor',
-                'editor->read',
-                'owner',
-                'owner->read',
-              ],
-            },
-            { name: 'edit', roles: ['editor', 'editor->edit', 'owner', 'owner->edit'] },
-            {
-              name: 'delete',
-              roles: ['editor', 'editor->delete', 'owner', 'owner->delete'],
-            },
-          ],
+        // The schema is saved either way, so the request does not wait for or fail on
+        // authorization: a failed definition is retried in the background (the retry
+        // registers every authorization-enabled schema).
+        this.database.defineAuthorizationResource(schema.name).catch(err => {
+          ConduitGrpcSdk.Logger.warn(
+            `Failed to define authorization resource for ${schema.name}, retrying in the background: ${(err as Error)?.message}`,
+          );
+          this.database.invalidateAuthorizationDefinitions();
+          void this.database.requestAuthorizationDefinitions();
         });
       } else {
         ConduitGrpcSdk.Logger.error(
           'Authorization service is not available, skipping resource definition',
         );
+        // registered with the next authorization up-edge
+        this.database.invalidateAuthorizationDefinitions();
       }
     }
     if (operation === 'create') {

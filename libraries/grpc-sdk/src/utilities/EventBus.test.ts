@@ -66,6 +66,33 @@ class FakeRedis {
   }
 }
 
+describe('EventBus clients', () => {
+  it('creates its subscriber without a ready check and survives quit() rejecting', async () => {
+    const seen: (Record<string, unknown> | undefined)[] = [];
+    const rejecting = new FakeRedis();
+    rejecting.quit = (() => Promise.reject(new Error('Connection is closed.'))) as never;
+    const manager = {
+      prefix: '',
+      getClient: (options?: Record<string, unknown>) => {
+        seen.push(options);
+        return rejecting;
+      },
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const bus = new EventBus(manager as never);
+      assert.equal(seen[0]?.enableReadyCheck, false);
+      bus.quit();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
 function createBus() {
   const sub = new FakeRedis();
   const pub = new FakeRedis();

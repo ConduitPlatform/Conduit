@@ -49,16 +49,24 @@ export class EventRelayManager {
       this.grpcSdk.bus?.subscribe(
         EVENT_RELAY_REFRESH_CHANNEL,
         message => {
-          void this.onRefreshMessage(message);
+          this.onRefreshMessage(message).catch(err => this.warnReconcileFailed(err));
         },
         'router-event-relays-refresh',
       );
       this.reconcileTimer = setInterval(() => {
-        void this.reconcile();
+        // a database outage rejects this: unhandled, it ends the process
+        this.reconcile().catch(err => this.warnReconcileFailed(err));
       }, RECONCILE_INTERVAL_MS);
       this.started = true;
     }
-    await this.reconcile();
+    // the interval above retries a failed first read
+    await this.reconcile().catch(err => this.warnReconcileFailed(err));
+  }
+
+  private warnReconcileFailed(err: unknown): void {
+    ConduitGrpcSdk.Logger.warn(
+      `Event relay reconcile failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
   async stop(): Promise<void> {
@@ -226,7 +234,13 @@ export class EventRelayManager {
     }
 
     for (const relay of relays) {
-      void this.emitCompiledRelay(relay, payload, channel);
+      this.emitCompiledRelay(relay, payload, channel).catch(err =>
+        ConduitGrpcSdk.Logger.warn(
+          `Event relay ${relay.relayId} emit failed on ${channel}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        ),
+      );
     }
   }
 

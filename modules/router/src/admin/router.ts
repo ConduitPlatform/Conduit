@@ -59,9 +59,12 @@ export class RouterAdmin {
     if (!(action in ConduitRouteActions)) {
       throw new ModuleError(errors.INVALID_ROUTE_ACTION);
     }
-    await this.router
+    const result = await this.router
       ._patchRouteMiddlewares(path, action, middlewares)
       .catch(ModuleError.rethrow(errors.MIDDLEWARE_PATCH_FAILED));
+    if (result?.kept.length) {
+      return `Middleware patched: ${result.kept.join(', ')} stays on the route (declared by its module); chain: ${result.chain.join(', ')}`;
+    }
     return 'Middleware patched successfully';
   }
 

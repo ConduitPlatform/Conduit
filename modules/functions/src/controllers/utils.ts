@@ -64,7 +64,11 @@ async function executeFunction(
           onUserCallback: (data: unknown) => {
             const end = process.hrtime(start);
             duration = end[0] * 1e3 + end[1] / 1e6;
-            addFunctionExecutions(func._id, duration, true, undefined, logs).then();
+            addFunctionExecutions(func._id, duration, true, undefined, logs).catch(err =>
+              ConduitGrpcSdk.Logger.warn(
+                `Could not record the function execution: ${(err as Error)?.message ?? err}`,
+              ),
+            );
             ConduitGrpcSdk.Metrics?.increment('executed_functions_total');
             ConduitGrpcSdk.Metrics?.observe('function_execution_time', duration, {
               function_name: name,

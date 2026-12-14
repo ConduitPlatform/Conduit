@@ -187,6 +187,10 @@ export async function checkAnonymousMiddleware(call: ParsedRouterRequest) {
 
 export async function denyAnonymousMiddleware(call: ParsedRouterRequest) {
   const { user } = call.request.context;
+  // optional auth leaves no user when the token is missing or invalid
+  if (!user) {
+    throw new ModuleError(authErrors.AUTH_TOKEN_MISSING);
+  }
   if (user.isAnonymous) {
     throw new ModuleError(errors.ANONYMOUS_USER_NOT_ELIGIBLE);
   }

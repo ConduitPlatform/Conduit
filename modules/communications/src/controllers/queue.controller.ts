@@ -1,6 +1,6 @@
 import { Job, Queue, Worker } from 'bullmq';
 import { randomUUID } from 'crypto';
-import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
+import { ConduitGrpcSdk, Indexable } from '@conduitplatform/grpc-sdk';
 import { Cluster, Redis } from 'ioredis';
 import { Provider } from '../utils/getEmailStatus.js';
 import {
@@ -52,10 +52,12 @@ export class QueueController {
     return worker;
   }
 
-  addEmailStatusWorker(): Worker {
+  addEmailStatusWorker(
+    getEmailStatus: (messageId: string) => Promise<Indexable>,
+  ): Worker {
     return this.addWorker(
       'email-status-queue',
-      createGetEmailStatusProcessor(this.grpcSdk, this.addEmailStatusJob.bind(this)),
+      createGetEmailStatusProcessor(getEmailStatus, this.addEmailStatusJob.bind(this)),
     );
   }
 

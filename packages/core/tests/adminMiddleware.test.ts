@@ -243,3 +243,66 @@ describe('admin token version', () => {
     assert.equal((await runWithToken(0, undefined)).passed, true);
   });
 });
+
+describe('requests while the core config is missing from Redis', () => {
+  const missing = { get: async () => null };
+  const throwing = {
+    get: async () => {
+      throw new Error('Connection is closed.');
+    },
+  };
+
+  it('answers /live and /ready without reading the config', async () => {
+    let reads = 0;
+    const counting = {
+      get: async () => {
+        reads++;
+        return null;
+      },
+    };
+    for (const url of ['/live', '/ready']) {
+      const mock = mockResponse();
+      let passed = false;
+      await getAuthMiddleware({} as never, counting)(
+        request({ originalUrl: url }) as never,
+        mock.res as never,
+        () => {
+          passed = true;
+        },
+      );
+      assert.equal(passed, true);
+    }
+    assert.equal(reads, 0);
+  });
+
+  it('treats a missing core config as production instead of failing', async () => {
+    ConfigController.getInstance().config = { auth: { tokenSecret: SECRET } };
+    for (const manager of [missing, throwing]) {
+      const mock = mockResponse();
+      let passed = false;
+      await getAuthMiddleware({} as never, manager as never)(
+        request({ originalUrl: '/swagger' }) as never,
+        mock.res as never,
+        () => {
+          passed = true;
+        },
+      );
+      // not development: no bypass, the missing token is answered normally
+      assert.equal(passed, false);
+      assert.equal(mock.sent.status, 401);
+    }
+  });
+
+  it('uses the request-path reader when the config manager has one', async () => {
+    const manager = {
+      get: async () => null,
+      getForRequest: async () => ({ env: 'development' }),
+    };
+    const result = await getAdminMiddleware(manager)(
+      request({ originalUrl: '/swagger' }) as never,
+      mockResponse().res as never,
+      () => {},
+    );
+    assert.equal(result, undefined);
+  });
+});
