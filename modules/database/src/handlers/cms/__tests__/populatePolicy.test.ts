@@ -50,4 +50,33 @@ describe('populatePolicy', () => {
   it('rejects relations to schemas that do not exist', () => {
     expect(() => run(['missing'])).toThrow();
   });
+
+  it('follows extension fields that only exist in compiledFields', () => {
+    const user: PopulateSchemaInfo = {
+      name: 'User',
+      fields: { email: 'String' },
+      compiledFields: {
+        email: 'String',
+        tutor: {
+          subjects: {
+            type: [
+              { subject: { type: 'Relation', model: 'Category' }, grades: ['String'] },
+            ],
+          },
+        },
+      },
+    };
+    const lookup: Record<string, PopulateSchemaInfo> = { ...schemas, User: user };
+    const fromUser = (populate: string[]) =>
+      assertPopulateAllowed(populate, user, name => lookup[name]);
+    expect(() => fromUser(['tutor.subjects.subject'])).not.toThrow();
+    expect(() =>
+      assertPopulateAllowed(
+        ['author.tutor.subjects.subject'],
+        schemas.Post,
+        name => lookup[name],
+      ),
+    ).not.toThrow();
+    expect(() => fromUser(['tutor.nope'])).toThrow();
+  });
 });

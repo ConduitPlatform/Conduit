@@ -50,4 +50,10 @@ describe('clampClientPage', () => {
     setMaxPageSize(0);
     expect(clampClientPage(0, 10_000).limit).toBe(100);
   });
+
+  it('falls back to 100 when the config has no cms section', () => {
+    ConfigController.getInstance().config = {};
+    expect(clampClientPage(0, 10_000).limit).toBe(100);
+    expect(clampClientPage(0, undefined).limit).toBe(25);
+  });
 });
