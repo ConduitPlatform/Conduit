@@ -838,7 +838,8 @@ export default class Authentication extends ManagedModule<Config> {
             message: 'userData must be valid JSON',
           });
         }
-        AuthUtils.checkUserData(userData);
+        // modules may set protected fields such as `role`; base fields stay off limits
+        AuthUtils.checkModuleUserData(userData);
       }
       const realmCtx = await resolveRealmFromSlug(call.request.realm);
       let user = await models.User.getInstance().findOne(

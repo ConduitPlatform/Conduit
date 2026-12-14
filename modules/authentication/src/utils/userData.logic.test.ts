@@ -4,6 +4,7 @@ import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { hasConduitCode } from './common.logic.js';
 import {
+  assertModuleUserData,
   assertUserData,
   DEFAULT_PROTECTED_USER_FIELDS,
   hasOperatorKey,
@@ -163,5 +164,27 @@ describe('protected extension fields', () => {
       pickUserExtensionData({ tier: 'gold', role: 'x' }, baseFields, ['tier']),
       { role: 'x' },
     );
+  });
+});
+
+describe('module user data', () => {
+  const moduleRejects = (userData: unknown) =>
+    assert.throws(() => assertModuleUserData(userData, baseFields), isUserDataInvalid);
+
+  it('accepts protected fields', () => {
+    for (const field of DEFAULT_PROTECTED_USER_FIELDS) {
+      assert.doesNotThrow(() => assertModuleUserData({ [field]: 'x' }, baseFields));
+    }
+    assert.doesNotThrow(() =>
+      assertModuleUserData({ role: 'parent', firstName: 'A' }, baseFields),
+    );
+  });
+
+  it('still rejects base fields, operators and dotted keys', () => {
+    moduleRejects({ role: 'parent', isVerified: true });
+    moduleRejects({ hashedPassword: 'x' });
+    moduleRejects({ role: { $ne: null } });
+    moduleRejects({ 'student.parent': 'x' });
+    moduleRejects('role');
   });
 });

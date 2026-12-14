@@ -40,6 +40,14 @@ export function assertUserData(
   }
 }
 
+/**
+ * User data from a module (gRPC `userCreate`): base fields and operators are still
+ * rejected, protected fields are allowed. `userData.protectedFields` guards clients only.
+ */
+export function assertModuleUserData(userData: unknown, baseFields: string[]) {
+  assertUserData(userData, baseFields, []);
+}
+
 /** The extension fields of `userData`: top-level keys that are neither base nor protected. */
 export function pickUserExtensionData(
   userData: Record<string, unknown>,
