@@ -47,6 +47,30 @@ describe('config bus messages', () => {
     );
   });
 
+  it('carries the status of a serving-modules-update when present, tolerating extra fields', () => {
+    assert.deepEqual(
+      parseConfigBusMessage(
+        JSON.stringify({
+          type: 'serving-modules-update',
+          name: 'chat',
+          url: 'chat:5000',
+          status: 2,
+          somethingNew: true,
+        }),
+      ),
+      { kind: 'serving-modules-update', name: 'chat', url: 'chat:5000', status: 2 },
+    );
+    const noStatus = parseConfigBusMessage(
+      JSON.stringify({
+        type: 'serving-modules-update',
+        name: 'c',
+        url: 'u',
+        status: 'x',
+      }),
+    );
+    assert.equal('status' in noStatus, false);
+  });
+
   it('classifies non-JSON messages as unknown instead of throwing', () => {
     assert.deepEqual(parseConfigBusMessage('{'), { kind: 'unknown', raw: '{' });
     assert.deepEqual(parseConfigBusMessage('something-else'), {
@@ -66,5 +90,18 @@ describe('config bus messages', () => {
       'invalid',
     );
     assert.equal(parseConfigBusMessage(JSON.stringify({ type: 'other' })).kind, 'ignore');
+  });
+
+  it('parses config-schema-updated and rejects one without a name', () => {
+    assert.deepEqual(
+      parseConfigBusMessage(
+        JSON.stringify({ type: 'config-schema-updated', name: 'storage' }),
+      ),
+      { kind: 'config-schema-updated', name: 'storage' },
+    );
+    assert.equal(
+      parseConfigBusMessage(JSON.stringify({ type: 'config-schema-updated' })).kind,
+      'invalid',
+    );
   });
 });

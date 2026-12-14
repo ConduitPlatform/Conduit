@@ -28,6 +28,7 @@ import { INVITATION_USER_PATHS, projectUsers } from '../utils/userProjection.js'
 import { isNil } from 'lodash-es';
 import { errors } from '../errors.js';
 import { Config } from '../config/index.js';
+import { socketPushFailed } from '../utils/socketPushFailed.js';
 
 export class InvitationRoutes {
   constructor(
@@ -286,17 +287,21 @@ export class InvitationRoutes {
 
       await invalidateMembershipCache(this.grpcSdk, roomId);
 
-      this.grpcSdk.router?.socketPush({
-        event: 'join-room',
-        receivers: [receiverId],
-        rooms: [chatRoom._id],
-      });
-      this.grpcSdk.router?.socketPush({
-        event: 'room-joined',
-        receivers: [receiverId],
-        rooms: [],
-        data: JSON.stringify({ room: chatRoom._id, roomName: chatRoom.name }),
-      });
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'join-room',
+          receivers: [receiverId],
+          rooms: [chatRoom._id],
+        })
+        ?.catch(socketPushFailed);
+      this.grpcSdk.router
+        ?.socketPush({
+          event: 'room-joined',
+          receivers: [receiverId],
+          rooms: [],
+          data: JSON.stringify({ room: chatRoom._id, roomName: chatRoom.name }),
+        })
+        ?.catch(socketPushFailed);
     } else {
       message = 'Invitation declined';
     }

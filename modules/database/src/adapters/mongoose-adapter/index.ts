@@ -64,6 +64,7 @@ import { isArray, isEqual } from 'lodash-es';
 import { parseSchema } from 'mongodb-schema';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import { isStaleSchemaSync } from '../../utils/schemaPublishing.js';
 
 const VIEW_LOCK_TTL_MS = 60_000;
 const VIEW_READINESS_TIMEOUT_MS = 5_000;
@@ -631,16 +632,37 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     });
   }
 
-  async deleteSchema(
+  deleteSchema(
     schemaName: string,
     deleteData: boolean,
     callerModule: string = 'database',
     instanceSync = false,
   ): Promise<string> {
+    return this.runSchemaExclusive(schemaName, () =>
+      this._deleteSchema(schemaName, deleteData, callerModule, instanceSync),
+    );
+  }
+
+  private async _deleteSchema(
+    schemaName: string,
+    deleteData: boolean,
+    callerModule: string,
+    instanceSync: boolean,
+  ): Promise<string> {
+    // A delete announced by another instance that lost a race against a re-creation
+    // (the schema is declared again) must not remove the model.
+    if (
+      instanceSync &&
+      isStaleSchemaSync('delete', await this.isSchemaDeclared(schemaName))
+    ) {
+      return 'Instance synchronized!';
+    }
     if (!this.models?.[schemaName]) throw new ModuleError(errors.SCHEMA_NOT_FOUND);
     if (instanceSync) {
       delete this.models[schemaName];
       this.mongoose.connection.deleteModel(schemaName);
+      // forgotten like on the instance that deleted it: a re-creation is a new schema
+      this.registeredSchemas.delete(schemaName);
       return 'Instance synchronized!';
     }
     if (this.models[schemaName].originalSchema.ownerModule !== callerModule) {
@@ -651,22 +673,20 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
         throw new ModuleError(errors.SCHEMA_OPERATION_FAILED, e.message);
       });
     }
-    this.models['_DeclaredSchema']
-      .findOne(JSON.stringify({ name: schemaName }))
-      .then(async model => {
-        if (model) {
-          this.models['_DeclaredSchema']
-            .deleteOne(JSON.stringify({ name: schemaName }))
-            .catch((e: Error) => {
-              throw new ModuleError(errors.SCHEMA_OPERATION_FAILED, e.message);
-            });
-          if (!instanceSync) {
-            ConduitGrpcSdk.Metrics?.decrement('registered_schemas_total', 1, {
-              imported: String(!!model.modelOptions.conduit?.imported),
-            });
-          }
-        }
+    // awaited: it is part of the work the schema lock covers, and a failure reaches the caller
+    const declared = await this.models['_DeclaredSchema'].findOne(
+      JSON.stringify({ name: schemaName }),
+    );
+    if (declared) {
+      await this.models['_DeclaredSchema']
+        .deleteOne(JSON.stringify({ name: schemaName }))
+        .catch((e: Error) => {
+          throw new ModuleError(errors.SCHEMA_OPERATION_FAILED, e.message);
+        });
+      ConduitGrpcSdk.Metrics?.decrement('registered_schemas_total', 1, {
+        imported: String(!!declared.modelOptions.conduit?.imported),
       });
+    }
 
     delete this.models[schemaName];
     this.mongoose.connection.deleteModel(schemaName);
@@ -753,6 +773,18 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
       options.readConcern = { level: readConcern as mongo.ReadConcernLevel };
     }
     return options;
+  }
+
+  protected async ensureSchemaStorage(
+    schemaName: string,
+    withIndexes: boolean,
+  ): Promise<void> {
+    const model = this.models[schemaName];
+    if (!model || model.isView) return;
+    await model.model.createCollection().catch((e: { codeName?: string }) => {
+      if (e?.codeName !== 'NamespaceExists') throw e; // a peer created it first
+    });
+    if (withIndexes) await this.createMongooseFieldIndexes(schemaName);
   }
 
   async createIndexes(
@@ -1119,6 +1151,10 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
   }
 
   async syncSchema(name: string) {
+    return;
+  }
+
+  async migrateSchema(_name: string) {
     return;
   }
 

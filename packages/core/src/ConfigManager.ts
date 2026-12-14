@@ -14,27 +14,50 @@ import {
 import { grpcCallbackError } from '@conduitplatform/module-tools';
 import { errors } from './errors.js';
 import * as models from './models/index.js';
-import path from 'path';
 import { ServiceDiscovery } from './service-discovery/index.js';
 import { ConfigStorage } from './storage/index.js';
 import parseConfigSchema from './utils/index.js';
 import { IModuleConfig } from './interfaces/IModuleConfig.js';
 import convict from 'convict';
-import { merge } from 'lodash-es';
-import { GrpcServer } from '@conduitplatform/module-tools';
+import {
+  mergeWithStoredConfig,
+  needsConfigRouteRegistration,
+} from './utils/configMerge.js';
 import { RedisOptions } from 'ioredis';
 import { ServiceRegistry } from './service-discovery/ServiceRegistry.js';
-import { fileURLToPath } from 'node:url';
 import { settleThenThrow } from './utils/settleThenThrow.js';
+import type { GrpcHandler } from './utils/gatedHandlers.js';
+import { upsertModuleSchemaInState } from './utils/moduleState.js';
 import { createModelsInitializer } from './utils/createModelsInitializer.js';
+import { retryBounded } from './utils/retryBounded.js';
+import { normalizeConfigSchema, planConfigRouteSync } from './utils/configRouteSync.js';
+import { createSingleFlight } from './utils/singleFlight.js';
+import { withTimeout } from './utils/withTimeout.js';
+import { parseConfigBusMessage } from './configBus.js';
 
+const UPDATE_STATE_ATTEMPTS = 5;
+const UPDATE_STATE_RETRY_MS = 1000;
+const STATE_READ_TIMEOUT_MS = 5000;
 const LEGACY_COMMUNICATIONS_CONFIG_KEYS = new Set(['email', 'pushNotifications', 'sms']);
 
 export default class ConfigManager {
   grpcSdk: ConduitGrpcSdk;
   private readonly serviceDiscovery: ServiceDiscovery;
+  private ready = false;
+  private stopped = false;
   private _configStorage: ConfigStorage;
   private adminModule: any;
+  // Config schemas of the modules that configured, to write them back to the Redis state
+  // if Redis loses them. Other cores recover the config routes from that state.
+  private readonly configSchemas = new Map<string, convict.Config<unknown>>();
+  private readonly schemaRepairs = new Set<string>();
+  // Modules whose config routes are registered with the admin module.
+  private readonly configRoutesRegistered = new Set<string>();
+  // The schemas those routes were built from, as the shared state stores them.
+  private readonly registeredSchemas = new Map<string, unknown>();
+  private readonly syncRoutesFromRedis = createSingleFlight(() =>
+    this.readStateAndSyncConfigRoutes(),
+  );
   private readonly modelsInitializer = createModelsInitializer({
     register: () => this.registerModels(),
     sync: () => this._configStorage.onDatabaseAvailable(),
@@ -48,10 +71,53 @@ export default class ConfigManager {
     this.grpcSdk = grpcSdk;
     this.serviceDiscovery = new ServiceDiscovery(grpcSdk);
     this._configStorage = new ConfigStorage(core, grpcSdk, this.serviceDiscovery);
+    this._configStorage.onProvisionalReplaced = (name, config) =>
+      this.adoptStoredConfig(name, config);
+  }
+
+  /**
+   * Applies a config that the first database sync loaded over one seeded from defaults
+   * (core and admin configure before the database is registered). Applies it locally and
+   * publishes it like a bus config update, for cores that hold their own copy.
+   */
+  private adoptStoredConfig(name: string, config: unknown) {
+    const json = JSON.stringify(config);
+    if (name === 'admin') {
+      this.adminModule?.handleConfigUpdate(config);
+      this.grpcSdk.bus!.publish('admin:config:update', json);
+    } else if (name === 'core') {
+      // The core config is not cached in this process, so there is nothing to update.
+      this.grpcSdk.bus!.publish('core:config:update', json);
+    }
   }
 
   setAdminModule(adminModule: any) {
     this.adminModule = adminModule;
+    // Other cores learn module admin routes from the bus; the state sync covers lost messages.
+    this.serviceDiscovery.onStateSynced(state => {
+      // Chains are only written to the shared state once this read of the stored rows has
+      // succeeded, because a stale copy may predate another core's patch.
+      const refreshed = adminModule.refreshStoredMiddlewareCopy();
+      adminModule.syncRoutesFromState(state);
+      // Only the core that handled `configure` registered the config routes.
+      this.syncConfigRoutes(state);
+      adminModule.repairRoutesInState(state, refreshed);
+    });
+  }
+
+  private repairStateSchemas(state: Indexable) {
+    const modules = Array.isArray(state?.modules)
+      ? (state.modules as IModuleConfig[])
+      : [];
+    for (const entry of modules) {
+      const schema = this.configSchemas.get(entry?.name);
+      if (!schema || entry.configSchema || this.schemaRepairs.has(entry.name)) continue;
+      this.schemaRepairs.add(entry.name);
+      // Only if still missing, as the snapshot may be stale once the state is locked.
+      this.updateState(entry.name, schema, true).finally(() =>
+        this.schemaRepairs.delete(entry.name),
+      );
+    }
   }
 
   getModuleUrlByName(moduleName: string): string | undefined {
@@ -70,30 +136,111 @@ export default class ConfigManager {
     callback(null, { moduleUrl: result });
   }
 
-  async initialize(server: GrpcServer) {
-    const __filename = fileURLToPath(import.meta.url);
-    const __dirname = path.dirname(__filename);
+  /**
+   * Whether core has finished bootstrap and registry recovery. Until then the Config RPCs
+   * answer UNAVAILABLE, which the SDK retries.
+   */
+  isReady() {
+    return this.ready;
+  }
 
-    await server.addService(
-      path.resolve(__dirname, './core.proto'),
-      'conduit.core.Config',
-      {
-        get: this.getGrpc.bind(this),
-        getServerConfig: this.getServerConfig.bind(this),
-        getRedisDetails: this.getRedisDetails.bind(this),
-        configure: this.configureModule.bind(this),
-        moduleExists: this.serviceDiscovery.moduleExists.bind(this.serviceDiscovery),
-        registerModule: this.serviceDiscovery.registerModule.bind(this.serviceDiscovery),
-        moduleList: this.serviceDiscovery.moduleList.bind(this.serviceDiscovery),
-        watchModules: this.serviceDiscovery.watchModules.bind(this.serviceDiscovery),
-        moduleHealthProbe: this.serviceDiscovery.moduleHealthProbe.bind(
-          this.serviceDiscovery,
-        ),
-        getModuleUrlByName: this.getModuleUrlByNameGrpc.bind(this.serviceDiscovery),
-        deleteConfig: this.deleteConfigGrpc.bind(this),
-      },
-    );
+  markReady() {
+    this.ready = true;
+  }
+
+  /**
+   * Stops everything that writes state in the background (service monitor, state sync,
+   * recovery retries, database sync timers). Modules stay registered. Cannot be undone.
+   */
+  stop() {
+    this.stopped = true;
+    this.serviceDiscovery.stop();
+    this._configStorage.stop();
+  }
+
+  /** Ends the module-list streams, see ServiceDiscovery.endStreams. */
+  endStreams() {
+    this.serviceDiscovery.endStreams();
+  }
+
+  /** Resolves when module recovery is done or its bound has passed. */
+  recovered() {
+    return this.serviceDiscovery.recovered;
+  }
+
+  /** The real Config RPC handlers; GrpcServer serves them through createGatedHandlers. */
+  configHandlers(): Record<string, GrpcHandler> {
+    return {
+      get: this.getGrpc.bind(this),
+      getServerConfig: this.getServerConfig.bind(this),
+      getRedisDetails: this.getRedisDetails.bind(this),
+      configure: this.configureModule.bind(this),
+      moduleExists: this.serviceDiscovery.moduleExists.bind(this.serviceDiscovery),
+      registerModule: this.serviceDiscovery.registerModule.bind(this.serviceDiscovery),
+      moduleList: this.serviceDiscovery.moduleList.bind(this.serviceDiscovery),
+      watchModules: this.serviceDiscovery.watchModules.bind(this.serviceDiscovery),
+      moduleHealthProbe: this.serviceDiscovery.moduleHealthProbe.bind(
+        this.serviceDiscovery,
+      ),
+      getModuleUrlByName: this.getModuleUrlByNameGrpc.bind(this.serviceDiscovery),
+      deleteConfig: this.deleteConfigGrpc.bind(this),
+    };
+  }
+
+  /** The Config service itself is added by GrpcServer, as soon as the port is bound. */
+  async initialize() {
     this.serviceDiscovery.beginMonitors();
+    this.serviceDiscovery.onStateSynced(state => this.repairStateSchemas(state));
+    this._configStorage.beginConfigRepair();
+    // A core that handled `configure` announces the schema it stored.
+    this.grpcSdk.bus!.subscribe(
+      'config',
+      (message: string) => {
+        if (this.stopped) return;
+        const parsed = parseConfigBusMessage(message);
+        if (parsed.kind !== 'config-schema-updated') return;
+        this.syncRoutesFromRedis().catch(e =>
+          ConduitGrpcSdk.Logger.warn(
+            `Config-manager: syncing config routes failed, the next state sync retries: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          ),
+        );
+      },
+      'config-manager',
+    );
+  }
+
+  /**
+   * Registers the config routes of modules whose schema is in the shared state but not
+   * (or differently) registered on this core.
+   */
+  private syncConfigRoutes(state: unknown) {
+    if (!this.adminModule || this.stopped) return;
+    for (const { name, schema } of planConfigRouteSync(state, this.registeredSchemas)) {
+      try {
+        this.registerConfigRoutes(name, schema as convict.Config<unknown>);
+        ConduitGrpcSdk.Logger.info(`Config-manager: registered config routes of ${name}`);
+      } catch (e) {
+        // The next state sync retries.
+        ConduitGrpcSdk.Logger.error(
+          `Config-manager: could not register config routes of ${name}: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
+      }
+    }
+  }
+
+  private async readStateAndSyncConfigRoutes() {
+    if (this.stopped) return;
+    const raw = await withTimeout(
+      'reading state',
+      async () => this.grpcSdk.state!.getState(),
+      STATE_READ_TIMEOUT_MS,
+    );
+    if (!raw || this.stopped) return;
+    this.syncConfigRoutes(JSON.parse(raw));
   }
 
   async recoverConfigRoutes() {
@@ -151,7 +298,8 @@ export default class ConfigManager {
 
   initConfigAdminRoutes() {
     this.registerAdminRoutes();
-    this.recoverConfigRoutes();
+    // Redis may be down; the state sync registers them later.
+    this.recoverConfigRoutes().catch(() => {});
   }
 
   initializeModels() {
@@ -194,9 +342,26 @@ export default class ConfigManager {
       .catch(() => null);
   }
 
-  async set(moduleName: string, moduleConfig: any) {
+  /**
+   * Like `get`, but when the config is missing in Redis returns the last known one and
+   * asks for a repair. Writers must use `get`, as a missing config means defaults are stored.
+   */
+  getForRequest(moduleName: string) {
+    return this._configStorage.getConfigForRequest(moduleName);
+  }
+
+  /**
+   * `seed` marks a write of defaults (see markProvisional) that the database copy may
+   * replace. Other writes are admin, import or override writes and are never replaced.
+   */
+  async set(moduleName: string, moduleConfig: any, seed = false) {
     try {
-      await this._configStorage.setConfig(moduleName, JSON.stringify(moduleConfig));
+      await this._configStorage.setConfig(
+        moduleName,
+        JSON.stringify(moduleConfig),
+        true,
+        !seed,
+      );
       if (moduleName === 'admin') {
         this.grpcSdk.bus!.publish('admin:config:update', JSON.stringify(moduleConfig));
         // Note: Admin module will handle config updates through its own subscription
@@ -235,6 +400,7 @@ export default class ConfigManager {
     const moduleName = call.metadata!.get('module-name')![0] as string;
     try {
       let config = JSON.parse(call.request.config);
+      let configChanged = true;
       const configSchema = JSON.parse(call.request.schema);
       parseConfigSchema(configSchema);
       await this._configStorage.waitForDbSync();
@@ -244,12 +410,39 @@ export default class ConfigManager {
         let existingConfig = await this.get(moduleName);
         existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
         if (!existingConfig) {
-          await this.set(moduleName, config);
+          // Redis lost the key: restore the last known or database config, which wins over
+          // the module's. Read again afterwards, since a state sync or another configure
+          // may have restored it meanwhile.
+          await this._configStorage.restoreMissingConfig(moduleName);
+          existingConfig = await this.get(moduleName);
         }
-        config = await this.addFieldsToModule(moduleName, config);
+        if (!existingConfig) {
+          // The database may not be registered yet; its copy should win later.
+          this._configStorage.markProvisional(moduleName);
+          await this.set(moduleName, config, true);
+        }
+        ({ merged: config, changed: configChanged } = await this.mergeIntoStoredConfig(
+          moduleName,
+          config,
+        ));
       }
-      this.registerConfigRoutes(moduleName, configSchema);
-      this.updateState(moduleName, configSchema);
+      // A repeated configure, e.g. after Redis lost its state, registers the config
+      // routes and state entry again unless nothing changed.
+      const reregister = needsConfigRouteRegistration({
+        override: !!call.request.override,
+        configChanged,
+        routesRegistered: this.configRoutesRegistered.has(moduleName),
+        previousSchema: this.configSchemas.get(moduleName),
+        schema: configSchema,
+      });
+      this.configSchemas.set(moduleName, configSchema);
+      if (reregister) {
+        this.registerConfigRoutes(moduleName, configSchema);
+        this.updateState(moduleName, configSchema, false, true).catch(() => {});
+      } else {
+        // Only write the state entry if Redis lost it.
+        this.updateState(moduleName, configSchema, true).catch(() => {});
+      }
       return callback(null, { result: JSON.stringify(config) });
     } catch (e) {
       return callback(grpcCallbackError(e, errors.CONFIG_UPDATE_FAILED));
@@ -260,7 +453,8 @@ export default class ConfigManager {
     let existingConfig = await this.get(moduleName);
     existingConfig = await this.applyDbConfigPreference(moduleName, existingConfig);
     if (!existingConfig) {
-      await this.set(moduleName, config);
+      this._configStorage.markProvisional(moduleName);
+      await this.set(moduleName, config, true);
     }
     parseConfigSchema(schema);
     this.registerConfigRoutes(moduleName, schema);
@@ -268,10 +462,17 @@ export default class ConfigManager {
   }
 
   async addFieldsToModule(moduleName: string, moduleConfig: any) {
+    return (await this.mergeIntoStoredConfig(moduleName, moduleConfig)).merged;
+  }
+
+  private async mergeIntoStoredConfig(moduleName: string, moduleConfig: any) {
     const existingConfig = await this._configStorage.getConfig(moduleName);
-    const mergedConfig = merge(moduleConfig, existingConfig);
-    await this._configStorage.setConfig(moduleName, JSON.stringify(mergedConfig));
-    return mergedConfig;
+    const { merged, changed } = mergeWithStoredConfig(moduleConfig, existingConfig);
+    // Modules call `configure` after every core rollout; an unchanged config is not written.
+    if (changed) {
+      await this._configStorage.setConfig(moduleName, JSON.stringify(merged));
+    }
+    return { merged, changed };
   }
 
   async isModuleUp(moduleName: string) {
@@ -327,30 +528,52 @@ export default class ConfigManager {
   ) {
     if (this.adminModule) {
       this.adminModule.registerConfigRoutes(moduleName, configSchema);
+      this.configRoutesRegistered.add(moduleName);
+      this.registeredSchemas.set(moduleName, normalizeConfigSchema(configSchema));
     }
   }
 
-  private updateState(name: string, configSchema: convict.Config<any>) {
-    this.grpcSdk
-      .state!.modifyState(async (existingState: Indexable) => {
-        const state = existingState ?? {};
-        const module = state.modules.find((module: IModuleConfig) => {
-          return module.name === name;
-        });
-        if (!module) {
-          throw new Error(`Config-manager: ${name} not found in state`);
-        }
-        state.modules = [
-          ...state.modules.filter((module: IModuleConfig) => module.name !== name),
-          {
-            ...module,
+  private updateState(
+    name: string,
+    configSchema: convict.Config<any>,
+    onlyIfMissing = false,
+    announce = false,
+  ): Promise<void> {
+    // With several cores, `configure` can reach one that has not seen the module's
+    // registration yet. Retry for a few seconds so the schema is not lost.
+    return retryBounded(
+      () =>
+        this.grpcSdk.state!.modifyState(async (existingState: Indexable) => {
+          return upsertModuleSchemaInState(existingState, {
+            name,
+            fallbackUrl: ServiceRegistry.getInstance().getModule(name)?.address,
             configSchema,
-          },
-        ];
-        return state;
-      })
+            onlyIfMissing,
+          });
+        }),
+      {
+        attempts: UPDATE_STATE_ATTEMPTS,
+        delayMs: UPDATE_STATE_RETRY_MS,
+        isStopped: () => this.stopped,
+        onRetry: (attempt, error) =>
+          ConduitGrpcSdk.Logger.warn(
+            `Config-manager: updating ${name} state failed (attempt ${attempt}/${UPDATE_STATE_ATTEMPTS}), retrying: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          ),
+      },
+    )
       .then(() => {
         ConduitGrpcSdk.Logger.log(`Config-manager: Updated state for ${name}`);
+        // Best effort: other cores' state sync registers the config routes otherwise.
+        if (announce) {
+          try {
+            this.grpcSdk.bus!.publish(
+              'config',
+              JSON.stringify({ type: 'config-schema-updated', name }),
+            );
+          } catch {}
+        }
       })
       .catch(e => {
         ConduitGrpcSdk.Logger.error(e);

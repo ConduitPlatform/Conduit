@@ -15,6 +15,8 @@ export function wrapGrpcFunctions(
   functions: { [name: string]: Function },
   postponeRestart: () => void,
   noAuth: boolean = false,
+  /** Returns a reason when calls must be refused with UNAVAILABLE (starting up, shutting down). */
+  rejectCall?: () => string | undefined,
 ) {
   const grpcKey = process.env.GRPC_KEY;
   const verify =
@@ -24,6 +26,13 @@ export function wrapGrpcFunctions(
   const wrappedFunctions: { [name: string]: Function } = {};
   Object.keys(functions).forEach(name => {
     wrappedFunctions[name] = (call: any, callback: any) => {
+      // UNAVAILABLE is retried by clients (UNIMPLEMENTED and handler errors are not), so a
+      // replica that is not ready yet, or is going away, gets the call sent elsewhere.
+      // Streaming handlers get no callback and take the same path through call.emit('error').
+      const rejection = rejectCall?.();
+      if (rejection) {
+        return throwError(callback, rejection, status.UNAVAILABLE, call);
+      }
       ConduitGrpcSdk.Metrics?.increment('internal_grpc_requests_total');
       postponeRestart();
       // module-name is only trusted when derived from a verified grpc-token.

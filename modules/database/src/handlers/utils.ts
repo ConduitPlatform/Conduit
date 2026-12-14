@@ -106,36 +106,6 @@ export async function documentPermissionCheck(
   }
 }
 
-export async function documentPermissionAddition(
-  grpcSdk: ConduitGrpcSdk,
-  userId: string,
-  model: Schema,
-  documentId: string,
-  scope?: string,
-) {
-  if (!model.originalSchema.modelOptions.conduit.authorization?.enabled) {
-    return;
-  }
-  const authzOnline = grpcSdk.isAvailable('authorization');
-  if (!authzOnline) {
-    throw new ModuleError(errors.SCHEMA_AUTHORIZATION_UNAVAILABLE);
-  }
-  const authz = grpcSdk.authorization;
-
-  authz?.createRelation({
-    subject: `User:${userId}`,
-    resource: `${model.originalSchema.name}:${documentId}`,
-    relation: 'owner',
-  });
-  if (scope) {
-    authz?.createRelation({
-      subject: scope,
-      resource: `${model.originalSchema.name}:${documentId}`,
-      relation: 'owner',
-    });
-  }
-}
-
 export async function collectionPermissionCheck(
   grpcSdk: ConduitGrpcSdk,
   operation: 'edit' | 'delete' | 'read',

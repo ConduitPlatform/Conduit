@@ -3,6 +3,7 @@ import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
 import { isNil } from 'lodash-es';
 import { ChatMessage } from '../models/index.js';
 import { errors } from '../errors.js';
+import { socketPushFailed } from './socketPushFailed.js';
 
 export async function deleteChatMessage(
   grpcSdk: ConduitGrpcSdk,
@@ -33,12 +34,14 @@ export async function deleteChatMessage(
       .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
   }
 
-  grpcSdk.router?.socketPush({
-    event: 'message-deleted',
-    receivers: [],
-    rooms: [message.room as string],
-    data: JSON.stringify({ messageId, room: message.room }),
-  });
+  grpcSdk.router
+    ?.socketPush({
+      event: 'message-deleted',
+      receivers: [],
+      rooms: [message.room as string],
+      data: JSON.stringify({ messageId, room: message.room }),
+    })
+    ?.catch(socketPushFailed);
 
   grpcSdk.bus?.publish('chat:delete:ChatMessage', JSON.stringify(messageId));
 }

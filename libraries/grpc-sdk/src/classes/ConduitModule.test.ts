@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { connectivityState } from '@grpc/grpc-js';
 import { ConduitModuleDefinition } from '../protoUtils/index.js';
 import { ConduitModule } from './ConduitModule.js';
 
@@ -16,6 +17,18 @@ describe('ConduitModule connection lifecycle', () => {
     module.closeConnection();
     assert.equal(module.closed, true);
     assert.equal(module.active, false);
+  });
+
+  it('shuts the underlying channel down and does not let the monitor revive it', async () => {
+    const module = create();
+    const channel = (module as any).channel;
+    module.closeConnection();
+    assert.equal(channel.getConnectivityState(false), connectivityState.SHUTDOWN);
+    // the monitor loop is woken by close(); it must not touch the closed channel
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(channel.getConnectivityState(true), connectivityState.SHUTDOWN);
+    assert.equal(module.closed, true);
+    module.closeConnection();
   });
 
   it('openConnection recreates the clients on a new channel', () => {

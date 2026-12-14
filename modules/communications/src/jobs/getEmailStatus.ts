@@ -1,12 +1,13 @@
 import { Job, Processor } from 'bullmq';
-import { Communications, ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
+import { Indexable } from '@conduitplatform/grpc-sdk';
 import { EmailRecord } from '../models/index.js';
 import { EmailStatusEnum } from '../models/EmailStatusEnum.js';
 import { IJobData } from '../interfaces/index.js';
 import { mapProviderStatus, Provider } from '../utils/index.js';
 
 export function createGetEmailStatusProcessor(
-  grpcSdk: ConduitGrpcSdk,
+  // the module's own email service: a module has no gRPC client to itself
+  getEmailStatus: (messageId: string) => Promise<Indexable>,
   addEmailStatusJob: (
     messageId: string,
     emailRecId: string,
@@ -17,8 +18,7 @@ export function createGetEmailStatusProcessor(
   return async (job: Job<IJobData>) => {
     const { messageId, emailRecId, retries = 0, provider } = job.data;
 
-    const communications = grpcSdk.getModule('communications') as Communications;
-    const rawProviderResponse = await communications.getEmailStatus(messageId);
+    const rawProviderResponse = await getEmailStatus(messageId);
     const status = mapProviderStatus(provider, rawProviderResponse);
 
     const query = {

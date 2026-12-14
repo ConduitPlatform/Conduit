@@ -33,9 +33,12 @@ export function patchRouteMiddlewares(admin: AdminModule) {
       if (!(action in ConduitRouteActions)) {
         throw new ModuleError(errors.INVALID_ADMIN_ROUTE_ACTION);
       }
-      await admin
+      const result = await admin
         ._patchRouteMiddlewares(path, action, middlewares)
         .catch(ModuleError.rethrow(errors.ADMIN_MIDDLEWARE_PATCH_FAILED));
+      if (result?.kept.length) {
+        return `Middleware patched: ${result.kept.join(', ')} stays on the route (declared by its module); chain: ${result.chain.join(', ')}`;
+      }
       return 'Middleware patched successfully';
     },
   );

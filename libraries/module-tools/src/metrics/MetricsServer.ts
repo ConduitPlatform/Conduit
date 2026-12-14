@@ -33,7 +33,15 @@ export class MetricsServer {
         `Conduit Metrics for module: ${this.moduleName}, instance: ${this.instance}`,
       );
     } else if (req.url === '/metrics' && req.method === 'GET') {
-      const metrics = await this.Registry.metrics();
+      let metrics: string;
+      try {
+        metrics = await this.Registry.metrics();
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('Failed to collect metrics');
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end(metrics);
     } else {

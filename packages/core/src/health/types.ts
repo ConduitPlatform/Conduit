@@ -17,6 +17,8 @@ export type ReadinessReport = {
 export interface CoreHealthProvider {
   readonly initialized: boolean;
   isGrpcServing(): boolean;
+  /** Shutdown began: the HTTP /ready probe fails too, like gRPC `readiness`. */
+  isShuttingDown?(): boolean;
 }
 
 export type ReadinessConfig = {

@@ -1,4 +1,5 @@
 import { getLogger } from './GrpcSdkContext.js';
+import { hasOutageLogger } from './RedisManager.js';
 
 export class RedisTimeoutError extends Error {
   constructor(ms: number) {
@@ -27,6 +28,8 @@ export function withTimeout<T>(op: () => Promise<T>, ms: number): Promise<T> {
 
 /** Keeps ioredis reconnect noise from surfacing as unhandled 'error' events. */
 export function silenceClientErrors(client: unknown, label: string) {
+  // RedisManager clients already report outages once; a second listener would log each event
+  if (hasOutageLogger(client)) return;
   const emitter = client as { on?: (event: string, cb: (e: Error) => void) => unknown };
   emitter.on?.('error', (e: Error) => {
     const logger = getLogger() as { debug?: (m: string) => void };
