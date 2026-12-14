@@ -5,7 +5,13 @@ import { isPlainObject } from '../utils.js';
 export interface PopulateSchemaInfo {
   name: string;
   fields: Record<string, unknown>;
+  /** `fields` plus the extension fields other modules added; set once the schema is compiled. */
+  compiledFields?: Record<string, unknown>;
 }
+
+// extension fields (e.g. one module's field on User) only exist in `compiledFields`
+const populatableFields = (schema: PopulateSchemaInfo) =>
+  schema.compiledFields ?? schema.fields;
 
 const NON_FIELD_KEYS = new Set([
   'type',
@@ -61,7 +67,7 @@ export function assertPopulateAllowed(
   for (const raw of populate) {
     const path = String(raw).trim();
     if (!path) invalid('Populate path cannot be empty');
-    let fields: Record<string, unknown> = root.fields;
+    let fields: Record<string, unknown> = populatableFields(root);
     let relationReached = false;
     for (const segment of path.split('.')) {
       if (!Object.prototype.hasOwnProperty.call(fields, segment)) {
@@ -78,7 +84,7 @@ export function assertPopulateAllowed(
       }
       const target = resolveSchema(field.model);
       if (!target) invalid(`Failed populating '${path}'`);
-      fields = target.fields;
+      fields = populatableFields(target);
       relationReached = true;
     }
     if (!relationReached) {

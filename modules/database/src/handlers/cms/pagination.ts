@@ -13,7 +13,8 @@ export function clampClientPage(
   skip: unknown,
   limit: unknown,
 ): { skip: number; limit: number } {
-  const configured = ConfigController.getInstance().config.cms.maxPageSize;
+  // config stored before `cms` existed has no such section: fall back to the default
+  const configured = ConfigController.getInstance().config.cms?.maxPageSize;
   const maxLimit = configured > 0 ? Math.floor(configured) : DEFAULT_MAX_PAGE_SIZE;
   const parsedSkip = toInteger(skip);
   const parsedLimit = toInteger(limit);
