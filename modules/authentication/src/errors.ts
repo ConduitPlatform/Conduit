@@ -577,6 +577,50 @@ export const errors = {
     message: 'The OAuth provider request failed',
     description: 'A request to the identity provider failed; try again later',
   },
+  OAUTH_CONNECTION_NOT_FOUND: {
+    conduitCode: 'OAUTH_CONNECTION_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth connection not found',
+    description: 'No enabled OAuth connection with this id or slug exists',
+  },
+  OAUTH_CONNECTION_INVALID: {
+    conduitCode: 'OAUTH_CONNECTION_INVALID',
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid OAuth connection',
+    description:
+      'The OAuth connection failed validation (the message states which field)',
+  },
+  OAUTH_CONNECTION_SLUG_TAKEN: {
+    conduitCode: 'OAUTH_CONNECTION_SLUG_TAKEN',
+    grpcCode: status.ALREADY_EXISTS,
+    message: 'OAuth connection slug is taken',
+    description: 'Another OAuth connection already uses this slug',
+  },
+  OAUTH_CONNECTION_HAS_LINKED_USERS: {
+    conduitCode: 'OAUTH_CONNECTION_HAS_LINKED_USERS',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'Users are linked to this OAuth connection',
+    description:
+      'The issuer of a connection cannot change while users are linked through it',
+  },
+  OAUTH_DISCOVERY_FAILED: {
+    conduitCode: 'OAUTH_DISCOVERY_FAILED',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'OpenID Connect discovery failed',
+    description: 'The issuer did not return a usable discovery document',
+  },
+  OAUTH_ISSUER_MISMATCH: {
+    conduitCode: 'OAUTH_ISSUER_MISMATCH',
+    grpcCode: status.UNAUTHENTICATED,
+    message: 'The authorization response came from an unexpected issuer',
+    description: 'The iss parameter of the authorization response does not match',
+  },
+  EXTERNAL_IDENTITY_NOT_FOUND: {
+    conduitCode: 'EXTERNAL_IDENTITY_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'External identity not found',
+    description: 'The user has no linked external identity with this id',
+  },
   // was INTERNAL
   OAUTH_NATIVE_NOT_SUPPORTED: {
     conduitCode: 'OAUTH_NATIVE_NOT_SUPPORTED',

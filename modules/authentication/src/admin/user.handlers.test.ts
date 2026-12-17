@@ -17,6 +17,7 @@ import {
   AccessToken,
   OAuthConsent,
   OAuthGrant,
+  ExternalIdentity,
   RealmMembership,
   RefreshToken,
   Team,
@@ -34,6 +35,7 @@ AccessToken.getInstance(database);
 RefreshToken.getInstance(database);
 Team.getInstance(database);
 RealmMembership.getInstance(database);
+ExternalIdentity.getInstance(database);
 TwoFactorSecret.getInstance(database);
 TwoFactorBackUpCodes.getInstance(database);
 OAuthGrant.getInstance(database);

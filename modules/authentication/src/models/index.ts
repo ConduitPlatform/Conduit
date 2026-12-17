@@ -14,3 +14,5 @@ export * from './OAuthAuthorizationRequest.schema.js';
 export * from './OAuthAuthorizationCode.schema.js';
 export * from './OAuthConsent.schema.js';
 export * from './OAuthGrant.schema.js';
+export * from './OAuthConnection.schema.js';
+export * from './ExternalIdentity.schema.js';

@@ -27,6 +27,7 @@ import { MetamaskHandlers } from '../handlers/metamask.js';
 import { RealmHandlers } from '../handlers/realm.js';
 import { OidcDiscoveryHandlers } from '../handlers/oidc/discovery.js';
 import { OidcFlowHandlers } from '../handlers/oidc/flows.js';
+import { ConduitOAuthHandlers } from '../handlers/connections/conduitOAuth.js';
 import { realmsEnabled } from '../utils/realm.js';
 import { activeOrRealmEnabled } from '../utils/strategyRealms.js';
 
@@ -45,6 +46,7 @@ export class AuthenticationRoutes {
   private readonly realmHandlers: RealmHandlers;
   private readonly oidcHandlers: OidcDiscoveryHandlers;
   private readonly oidcFlowHandlers: OidcFlowHandlers;
+  private readonly connectionHandlers: ConduitOAuthHandlers;
 
   constructor(
     readonly server: GrpcServer,
@@ -62,6 +64,7 @@ export class AuthenticationRoutes {
     this.realmHandlers = new RealmHandlers(this.grpcSdk);
     this.oidcHandlers = new OidcDiscoveryHandlers();
     this.oidcFlowHandlers = new OidcFlowHandlers();
+    this.connectionHandlers = new ConduitOAuthHandlers(grpcSdk);
   }
 
   async registerRoutes() {
@@ -139,6 +142,14 @@ export class AuthenticationRoutes {
           });
       }),
     );
+
+    const connectionsActive = await this.connectionHandlers
+      .validate()
+      .catch(e => ConduitGrpcSdk.Logger.error(e));
+    if (connectionsActive) {
+      this.connectionHandlers.declareRoutes(this._routingManager);
+      enabled = true;
+    }
 
     const usernameActive = await this.usernameHandlers
       .validate()

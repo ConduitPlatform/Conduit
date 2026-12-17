@@ -22,7 +22,12 @@ import * as models from './models/index.js';
 import { Token, User } from './models/index.js';
 import { AuthUtils } from './utils/index.js';
 import { purgeExpiredLinkProofs } from './handlers/realmDiscovery.js';
-import { REALM_UPDATE_EVENT, TokenType } from './constants/index.js';
+import {
+  CONNECTION_UPDATE_EVENT,
+  REALM_UPDATE_EVENT,
+  TokenType,
+} from './constants/index.js';
+import { invalidateConnectionCache } from './handlers/connections/connectionStore.js';
 import { v4 as uuid } from 'uuid';
 import {
   AnonymousUserCreateRequest,
@@ -167,6 +172,7 @@ import {
 } from './utils/realmGrpc.logic.js';
 import { buildTeamRealmExports, importTeamRealms } from './utils/realmExport.js';
 import { ImportTally } from './utils/realmExport.logic.js';
+import { deleteUserExternalIdentities } from './handlers/connections/connectionStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -818,6 +824,11 @@ export default class Authentication extends ManagedModule<Config> {
       invalidateRealmCache();
       if (ConfigController.getInstance().config?.active) this.refreshAppRoutes();
     });
+    // connections are global: replicas drop their cached copies and re-count the routes
+    this.grpcSdk.bus.subscribe(CONNECTION_UPDATE_EVENT, () => {
+      invalidateConnectionCache();
+      if (ConfigController.getInstance().config?.active) this.refreshAppRoutes();
+    });
   }
 
   initMonitors() {
@@ -1174,6 +1185,7 @@ export default class Authentication extends ManagedModule<Config> {
       await this.database.withOptionalTransaction(async db => {
         await models.User.getInstance().deleteOne({ _id: userId }, { transaction: db });
         await deleteUserRealmMemberships(userId, db);
+        await deleteUserExternalIdentities(userId, db);
       });
       await deleteSessionTokens({ user: userId }, 'user deleted');
       await deleteUserOAuthData(userId);
