@@ -987,4 +987,22 @@ export const errors = {
     message: 'Password must be at least 8 characters',
     description: 'A password set by an administrator must have at least 8 characters',
   },
+  OAUTH_CLIENT_NOT_FOUND: {
+    conduitCode: 'OAUTH_CLIENT_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth client not found',
+    description: 'No OAuth client with this id exists in this scope',
+  },
+  OAUTH_CLIENT_INVALID: {
+    conduitCode: 'OAUTH_CLIENT_INVALID',
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid OAuth client',
+    description: 'The OAuth client failed validation (the message states which field)',
+  },
+  OAUTH_CLIENT_NOT_CONFIDENTIAL: {
+    conduitCode: 'OAUTH_CLIENT_NOT_CONFIDENTIAL',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'Public OAuth clients have no secret',
+    description: 'Only confidential clients have a secret that can be rotated',
+  },
 } as const satisfies Record<string, ModuleErrorDefinition>;
