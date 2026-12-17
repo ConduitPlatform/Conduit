@@ -165,7 +165,7 @@ export class OidcFlowHandlers {
         rateLimit: OIDC_USERINFO,
         returnName: 'OidcUserInfoResponse',
         returnFields: userInfoFields,
-        handler: (call, realm) => this.userInfoHandlers.userinfo(call, realm),
+        handler: (call, realm) => this.userInfoHandlers.userinfo(call, realm, false),
       },
       {
         path: 'userinfo',

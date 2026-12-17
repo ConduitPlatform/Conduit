@@ -48,6 +48,32 @@ export function completeSecondFactor(
   };
 }
 
+const RFC8176_AMR: Record<string, string> = {
+  pwd: 'pwd',
+  otp: 'otp',
+  mfa: 'mfa',
+  sms: 'sms',
+  bio: 'user',
+  wallet: 'swk',
+  // RFC 8176 has no value for a mailed link or a federated login: private values
+  link: 'link',
+  oauth: 'fed',
+};
+
+/**
+ * The `amr` of an OIDC id_token: Conduit's internal method names mapped to RFC 8176
+ * values, unknown ones dropped (`link` and `fed` are private values without a registered
+ * equivalent).
+ */
+export function toRfc8176Amr(amr: readonly string[] | null | undefined): string[] {
+  const out = new Set<string>();
+  for (const entry of amr ?? []) {
+    const mapped = RFC8176_AMR[entry];
+    if (mapped) out.add(mapped);
+  }
+  return Array.from(out);
+}
+
 function isSeconds(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }

@@ -8,6 +8,7 @@ import {
   initialSessionAuth,
   normalizeAmr,
   resolveSessionAuth,
+  toRfc8176Amr,
 } from './sessionAuth.logic.js';
 
 describe('session auth', () => {
@@ -74,5 +75,27 @@ describe('session auth', () => {
       amr: [],
     });
     assert.deepEqual(resolveSessionAuth({ nowSeconds: 50 }), { authTime: 50, amr: [] });
+  });
+});
+
+describe('toRfc8176Amr', () => {
+  it('maps internal methods to RFC 8176 values', () => {
+    assert.deepEqual(toRfc8176Amr(['pwd', 'otp', 'mfa', 'sms', 'bio', 'wallet']), [
+      'pwd',
+      'otp',
+      'mfa',
+      'sms',
+      'user',
+      'swk',
+    ]);
+  });
+
+  it('uses private values where nothing is registered, dedupes and drops unknowns', () => {
+    assert.deepEqual(toRfc8176Amr(['link', 'oauth', 'pwd', 'pwd', 'x']), [
+      'link',
+      'fed',
+      'pwd',
+    ]);
+    assert.deepEqual(toRfc8176Amr(null), []);
   });
 });

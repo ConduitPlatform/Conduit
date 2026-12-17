@@ -12,6 +12,7 @@ import {
   OAuthClient,
   OAuthConsent,
   OAuthGrant,
+  OAuthRefreshTokenHistory,
   RealmMembership,
   RealmSettings,
   Team,
@@ -40,6 +41,7 @@ const { table, tables, database } = createFakeDatabase();
   OAuthClient,
   OAuthConsent,
   OAuthGrant,
+  OAuthRefreshTokenHistory,
   RealmMembership,
   RealmSettings,
   Team,
@@ -693,6 +695,56 @@ describe('token: authorization_code', () => {
     assert.equal(table('OAuthGrant').length, 0);
   });
 
+  it('does not burn the code on a wrong redirect_uri, verifier or client', async () => {
+    seedClient();
+    seedClient({
+      _id: 'c2',
+      clientId: 'client2',
+      clientSecretHash: hashClientSecret('other'),
+    });
+    const { resumed } = await login(seedUser());
+    const code = urlOf(resumed).searchParams.get('code')!;
+    await redeem(code, { redirect_uri: 'https://app.example/other' });
+    await redeem(code, { code_verifier: 'w'.repeat(64) });
+    await redeem(code, {}, basic('client2', 'other'));
+    assert.equal(table('OAuthAuthorizationCode')[0].usedAt, undefined);
+    assert.equal((await redeem(code)).statusCode, 200);
+    assert.equal(table('OAuthGrant').length, 1);
+  });
+
+  it('revokes the grant when a used code is replayed after it expired', async () => {
+    seedClient();
+    const { resumed } = await login(seedUser());
+    const code = urlOf(resumed).searchParams.get('code')!;
+    assert.equal((await redeem(code)).statusCode, 200);
+    table('OAuthAuthorizationCode')[0].expiresAt = new Date(Date.now() - 1000);
+    resetCleanupThrottle();
+    await login(seedUser({ _id: 'user2' }));
+    assert.equal(body(await redeem(code)).error, 'invalid_grant');
+    assert.ok(table('OAuthGrant')[0].revokedAt);
+  });
+
+  it('keeps used codes through the cleanup for a day, drops unused expired ones', async () => {
+    const past = new Date(Date.now() - 1000);
+    const day = 24 * 3600_000;
+    table('OAuthAuthorizationCode').push(
+      { _id: 'a', codeHash: 'a', expiresAt: past },
+      { _id: 'b', codeHash: 'b', expiresAt: past, usedAt: new Date(Date.now() - 1000) },
+      {
+        _id: 'c',
+        codeHash: 'c',
+        expiresAt: past,
+        usedAt: new Date(Date.now() - day - 1000),
+      },
+    );
+    const { cleanupExpired } = await import('./store.js');
+    await cleanupExpired();
+    assert.deepEqual(
+      table('OAuthAuthorizationCode').map(c => c._id),
+      ['b'],
+    );
+  });
+
   it('rejects an expired code', async () => {
     seedClient();
     const { resumed } = await login(seedUser());
@@ -830,16 +882,81 @@ describe('token: refresh_token', () => {
     assert.equal(body(narrower).scope, 'openid');
   });
 
-  it('accepts the previous token inside the grace window and keeps the family alive', async () => {
+  it('answers a replay inside the grace window with an access token only', async () => {
     seedClient();
     const { tokens } = await issueTokens();
     const first = body(await refresh(tokens.refresh_token));
+    const hashBefore = table('OAuthGrant')[0].refreshTokenHash;
     const concurrent = await refresh(tokens.refresh_token);
     assert.equal(concurrent.statusCode, 200);
     const second = body(concurrent);
-    assert.notEqual(second.refresh_token, first.refresh_token);
+    assert.ok(second.access_token);
+    assert.ok(second.id_token);
+    assert.equal(second.refresh_token, undefined);
+    assert.equal(table('OAuthGrant')[0].refreshTokenHash, hashBefore);
     assert.equal(table('OAuthGrant')[0].revokedAt, undefined);
-    assert.equal((await refresh(second.refresh_token)).statusCode, 200);
+    // the successor the first request got keeps working
+    assert.equal((await refresh(first.refresh_token)).statusCode, 200);
+  });
+
+  it('revokes the family when a token retired two rotations ago is presented', async () => {
+    seedClient();
+    const { tokens } = await issueTokens();
+    const second = body(await refresh(tokens.refresh_token));
+    const third = body(await refresh(second.refresh_token));
+    assert.equal(table('OAuthRefreshTokenHistory').length, 1);
+    assert.equal(
+      table('OAuthRefreshTokenHistory')[0].hash,
+      sha256Hex(tokens.refresh_token),
+    );
+    assert.equal(body(await refresh(tokens.refresh_token)).error, 'invalid_grant');
+    assert.ok(table('OAuthGrant')[0].revokedAt);
+    assert.equal(body(await refresh(third.refresh_token)).error, 'invalid_grant');
+  });
+
+  it('does not let another client revoke a family with a retired token', async () => {
+    seedClient();
+    seedClient({
+      _id: 'c2',
+      clientId: 'client2',
+      clientSecretHash: hashClientSecret('other'),
+    });
+    const { tokens } = await issueTokens();
+    const second = body(await refresh(tokens.refresh_token));
+    await refresh(second.refresh_token);
+    const other = (await token.token(
+      call({
+        params: { grant_type: 'refresh_token', refresh_token: tokens.refresh_token },
+        headers: basic('client2', 'other'),
+      }),
+      null,
+    )) as Doc;
+    assert.equal(body(other).error, 'invalid_grant');
+    assert.equal(table('OAuthGrant')[0].revokedAt, undefined);
+  });
+
+  it('revokes the grant when offline access was switched off', async () => {
+    seedClient();
+    const { tokens } = await issueTokens();
+    setConfig({ offlineAccess: false });
+    assert.equal(body(await refresh(tokens.refresh_token)).error, 'invalid_grant');
+    assert.ok(table('OAuthGrant')[0].revokedAt);
+  });
+
+  it('revokes the grant when the client lost offline_access', async () => {
+    seedClient();
+    const { tokens } = await issueTokens();
+    table('OAuthClient')[0].allowedScopes = ['openid', 'email'];
+    assert.equal(body(await refresh(tokens.refresh_token)).error, 'invalid_grant');
+    assert.ok(table('OAuthGrant')[0].revokedAt);
+  });
+
+  it('drops scopes the server no longer allows', async () => {
+    seedClient();
+    const { tokens } = await issueTokens();
+    setConfig({ allowedScopes: ['openid', 'offline_access'] });
+    const response = body(await refresh(tokens.refresh_token));
+    assert.equal(response.scope, 'openid offline_access');
   });
 
   it('revokes the whole family when a rotated token is replayed after the grace window', async () => {
@@ -922,6 +1039,17 @@ describe('userinfo', () => {
     assert.equal(body(viaBody).sub, 'user1');
   });
 
+  it('does not take the token from the query string of a GET', async () => {
+    seedClient();
+    const { tokens } = await issueTokens();
+    const response = (await userinfo.userinfo(
+      call({ params: { access_token: tokens.access_token } }),
+      null,
+      false,
+    )) as Doc;
+    assert.equal(response.statusCode, 401);
+  });
+
   it('challenges a missing token and rejects invalid ones with 401 invalid_token', async () => {
     seedClient();
     const missing = await info({});
@@ -979,7 +1107,29 @@ describe('revoke', () => {
     seedClient();
     const { tokens } = await issueTokens();
     assert.equal((await revokeCall({ token: 'unknown' })).statusCode, 200);
+    assert.equal(table('OAuthGrant')[0].revokedAt, undefined);
+  });
+
+  it('revokes the grant of an access token of the client', async () => {
+    seedClient();
+    const { tokens } = await issueTokens();
     assert.equal((await revokeCall({ token: tokens.access_token })).statusCode, 200);
+    assert.ok(table('OAuthGrant')[0].revokedAt);
+  });
+
+  it('ignores an access token of another client', async () => {
+    seedClient();
+    seedClient({
+      _id: 'c2',
+      clientId: 'client2',
+      clientSecretHash: hashClientSecret('other'),
+    });
+    const { tokens } = await issueTokens();
+    const response = await revokeCall(
+      { token: tokens.access_token },
+      basic('client2', 'other'),
+    );
+    assert.equal(response.statusCode, 200);
     assert.equal(table('OAuthGrant')[0].revokedAt, undefined);
   });
 

@@ -20,18 +20,19 @@ function bearerError(error: 'invalid_token' | 'invalid_request', description?: s
   });
 }
 
-/** GET and POST <issuer>/userinfo. */
+/** GET and POST <issuer>/userinfo. The query string never carries the token (RFC 6750 5.3). */
 export class OidcUserInfoHandlers {
   async userinfo(
     call: ParsedRouterRequest,
     realm: string | null,
+    acceptBodyToken = true,
   ): Promise<UnparsedRouterResponse> {
     const ctx = await resolveIssuerContext(realm);
     let token: string | null;
     try {
       token = extractBearerToken(
         call.request.headers?.authorization,
-        call.request.params.access_token,
+        acceptBodyToken ? call.request.params.access_token : undefined,
       );
     } catch (e) {
       if (e instanceof OAuthProtocolError)
