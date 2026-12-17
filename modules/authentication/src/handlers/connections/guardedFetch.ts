@@ -42,11 +42,20 @@ export type GuardedOptions = {
   maxBytes?: number;
 };
 
+function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new OutboundUrlError('request timed out')), ms);
+  });
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+}
+
 /**
  * One request to an issuer endpoint. The host is resolved here, every answer must be a
  * public address (unless the development override is on), and the connection is pinned
  * to the checked address so a second lookup cannot rebind it. Redirects are not followed
- * (the caller sees the 3xx), the body is capped and the whole exchange has a deadline.
+ * (the caller sees the 3xx), the body is capped and one wall-clock deadline covers the
+ * DNS lookup and the whole exchange (a slow-drip response cannot outlive it).
  */
 export async function guardedRequest(
   url: string,
@@ -57,13 +66,17 @@ export async function guardedRequest(
   const target = validateOutboundUrl(url, { allowPrivateHosts });
   const host = hostnameOf(target);
   const resolve: Resolver = options.resolve ?? (name => lookup(name, { all: true }));
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
   const family = isIP(host);
-  const answers = family === 0 ? await resolve(host) : [{ address: host, family }];
+  const answers =
+    family === 0
+      ? await withDeadline(resolve(host), timeoutMs)
+      : [{ address: host, family }];
   const { address, family: addressFamily } = pickAllowedAddress(answers, {
     allowPrivateHosts,
   });
 
-  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? MAX_RESPONSE_BYTES;
   const transport = target.protocol === 'https:' ? https : http;
 
@@ -111,9 +124,15 @@ export async function guardedRequest(
         res.on('error', reject);
       },
     );
-    req.setTimeout(timeoutMs, () =>
-      req.destroy(new OutboundUrlError('request timed out')),
+    const timer = setTimeout(
+      () => {
+        const expired = new OutboundUrlError('request timed out');
+        reject(expired);
+        req.destroy(expired);
+      },
+      Math.max(deadline - Date.now(), 1),
     );
+    req.on('close', () => clearTimeout(timer));
     req.on('error', reject);
     req.end(request.body);
   });

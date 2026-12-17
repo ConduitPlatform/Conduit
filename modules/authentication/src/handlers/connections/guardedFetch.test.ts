@@ -13,6 +13,10 @@ before(async () => {
       res.writeHead(302, { Location: 'http://127.0.0.1:1/' }).end();
     } else if (req.url === '/big') {
       res.end('x'.repeat(2000));
+    } else if (req.url === '/drip') {
+      res.write('x');
+      const timer = setInterval(() => res.write('x'), 50);
+      res.on('close', () => clearInterval(timer));
     } else if (req.url === '/slow') {
       setTimeout(() => res.end('late'), 500);
     } else if (req.url === '/echo') {
@@ -95,6 +99,32 @@ describe('guardedRequest', () => {
       guardedRequest(`${base}/slow`, {}, { allowPrivateHosts: true, timeoutMs: 50 }),
       /timed out/,
     );
+  });
+
+  it('counts the DNS lookup against the deadline', async () => {
+    const started = Date.now();
+    await assert.rejects(
+      guardedRequest(
+        'https://slow-dns.example/',
+        {},
+        {
+          allowPrivateHosts: false,
+          timeoutMs: 50,
+          resolve: () => new Promise(() => undefined),
+        },
+      ),
+      /timed out/,
+    );
+    assert.ok(Date.now() - started < 1000);
+  });
+
+  it('bounds the whole exchange, not only socket inactivity', async () => {
+    const started = Date.now();
+    await assert.rejects(
+      guardedRequest(`${base}/drip`, {}, { allowPrivateHosts: true, timeoutMs: 200 }),
+      /timed out/,
+    );
+    assert.ok(Date.now() - started < 1500);
   });
 
   it('sends method, headers and body', async () => {
