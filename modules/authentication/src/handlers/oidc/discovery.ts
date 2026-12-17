@@ -18,11 +18,7 @@ import { errors } from '../../errors.js';
 import { RealmSettings } from '../../models/index.js';
 import { oauthServerSettingsOf } from '../../utils/oauthServer.logic.js';
 import { realmsEnabled } from '../../utils/realm.js';
-import {
-  buildDiscoveryDocument,
-  buildJwks,
-  OIDC_CACHE_CONTROL,
-} from './discovery.logic.js';
+import { buildDiscoveryDocument, buildJwks, cacheableJson } from './discovery.logic.js';
 import { resolveIssuerContext } from './issuer.js';
 
 const discoveryFields = {
@@ -71,7 +67,6 @@ export class OidcDiscoveryHandlers {
     });
     const common = {
       action: ConduitRouteActions.GET,
-      cacheControl: OIDC_CACHE_CONTROL,
       hydrateUser: false,
     };
     const lookupErrors = [errors.OAUTH_SERVER_NOT_ENABLED, errors.REALM_NOT_FOUND];
@@ -132,11 +127,13 @@ export class OidcDiscoveryHandlers {
     realm: string | null,
   ): Promise<UnparsedRouterResponse> {
     const { issuer, settings } = await resolveIssuerContext(realm);
-    return buildDiscoveryDocument({
-      issuer,
-      allowedScopes: settings.allowedScopes,
-      offlineAccess: settings.offlineAccess,
-    });
+    return cacheableJson(
+      buildDiscoveryDocument({
+        issuer,
+        allowedScopes: settings.allowedScopes,
+        offlineAccess: settings.offlineAccess,
+      }),
+    );
   }
 
   async jwks(
@@ -149,6 +146,6 @@ export class OidcDiscoveryHandlers {
     if (jwks.keys.length === 0) {
       throw new ModuleError(errors.OIDC_SIGNING_KEYS_UNAVAILABLE);
     }
-    return jwks;
+    return cacheableJson(jwks);
   }
 }
