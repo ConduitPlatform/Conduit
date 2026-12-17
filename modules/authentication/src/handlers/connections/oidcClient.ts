@@ -9,7 +9,7 @@ import {
   pickTokenAuthMethod,
 } from './discovery.logic.js';
 import { defaultOutboundHttp, GuardedResponse, OutboundHttp } from './guardedFetch.js';
-import { jwksHasKid, mayRefetchJwks, parseJwks } from './jwks.logic.js';
+import { jwksNeedsRefetch, parseJwks } from './jwks.logic.js';
 import { OutboundUrlError, privateHostsAllowed } from './ssrf.logic.js';
 
 const MAX_JWKS_CACHE_ENTRIES = 100;
@@ -28,6 +28,8 @@ function reasonOf(e: unknown): string {
   return 'the request failed';
 }
 
+type JwksEntry = { jwks: JSONWebKeySet; fetchedAt: number; attemptedAt: number };
+
 type TokenResponse = { id_token?: unknown; access_token?: unknown };
 
 /**
@@ -35,10 +37,7 @@ type TokenResponse = { id_token?: unknown; access_token?: unknown };
  * the guarded transport. Holds the JWKS cache of the process.
  */
 export class OidcClient {
-  private readonly jwksCache = new Map<
-    string,
-    { jwks: JSONWebKeySet; fetchedAt: number }
-  >();
+  private readonly jwksCache = new Map<string, JwksEntry>();
   private readonly jwksInflight = new Map<string, Promise<JSONWebKeySet>>();
 
   constructor(
@@ -60,24 +59,19 @@ export class OidcClient {
     }
   }
 
-  /** A key resolver for jwtVerify that refetches an unknown kid at most every 30 s. */
+  /** A key resolver for jwtVerify: keys are cached for an hour, an unknown or missing kid
+   * refetches at most every 30 s. */
   keyResolver(jwksUri: string): JWTVerifyGetKey {
     return async (protectedHeader, token) => {
       let entry = this.jwksCache.get(jwksUri);
-      if (
-        !entry ||
-        (!jwksHasKid(entry.jwks, protectedHeader.kid) && mayRefetchJwks(entry.fetchedAt))
-      ) {
+      if (!entry || jwksNeedsRefetch(entry, protectedHeader.kid)) {
         entry = await this.refreshJwks(jwksUri, entry);
       }
       return createLocalJWKSet(entry.jwks)(protectedHeader, token);
     };
   }
 
-  private async refreshJwks(
-    jwksUri: string,
-    previous?: { jwks: JSONWebKeySet; fetchedAt: number },
-  ): Promise<{ jwks: JSONWebKeySet; fetchedAt: number }> {
+  private async refreshJwks(jwksUri: string, previous?: JwksEntry): Promise<JwksEntry> {
     let pending = this.jwksInflight.get(jwksUri);
     if (!pending) {
       pending = this.fetchJwks(jwksUri).finally(() => this.jwksInflight.delete(jwksUri));
@@ -86,13 +80,14 @@ export class OidcClient {
     try {
       const jwks = await pending;
       if (this.jwksCache.size >= MAX_JWKS_CACHE_ENTRIES) this.jwksCache.clear();
-      const entry = { jwks, fetchedAt: Date.now() };
+      const now = Date.now();
+      const entry = { jwks, fetchedAt: now, attemptedAt: now };
       this.jwksCache.set(jwksUri, entry);
       return entry;
     } catch (e) {
       if (previous) {
         // keep serving the old keys; the failed attempt still counts against the rate limit
-        const entry = { jwks: previous.jwks, fetchedAt: Date.now() };
+        const entry = { ...previous, attemptedAt: Date.now() };
         this.jwksCache.set(jwksUri, entry);
         return entry;
       }

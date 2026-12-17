@@ -16,6 +16,9 @@ const schema: ConduitModel = {
   issuer: { type: TYPE.String, required: true },
   sub: { type: TYPE.String, required: true },
   user: { type: TYPE.ObjectId, required: true },
+  // realm the identity was established at; set only in isolated identity mode, where each
+  // realm keeps its own account for a remote subject (null/absent = global or shared mode)
+  realm: { type: TYPE.ObjectId, required: false },
   email: { type: TYPE.String, required: false },
   data: { type: TYPE.JSON, required: false },
   linkedAt: { type: TYPE.Date, required: true },
@@ -26,8 +29,12 @@ const modelOptions = {
   timestamps: true,
   indexes: [
     {
-      fields: ['connection', 'sub'],
-      types: [CompatibleIndexType.Ascending, CompatibleIndexType.Ascending],
+      fields: ['connection', 'sub', 'realm'],
+      types: [
+        CompatibleIndexType.Ascending,
+        CompatibleIndexType.Ascending,
+        CompatibleIndexType.Ascending,
+      ],
       options: { unique: true },
     },
     {
@@ -53,6 +60,7 @@ export class ExternalIdentity extends ConduitActiveSchema<ExternalIdentity> {
   issuer: string;
   sub: string;
   user: string;
+  realm?: string | null;
   email?: string | null;
   data?: Record<string, unknown> | null;
   linkedAt: Date;

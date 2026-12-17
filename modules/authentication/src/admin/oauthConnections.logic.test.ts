@@ -27,9 +27,9 @@ function codeOf(fn: () => unknown) {
 }
 
 describe('buildConnectionCreate', () => {
-  it('applies the defaults and normalizes the issuer', () => {
+  it('applies the defaults and keeps the issuer as given, trimmed', () => {
     const fields = buildConnectionCreate(valid, strict);
-    assert.equal(fields.issuerUrl, 'https://b.example/hook/authentication/oidc/acme');
+    assert.equal(fields.issuerUrl, 'https://b.example/hook/authentication/oidc/acme/');
     assert.equal(fields.connectionType, 'conduit');
     assert.deepEqual(fields.scopes, ['openid', 'email', 'profile']);
     assert.equal(fields.trustEmail, false);
@@ -115,7 +115,7 @@ describe('buildConnectionPatch', () => {
   it('flags an issuer change and drops the discovery cache', () => {
     const same = buildConnectionPatch(
       existing,
-      { issuerUrl: 'https://b.example/oidc/' },
+      { issuerUrl: ' https://b.example/oidc ' },
       strict,
     );
     assert.equal(same.issuerChanged, false);
@@ -128,6 +128,14 @@ describe('buildConnectionPatch', () => {
     assert.equal(changed.issuerChanged, true);
     assert.equal(changed.patch.issuerUrl, 'https://c.example');
     assert.equal(changed.patch.discovery, null);
+    // a trailing slash is part of the issuer
+    const slash = buildConnectionPatch(
+      existing,
+      { issuerUrl: 'https://b.example/oidc/' },
+      strict,
+    );
+    assert.equal(slash.issuerChanged, true);
+    assert.equal(slash.patch.issuerUrl, 'https://b.example/oidc/');
   });
 });
 

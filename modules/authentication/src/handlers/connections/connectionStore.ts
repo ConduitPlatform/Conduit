@@ -2,7 +2,7 @@ import { ConduitGrpcSdk, DatabaseOperations } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
 import { ExternalIdentity, OAuthConnection } from '../../models/index.js';
-import { DiscoveryDocument, isDiscoveryFresh } from './discovery.logic.js';
+import { DiscoveryDocument, isDiscoveryFresh, issuerBase } from './discovery.logic.js';
 import { OidcClient } from './oidcClient.js';
 import { connectionEntriesOf } from '../../utils/realm.logic.js';
 
@@ -56,7 +56,7 @@ export async function discoveryFor(
   const cached = connection.discovery;
   if (
     cached &&
-    cached.issuer === connection.issuerUrl &&
+    issuerBase(cached.issuer) === issuerBase(connection.issuerUrl) &&
     isDiscoveryFresh(connection.discoveryFetchedAt)
   ) {
     return cached;

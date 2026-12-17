@@ -107,6 +107,17 @@ describe('remoteIdentityFrom', () => {
     }
   });
 
+  it('lowercases the email', () => {
+    assert.equal(
+      remoteIdentityFrom({ sub: 's', email: ' Mixed@B.Co ', email_verified: true }).email,
+      'mixed@b.co',
+    );
+    assert.equal(
+      remoteIdentityFrom({ sub: 's' }, { sub: 's', email: 'U@B.co' }).email,
+      'u@b.co',
+    );
+  });
+
   it('takes email from userinfo for the same subject only', () => {
     assert.equal(
       remoteIdentityFrom(

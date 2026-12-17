@@ -24,6 +24,7 @@ import { canonicalHostUrl } from '../../utils/oauthServer.logic.js';
 import {
   accountLinkOffered,
   connectionStrategyKey,
+  identityMode,
   realmConnectionEntry,
   RealmContext,
   realmsEnabled,
@@ -311,7 +312,7 @@ export class ConduitOAuthHandlers {
     }
 
     const discovery = await discoveryFor(connection, this.oidc);
-    if (!issuerParamValid(params.iss, connection.issuerUrl, discovery)) {
+    if (!issuerParamValid(params.iss, discovery.issuer, discovery)) {
       throw new ModuleError(errors.OAUTH_ISSUER_MISMATCH);
     }
     if (params.error) {
@@ -332,7 +333,7 @@ export class ConduitOAuthHandlers {
     try {
       claims = await verifyIdToken(tokens.idToken, {
         keys: this.oidc.keyResolver(discovery.jwks_uri),
-        issuer: connection.issuerUrl,
+        issuer: discovery.issuer,
         clientId: connection.clientId,
         nonce: data.nonce,
         algorithms: allowedIdTokenAlgs(discovery.id_token_signing_alg_values_supported),
@@ -387,9 +388,12 @@ export class ConduitOAuthHandlers {
       ? realmConnectionEntry(realmCtx.effective.strategies, connection._id)
       : null;
 
+    const identityRealm = this.identityRealm(realmCtx);
     const existing = await ExternalIdentity.getInstance().findOne({
       connection: connection._id,
+      issuer: connection.issuerUrl,
       sub: identity.sub,
+      ...(identityMode() === 'isolated' ? { realm: identityRealm } : {}),
     });
     if (existing) {
       const linked = await User.getInstance().findOne({ _id: existing.user });
@@ -409,7 +413,7 @@ export class ConduitOAuthHandlers {
       holder =
         (await resolveSignInPrincipal(realmCtx, { email: identity.email }, key))?.user ??
         null;
-      if (!holder && (realmCtx || realmsEnabled())) {
+      if (!holder && (realmCtx || realmsEnabled()) && identityMode() === 'shared') {
         const otherRealmUser = await User.getInstance().findOne({
           email: identity.email,
         });
@@ -434,7 +438,13 @@ export class ConduitOAuthHandlers {
       );
     }
     if (decision.action === 'link') {
-      await this.createIdentity(connection, identity, holder!._id);
+      const other = await ExternalIdentity.getInstance().findOne({
+        connection: connection._id,
+        user: holder!._id,
+        sub: { $ne: identity.sub },
+      });
+      if (other) throw new ModuleError(errors.OAUTH_ACCOUNT_ALREADY_LINKED);
+      await this.createIdentity(connection, identity, holder!._id, identityRealm);
       return holder!;
     }
     if (decision.action !== 'register') {
@@ -449,22 +459,52 @@ export class ConduitOAuthHandlers {
       });
       if (!anonymousUser) throw new ModuleError(errors.ANONYMOUS_USER_NOT_FOUND);
     }
-    const user = await registerOAuthUser(this.grpcSdk, {
-      mode: context.mode,
-      invitationToken: context.invitationToken,
-      anonymousUser,
-      realmCtx,
-      email: identity.email,
-      userFields: {},
-      isVerified: decision.isVerified,
-    });
+    // an anonymous user keeps its id through the upgrade, so its identity can be created
+    // first and undone if the upgrade fails, instead of leaving it half converted
+    let anonymousIdentity: ExternalIdentity | null = null;
+    if (anonymousUser) {
+      anonymousIdentity = await this.createIdentity(
+        connection,
+        identity,
+        anonymousUser._id,
+        identityRealm,
+      );
+    }
+    let user: User;
     try {
-      await this.createIdentity(connection, identity, user._id);
+      user = await registerOAuthUser(this.grpcSdk, {
+        mode: context.mode,
+        invitationToken: context.invitationToken,
+        anonymousUser,
+        realmCtx,
+        email: decision.storeEmail ? identity.email : undefined,
+        userFields: {},
+        isVerified: decision.isVerified,
+      });
     } catch (err) {
-      if (!anonymousUser) await rollbackRegisteredUser(this.grpcSdk, user);
+      if (anonymousIdentity) {
+        await ExternalIdentity.getInstance()
+          .deleteOne({ _id: anonymousIdentity._id })
+          .catch(e => ConduitGrpcSdk.Logger.error(e as Error));
+      }
+      throw err;
+    }
+    if (anonymousIdentity) return user;
+    try {
+      await this.createIdentity(connection, identity, user._id, identityRealm);
+    } catch (err) {
+      await rollbackRegisteredUser(this.grpcSdk, user);
       throw err;
     }
     return user;
+  }
+
+  /**
+   * Isolated mode gives every realm its own account for a remote subject, so identities are
+   * scoped to the realm they were established at; elsewhere they are global.
+   */
+  private identityRealm(realmCtx: RealmContext | null): string | null {
+    return identityMode() === 'isolated' ? realmIdOf(realmCtx) : null;
   }
 
   /** A user of another realm holds the identity: offer linking or refuse. */
@@ -483,12 +523,14 @@ export class ConduitOAuthHandlers {
     connection: OAuthConnection,
     identity: RemoteIdentity,
     userId: string,
+    realm: string | null,
   ) {
     return ExternalIdentity.getInstance().create({
       connection: connection._id,
       issuer: connection.issuerUrl,
       sub: identity.sub,
       user: userId,
+      ...(realm ? { realm } : {}),
       ...(identity.email ? { email: identity.email } : {}),
       data: identityData(identity),
       linkedAt: new Date(),

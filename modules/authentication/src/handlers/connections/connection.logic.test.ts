@@ -190,14 +190,27 @@ describe('decideUserResolution', () => {
     });
   });
 
-  it('registers when no local account holds the email', () => {
+  it('registers a trusted, verified email as a verified user holding it', () => {
     assert.deepEqual(decide({ emailHolder: null }), {
       action: 'register',
       isVerified: true,
+      storeEmail: true,
     });
+  });
+
+  it('never stores or verifies an email the remote did not verify', () => {
     assert.deepEqual(decide({ emailHolder: null, emailVerified: false }), {
       action: 'register',
       isVerified: false,
+      storeEmail: false,
+    });
+  });
+
+  it('never stores or verifies the email of an untrusted connection', () => {
+    assert.deepEqual(decide({ emailHolder: null, trustEmail: false }), {
+      action: 'register',
+      isVerified: false,
+      storeEmail: false,
     });
   });
 
@@ -205,6 +218,7 @@ describe('decideUserResolution', () => {
     assert.deepEqual(decide({ email: undefined, emailHolder: null }), {
       action: 'register',
       isVerified: false,
+      storeEmail: false,
     });
   });
 });

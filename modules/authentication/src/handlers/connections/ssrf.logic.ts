@@ -96,6 +96,10 @@ export function isBlockedIPv6(ip: string): boolean {
   if (zeroPrefix && g4 === 0 && (g5 === 0xffff || g5 === 0)) {
     return isBlockedIPv4(embeddedV4);
   }
+  // IPv4-translated ::ffff:0:a.b.c.d (SIIT)
+  if (zeroPrefix && g4 === 0xffff && g5 === 0) return isBlockedIPv4(embeddedV4);
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 1) return true; // local-use NAT64 64:ff9b:1::/48
+  if (g0 === 0x100 && g1 === 0 && g2 === 0 && g3 === 0) return true; // discard 100::/64
   // NAT64 64:ff9b::/96 embeds an IPv4 address
   if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     return isBlockedIPv4(embeddedV4);
@@ -105,9 +109,14 @@ export function isBlockedIPv6(ip: string): boolean {
   if ((g0 & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
   if ((g0 & 0xff00) === 0xff00) return true; // multicast ff00::/8
   if (g0 === 0x2001 && g1 === 0x0db8) return true; // documentation
+  if (g0 === 0x2001 && g1 === 0) return true; // Teredo 2001::/32
+  if (g0 === 0x2001 && g1 === 2 && g2 === 0) return true; // benchmarking 2001:2::/48
+  if (g0 === 0x2001 && g1 >= 0x10 && g1 <= 0x2f) return true; // ORCHID 2001:10::/28, 2001:20::/28
+  if (g0 === 0x3fff && (g1 & 0xf000) === 0) return true; // documentation 3fff::/20
   if (g0 === 0x2002)
     return isBlockedIPv4(`${g1 >> 8}.${g1 & 255}.${g2 >> 8}.${g2 & 255}`); // 6to4
-  return false;
+  // only global unicast 2000::/3 is reachable
+  return (g0 & 0xe000) !== 0x2000;
 }
 
 /** Whether an address must never be reached by an issuer request. Malformed = blocked. */
