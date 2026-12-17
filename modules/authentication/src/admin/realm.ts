@@ -33,6 +33,12 @@ import {
 } from '../models/index.js';
 import { deleteSessionTokens } from '../utils/sessionRevocation.js';
 import { revokeRealmGrants } from '../utils/oauthGrants.js';
+import {
+  isReservedOidcSlug,
+  issuerHostUrlError,
+  oauthServerSettingsOf,
+  realmIssuer,
+} from '../utils/oauthServer.logic.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import {
   assertNoNestedRealm,
@@ -244,7 +250,7 @@ export class RealmsAdmin {
     private readonly onRealmChange?: () => void,
     private readonly oidc: {
       ensureOidcSigningKeys?: () => Promise<void>;
-      getHostUrl?: () => Promise<string>;
+      getHostUrl?: () => Promise<string | undefined>;
     } = {},
   ) {}
 
@@ -359,6 +365,29 @@ export class RealmsAdmin {
         counts: { home: ConduitNumber.Required, guest: ConduitNumber.Required },
       }),
       this.updateRealm.bind(this),
+    );
+    routingManager.route(
+      {
+        path: '/realms/:teamId/oauth-server/reset-issuer',
+        action: ConduitRouteActions.POST,
+        urlParams: { teamId: ConduitObjectId.Required },
+        errors: [
+          errors.REALMS_DISABLED,
+          errors.REALM_NOT_FOUND,
+          errors.OAUTH_SERVER_NOT_ENABLED,
+          errors.OAUTH_ISSUER_HOST_INVALID,
+          errors.REALM_SLUG_INVALID,
+        ],
+        name: 'ResetRealmOAuthServerIssuer',
+        description:
+          'Recomputes the realm OIDC issuer from the current router hostUrl and slug and revokes all grants of the realm. Use it after fixing a wrong hostUrl.',
+      },
+      new ConduitRouteReturnDefinition('ResetRealmOAuthServerIssuer', {
+        issuer: ConduitString.Required,
+        previousIssuer: ConduitString.Required,
+        revokedGrants: ConduitNumber.Required,
+      }),
+      this.resetOAuthIssuer.bind(this),
     );
     routingManager.route(
       {
@@ -665,7 +694,7 @@ export class RealmsAdmin {
     const team = await Team.getInstance().findOne({ _id: teamId });
     if (!team) throw new ModuleError(errors.TEAM_NOT_FOUND);
     assertTeamPromotable(team);
-    const slug = assertValidSlug(params.slug);
+    const slug = assertValidSlug(params.slug, { reserved: true });
     // (nesting and slug availability are checked by promoteTeamToRealm)
     const { settings, oauthSecrets } = buildRealmSettingsWrite({
       base: defaultRealmSettings(),
@@ -674,7 +703,6 @@ export class RealmsAdmin {
     });
     await assertRealmTeamIds(settings.policies.guests.allowedHomeRealms, teamId);
     await assertConnectionsExist(connectionIdsOf(settings.strategies));
-    if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();
 
     const promoted = await promoteTeamToRealm(
       this.grpcSdk,
@@ -682,6 +710,8 @@ export class RealmsAdmin {
       { slug, settings, oauthSecrets },
       { onRealmChange: this.onRealmChange },
     );
+    // after the write: the reconciler only mints keys once a realm row enables the server
+    if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();
     return this.buildRealm(promoted);
   }
 
@@ -710,7 +740,7 @@ export class RealmsAdmin {
       },
     });
     if (newSlug) {
-      assertValidSlug(newSlug);
+      assertValidSlug(newSlug, { reserved: true });
       await assertSlugAvailable(newSlug, teamId);
     }
     if (params.policies?.guests?.allowedHomeRealms !== undefined) {
@@ -719,8 +749,6 @@ export class RealmsAdmin {
     if (params.strategies?.connections !== undefined) {
       await assertConnectionsExist(connectionIdsOf(settings.strategies));
     }
-
-    if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();
 
     try {
       if (newSlug) {
@@ -750,9 +778,43 @@ export class RealmsAdmin {
     if (stored.oauthServer?.enabled && !settings.oauthServer?.enabled) {
       await revokeRealmGrants(teamId);
     }
+    if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();
     this.notifyRealmChange(teamId);
     const updated = await Team.getInstance().findOne({ _id: teamId });
     return this.buildRealm(updated!);
+  }
+
+  async resetOAuthIssuer(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+    this.assertEnabled();
+    const { teamId } = call.request.params;
+    const team = await this.findRealmTeam(teamId);
+    const stored = await this.loadSettings(teamId);
+    if (!stored) throw new ModuleError(realmErrors.notFound);
+    const current = oauthServerSettingsOf(stored.oauthServer);
+    if (!current.enabled && current.issuer === '') {
+      throw new ModuleError(errors.OAUTH_SERVER_NOT_ENABLED);
+    }
+    const slug = team.realm?.slug ?? '';
+    if (slug === '' || isReservedOidcSlug(slug)) {
+      throw new ModuleError({
+        ...errors.REALM_SLUG_INVALID,
+        message: `The realm slug "${slug}" cannot be used in an OAuth issuer`,
+      });
+    }
+    const hostUrl = this.oidc.getHostUrl
+      ? await this.oidc.getHostUrl()
+      : (await this.grpcSdk.config.get('router'))?.hostUrl;
+    const hostError = issuerHostUrlError(hostUrl);
+    if (hostError) {
+      throw new ModuleError({ ...errors.OAUTH_ISSUER_HOST_INVALID, message: hostError });
+    }
+    const issuer = realmIssuer(hostUrl, slug);
+    await RealmSettings.getInstance().findByIdAndUpdate(stored._id, {
+      oauthServer: { ...current, issuer },
+    } as Indexable);
+    const revokedGrants = await revokeRealmGrants(teamId);
+    this.notifyRealmChange(teamId);
+    return { issuer, previousIssuer: current.issuer, revokedGrants };
   }
 
   async demoteRealm(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {

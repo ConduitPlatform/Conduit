@@ -20,6 +20,7 @@ import { OAuthClientsAdmin } from './oauthClients.js';
 import { OAuthConnectionsAdmin } from './oauthConnections.js';
 import { SigningKeysAdmin, SigningKeysAdminDeps } from './signingKeys.js';
 import { OidcSigningKeysAdmin } from './oidcSigningKeys.js';
+import { OidcIssuerAdmin } from './oidcIssuer.js';
 import { User } from '../models/index.js';
 import { Config } from '../config/index.js';
 import { errors } from '../errors.js';
@@ -28,7 +29,7 @@ export type AdminHandlersDeps = SigningKeysAdminDeps & {
   /** mints the OIDC keyset when missing (a realm just enabled its OAuth server) */
   ensureOidcSigningKeys?: () => Promise<void>;
   /** the router hostUrl, the base of every issuer */
-  getHostUrl?: () => Promise<string>;
+  getHostUrl?: () => Promise<string | undefined>;
 };
 
 export class AdminHandlers {
@@ -40,6 +41,7 @@ export class AdminHandlers {
   private readonly oauthConnectionsAdmin: OAuthConnectionsAdmin;
   private readonly signingKeysAdmin: SigningKeysAdmin;
   private readonly oidcSigningKeysAdmin: OidcSigningKeysAdmin;
+  private readonly oidcIssuerAdmin: OidcIssuerAdmin;
   private readonly routingManager: RoutingManager;
   private teamsUnavailableWarned = false;
 
@@ -59,6 +61,7 @@ export class AdminHandlers {
     this.oauthConnectionsAdmin = new OAuthConnectionsAdmin(this.grpcSdk, onRealmChange);
     this.signingKeysAdmin = new SigningKeysAdmin(deps);
     this.oidcSigningKeysAdmin = new OidcSigningKeysAdmin(deps);
+    this.oidcIssuerAdmin = new OidcIssuerAdmin(deps);
     this.routingManager = new RoutingManager(this.grpcSdk.admin, this.server);
     this.registerAdminRoutes();
   }
@@ -386,6 +389,7 @@ export class AdminHandlers {
 
     this.signingKeysAdmin.declareRoutes(this.routingManager);
     this.oidcSigningKeysAdmin.declareRoutes(this.routingManager);
+    this.oidcIssuerAdmin.declareRoutes(this.routingManager);
     this.oauthClientsAdmin.declareRoutes(this.routingManager, { realms: false });
     this.oauthConnectionsAdmin.declareRoutes(this.routingManager);
 

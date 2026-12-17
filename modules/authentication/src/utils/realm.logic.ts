@@ -396,8 +396,12 @@ export function isValidSlug(slug: unknown): slug is string {
   );
 }
 
-/** Normalizes and validates a slug, throwing REALM_SLUG_INVALID when it is malformed. */
-export function assertValidSlug(slug: unknown): string {
+/**
+ * Normalizes and validates a slug, throwing REALM_SLUG_INVALID when it is malformed.
+ * The OIDC endpoint names are only refused with `reserved` (realm create and slug change):
+ * realms that already hold such a slug keep resolving, exporting and importing.
+ */
+export function assertValidSlug(slug: unknown, opts?: { reserved?: boolean }): string {
   // a realm created with 'global' before it was reserved keeps the slug: admin reads and demote
   // address the team by id and never validate the slug, so they still work (no migration)
   const normalized = typeof slug === 'string' ? normalizeSlug(slug) : '';
@@ -413,7 +417,7 @@ export function assertValidSlug(slug: unknown): string {
       message: `Realm slug must match ${REALM_SLUG_PATTERN.source}`,
     });
   }
-  if (isReservedOidcSlug(normalized)) {
+  if (opts?.reserved && isReservedOidcSlug(normalized)) {
     throw new ModuleError({
       ...errors.REALM_SLUG_INVALID,
       message: `Realm slug "${normalized}" is reserved for OpenID Connect endpoints`,

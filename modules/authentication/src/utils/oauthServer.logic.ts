@@ -1,6 +1,3 @@
-import { ensureOidcSigning } from './oidcSigningKeys.logic.js';
-import { isSigningEmpty, type SigningConfig } from './signingKeys.logic.js';
-
 export const OAUTH_SERVER_SCOPES = [
   'openid',
   'profile',
@@ -113,6 +110,38 @@ export const RESERVED_OIDC_SLUGS: readonly string[] = [
 
 export function isReservedOidcSlug(slug: string): boolean {
   return RESERVED_OIDC_SLUGS.includes(slug);
+}
+
+/** Whether the router hostUrl points at this machine (the router's default is localhost). */
+export function isLoopbackHostUrl(hostUrl: unknown): boolean {
+  let host: string;
+  try {
+    host = new URL(canonicalHostUrl(hostUrl)).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '0.0.0.0' ||
+    host === '[::1]' ||
+    host === '[::]' ||
+    /^127(\.\d{1,3}){3}$/.test(host)
+  );
+}
+
+/**
+ * The issuer is frozen from the hostUrl: production must not freeze a loopback one
+ * (the router defaults to localhost). Development may.
+ */
+export function issuerHostUrlError(hostUrl: unknown): string | null {
+  if (canonicalHostUrl(hostUrl) === '') {
+    return 'The router hostUrl must be configured to enable the OAuth server';
+  }
+  if (process.env.NODE_ENV === 'production' && isLoopbackHostUrl(hostUrl)) {
+    return 'The router hostUrl must be a public URL (not localhost) to enable the OAuth server in production';
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -260,16 +289,26 @@ export function resolveRealmOAuthServer(params: {
   settings.issuer = base.issuer;
   const error = oauthServerEnableError(settings);
   if (error) return { settings, error };
+  if (settings.enabled && isReservedOidcSlug(params.slug)) {
+    return {
+      settings,
+      error: `The OAuth server cannot be enabled on a realm with the reserved slug "${params.slug}"`,
+    };
+  }
   if (settings.enabled && settings.issuer === '') {
-    if (canonicalHostUrl(params.hostUrl) === '' || params.slug === '') {
-      return {
-        settings,
-        error: 'The router hostUrl must be configured to enable the OAuth server',
-      };
-    }
+    const hostError =
+      params.slug === ''
+        ? 'The router hostUrl must be configured to enable the OAuth server'
+        : issuerHostUrlError(params.hostUrl);
+    if (hostError) return { settings, error: hostError };
     settings.issuer = realmIssuer(params.hostUrl, params.slug);
   }
   return { settings, error: null };
+}
+
+/** A write that switches a stored, enabled server off (its grants must be revoked). */
+export function oauthServerDisabledBy(stored: unknown, next: unknown): boolean {
+  return oauthServerSettingsOf(stored).enabled && !oauthServerSettingsOf(next).enabled;
 }
 
 /** Whether any realm-level or global setting wants the OIDC keyset to exist. */
@@ -292,7 +331,8 @@ export type OAuthConfigUpdateResult<T> =
 /**
  * Caller-path preparation of a global config update (setConfig). Drops the server-managed
  * `issuer` and `signing`, validates the update against the config it results in, freezes
- * the issuer on first enable and mints the OIDC keypair when enabled without one.
+ * the issuer on first enable. The OIDC keypair is minted by the locked reconciler once
+ * the config persists.
  */
 export function prepareOAuthServerConfigUpdate<T extends IncomingOAuthConfig>(
   current: { oauthServer?: unknown } | null | undefined,
@@ -308,17 +348,9 @@ export function prepareOAuthServerConfigUpdate<T extends IncomingOAuthConfig>(
   if (enableError) return { error: enableError };
   const next: Record<string, unknown> = { ...patch };
   if (merged.enabled && currentServer.issuer === '') {
-    if (canonicalHostUrl(hostUrl) === '') {
-      return {
-        error: 'The router hostUrl must be configured to enable the OAuth server',
-      };
-    }
+    const hostError = issuerHostUrlError(hostUrl);
+    if (hostError) return { error: hostError };
     next.issuer = globalIssuer(hostUrl);
-  }
-  const currentSigning = (current?.oauthServer as { signing?: Partial<SigningConfig> })
-    ?.signing;
-  if (merged.enabled && isSigningEmpty(currentSigning)) {
-    next.signing = ensureOidcSigning(currentSigning);
   }
   return { error: null, incoming: { ...incoming, oauthServer: next } };
 }

@@ -726,6 +726,13 @@ export const errors = {
     message: 'OAuth server is not enabled',
     description: 'The OAuth server is not enabled for this issuer',
   },
+  OAUTH_ISSUER_HOST_INVALID: {
+    conduitCode: 'OAUTH_ISSUER_HOST_INVALID',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'The router hostUrl cannot be used as an OAuth issuer',
+    description:
+      'The router hostUrl is missing or, in production, a localhost address (the message states which)',
+  },
   OAUTH_SERVER_NOT_APPLICABLE: {
     conduitCode: 'OAUTH_SERVER_NOT_APPLICABLE',
     grpcCode: status.FAILED_PRECONDITION,

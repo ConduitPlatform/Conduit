@@ -10,7 +10,9 @@ import {
   canonicalHostUrl,
   defaultOAuthServerSettings,
   globalIssuer,
+  isLoopbackHostUrl,
   isOauthServerSlugLocked,
+  oauthServerDisabledBy,
   loginUrlError,
   oauthServerSettingsOf,
   pickOAuthServerPatch,
@@ -24,7 +26,6 @@ import {
   exportRealmSettings,
   parseImportedRealm,
 } from './realmExport.logic.js';
-import { isSigningEmpty } from './signingKeys.logic.js';
 
 const HOST = 'https://api.example.com/';
 
@@ -113,7 +114,7 @@ describe('global config update', () => {
     assert.match(r.error ?? '', /loginUrl/);
   });
 
-  it('freezes the issuer and mints the RS256 keypair on first enable', () => {
+  it('freezes the issuer on first enable and leaves key minting to the reconciler', () => {
     const r = prepareOAuthServerConfigUpdate(
       { oauthServer: {} },
       { oauthServer: { enabled: true, loginUrl: 'https://l.io' } },
@@ -122,7 +123,7 @@ describe('global config update', () => {
     assert.equal(r.error, null);
     const next = r.incoming!.oauthServer as any;
     assert.equal(next.issuer, 'https://api.example.com/hook/authentication/oidc');
-    assert.equal(isSigningEmpty(next.signing), false);
+    assert.equal('signing' in next, false);
   });
 
   it('never changes the issuer or the keys afterwards, whatever the patch says', () => {
@@ -260,6 +261,7 @@ describe('realm oauthServer', () => {
   });
 
   it('reserves the OIDC endpoint names as slugs', () => {
+    assert.equal(assertValidSlug('token'), 'token');
     for (const slug of [
       'well-known',
       'jwks',
@@ -271,12 +273,83 @@ describe('realm oauthServer', () => {
       'global',
     ]) {
       assert.throws(
-        () => assertValidSlug(slug),
+        () => assertValidSlug(slug, { reserved: true }),
         e => getConduitCode(e) === 'REALM_SLUG_INVALID',
         slug,
       );
     }
-    assert.equal(assertValidSlug('acme'), 'acme');
+    assert.equal(assertValidSlug('acme', { reserved: true }), 'acme');
+    assert.throws(
+      () => assertValidSlug('global'),
+      e => getConduitCode(e) === 'REALM_SLUG_INVALID',
+    );
+  });
+
+  it('refuses to enable the server on a realm with a reserved slug', () => {
+    const r = resolveRealmOAuthServer({
+      stored: base.oauthServer,
+      patch: { enabled: true, loginUrl: 'https://l.io' },
+      slug: 'token',
+      hostUrl: HOST,
+    });
+    assert.match(r.error ?? '', /reserved slug/);
+    const off = resolveRealmOAuthServer({
+      stored: base.oauthServer,
+      patch: { consentMode: 'always' },
+      slug: 'token',
+      hostUrl: HOST,
+    });
+    assert.equal(off.error, null);
+  });
+});
+
+describe('loopback hostUrl', () => {
+  const previous = process.env.NODE_ENV;
+  const restore = () => {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  };
+
+  it('recognizes loopback urls', () => {
+    for (const url of [
+      'http://localhost:3000',
+      'http://127.0.0.1',
+      'http://[::1]:3000/',
+      'http://api.localhost',
+    ]) {
+      assert.equal(isLoopbackHostUrl(url), true, url);
+    }
+    assert.equal(isLoopbackHostUrl('https://api.example.com'), false);
+    assert.equal(isLoopbackHostUrl(''), false);
+  });
+
+  it('refuses a loopback hostUrl in production only, global and realm', () => {
+    const enable = { enabled: true, loginUrl: 'https://l.io' };
+    const run = () => ({
+      global: prepareOAuthServerConfigUpdate(
+        { oauthServer: {} },
+        { oauthServer: enable },
+        'http://localhost:3000',
+      ),
+      realm: resolveRealmOAuthServer({
+        stored: defaultOAuthServerSettings(),
+        patch: enable,
+        slug: 'acme',
+        hostUrl: 'http://localhost:3000',
+      }),
+    });
+    try {
+      process.env.NODE_ENV = 'production';
+      const prod = run();
+      assert.match(prod.global.error ?? '', /not localhost/);
+      assert.match(prod.realm.error ?? '', /not localhost/);
+      process.env.NODE_ENV = 'development';
+      const dev = run();
+      assert.equal(dev.global.error, null);
+      assert.equal(dev.realm.error, null);
+    } finally {
+      restore();
+    }
   });
 });
 
@@ -323,5 +396,36 @@ describe('realm export', () => {
       oauthServerContext: { slug: 'acme', hostUrl: 'https://new.example.com' },
     });
     assert.equal(kept.settings.oauthServer?.issuer, stored.oauthServer.issuer);
+  });
+});
+
+describe('realm import and oauthServer', () => {
+  const stored = {
+    ...defaultOAuthServerSettings(),
+    enabled: true,
+    issuer: 'https://api.example.com/hook/authentication/oidc/acme',
+    loginUrl: 'https://l.io',
+  };
+
+  it('keeps the stored oauthServer when the file omits it', () => {
+    const built = buildImportedSettings({
+      input: { active: true },
+      existingOAuthServer: stored,
+      oauthServerContext: { slug: 'acme', hostUrl: HOST },
+    });
+    assert.equal(built.settings.oauthServer?.enabled, true);
+    assert.equal(built.settings.oauthServer?.loginUrl, 'https://l.io');
+  });
+
+  it('an explicit oauthServer block still wins, and a disable is detected', () => {
+    const built = buildImportedSettings({
+      input: { oauthServer: { enabled: false } },
+      existingOAuthServer: stored,
+      oauthServerContext: { slug: 'acme', hostUrl: HOST },
+    });
+    assert.equal(built.settings.oauthServer?.enabled, false);
+    assert.equal(oauthServerDisabledBy(stored, built.settings.oauthServer), true);
+    assert.equal(oauthServerDisabledBy(stored, stored), false);
+    assert.equal(oauthServerDisabledBy(undefined, { enabled: false }), false);
   });
 });
