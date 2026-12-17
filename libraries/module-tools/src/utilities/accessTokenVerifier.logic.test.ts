@@ -155,6 +155,29 @@ describe('verifyAccessToken', () => {
       );
     }
   });
+  it('rejects at+jwt tokens, whatever the case of typ', () => {
+    for (const typ of ['at+jwt', 'AT+JWT']) {
+      const t = createSigner({
+        algorithm: 'EdDSA',
+        key: current.privateKey,
+        kid: 'k2',
+        header: { typ },
+      })({ sub: 'u1', sid: 's1', tv: 3, iss: 'conduit', exp: nowSec + 600 });
+      assert.equal(
+        reason(() => verifyAccessToken(t, state(), { now: NOW })),
+        'unsupported token type',
+      );
+    }
+  });
+  it('rejects a foreign or missing issuer', () => {
+    for (const iss of ['https://idp.example/oidc/acme', undefined]) {
+      const t = sign(current.privateKey, 'k2', { iss });
+      assert.equal(
+        reason(() => verifyAccessToken(t, state(), { now: NOW })),
+        'issuer mismatch',
+      );
+    }
+  });
   it('rejects version mismatch', () => {
     const t = sign(current.privateKey, 'k2', { tv: 2 });
     assert.equal(

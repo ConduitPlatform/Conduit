@@ -25,6 +25,10 @@ export type UnparsedRouterResponse =
       redirect?: string;
       setCookies: Cookies[];
       removeCookies: Cookies[];
+      /** HTTP status of the REST response. Ignored by GraphQL, MCP and sockets. */
+      statusCode?: number;
+      /** Extra REST response headers. `Set-Cookie` and hop-by-hop headers are dropped. */
+      headers?: Record<string, string>;
     }
   | Indexable
   | string;

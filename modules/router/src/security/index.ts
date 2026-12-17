@@ -6,6 +6,7 @@ import { ClientValidator } from './handlers/client-validation/index.js';
 import { NextFunction, Request, Response } from 'express';
 import ConduitDefaultRouter from '../Router.js';
 import cors from 'cors';
+import { isOidcPublicPath, OIDC_CORS_HEADERS } from './oidcCors.logic.js';
 import { CaptchaValidator } from './handlers/captcha-validation/index.js';
 
 export default class SecurityModule {
@@ -29,6 +30,14 @@ export default class SecurityModule {
     this.router.registerGlobalMiddleware(
       'corsMiddleware',
       (req: Request, res: Response, next: NextFunction) => {
+        if (isOidcPublicPath(req.path)) {
+          res.set(OIDC_CORS_HEADERS);
+          if (req.method === 'OPTIONS') {
+            res.status(204).end();
+            return;
+          }
+          return next();
+        }
         const config = ConfigController.getInstance().config;
         if (config.cors.enabled === false) return next();
         cors({
