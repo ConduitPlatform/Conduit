@@ -99,6 +99,7 @@ describe('jwt mode minting', () => {
       user: user(),
       clientId: 'web',
       config: config as any,
+      authMethod: 'pwd',
     })) as { accessToken: string; refreshToken: string };
     const header = JSON.parse(
       Buffer.from(result.accessToken.split('.')[0], 'base64url').toString(),
@@ -120,10 +121,14 @@ describe('jwt mode minting', () => {
       authorized: true,
       sudo: true,
       tv: 4,
+      atm: claims.iat,
+      amr: ['pwd'],
       iat: claims.iat,
       exp: claims.iat + ACCESS_MS / 1000,
       iss: 'conduit',
     });
+    assert.deepEqual(row.amr, ['pwd']);
+    assert.equal(new Date(row.authTime).getTime() / 1000, claims.atm);
   });
   it('registers the session with the refresh token lifetime', async () => {
     const config = setConfig();
@@ -204,6 +209,33 @@ describe('jwt mode minting', () => {
       login.refreshToken,
     );
     assert.equal(verify(again.accessToken).sid, row._id);
+  });
+  it('renew and sudo keep the login time and methods of the session', async () => {
+    const config = setConfig();
+    const login = (await provider.provideUserTokens({
+      user: user(),
+      clientId: 'web',
+      config: config as any,
+      auth: { authTime: 1_700_000_000, amr: ['pwd', 'otp', 'mfa'] },
+    })) as { accessToken: string; refreshToken: string };
+    const row = table('RefreshToken')[0] as unknown as RefreshToken;
+    assert.deepEqual(row.amr, ['pwd', 'otp', 'mfa']);
+    const renewed: any = await provider.provideRenewedAccessToken(
+      { user: user(), clientId: 'web', config: config as any },
+      row,
+      login.refreshToken,
+    );
+    const claims = verify(renewed.accessToken);
+    assert.equal(claims.atm, 1_700_000_000);
+    assert.deepEqual(claims.amr, ['pwd', 'otp', 'mfa']);
+    const sudo = await provider.provideSudoAccessToken({
+      user: user(),
+      clientId: 'web',
+      config: config as any,
+      sessionId: row._id,
+      auth: { authTime: claims.atm!, amr: claims.amr! },
+    });
+    assert.equal(verify(sudo.accessToken).atm, 1_700_000_000);
   });
   it('renew re-registers a lost registry entry, so strict revocation keeps working', async () => {
     const config = setConfig();

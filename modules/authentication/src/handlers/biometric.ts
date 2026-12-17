@@ -267,6 +267,7 @@ export class BiometricHandlers implements IAuthenticationStrategy {
       throw new ModuleError(errors.BIOMETRIC_SIGNATURE_INVALID);
     }
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'bio',
       user: key.user as User,
       clientId: tokenClientId,
       config,

@@ -50,6 +50,16 @@ const schema: ConduitModel = {
     type: TYPE.Date,
     required: true,
   },
+  // login time and methods of the session (OIDC auth_time / amr). Absent on older rows,
+  // which fall back to issuedAt.
+  authTime: {
+    type: TYPE.Date,
+    required: false,
+  },
+  amr: {
+    type: [TYPE.String],
+    default: [],
+  },
   extendable: {
     type: TYPE.Boolean,
     default: true,
@@ -101,6 +111,8 @@ export class RefreshToken extends ConduitActiveSchema<RefreshToken> {
   token?: string | null;
   /** absent on legacy rows not migrated yet */
   issuedAt?: Date;
+  authTime?: Date;
+  amr?: string[];
   extendable: boolean;
   maxExpiresOn?: Date;
   accessToken?: string | AccessToken;

@@ -529,6 +529,7 @@ export abstract class OAuth2<
       );
       return await TokenProvider.getInstance().provideUserTokens(
         {
+          authMethod: 'oauth',
           user,
           clientId,
           config,
@@ -566,6 +567,7 @@ export abstract class OAuth2<
     );
     const config = ConfigController.getInstance().config;
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'oauth',
       user,
       clientId: call.request.context.clientId,
       config,

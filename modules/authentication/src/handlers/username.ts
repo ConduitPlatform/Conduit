@@ -157,6 +157,7 @@ export class UsernameHandlers implements IAuthenticationStrategy {
       loginVerificationOverride(realmCtx, principal, config.local.verification.required),
     );
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'pwd',
       user: principal.user,
       clientId,
       config,

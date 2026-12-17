@@ -245,6 +245,7 @@ export class PhoneHandlers implements IAuthenticationStrategy {
       user = admitted.user;
     }
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'sms',
       user,
       clientId: existingToken.data.clientId,
       config,

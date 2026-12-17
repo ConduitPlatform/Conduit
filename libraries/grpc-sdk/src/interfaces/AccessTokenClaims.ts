@@ -12,6 +12,10 @@ export interface AccessTokenClaims {
   tv: number;
   teams?: { id: string; role: string }[];
   teamsTruncated?: boolean;
+  /** login time of the session (seconds), for OIDC auth_time */
+  atm?: number;
+  /** authentication methods of the login */
+  amr?: string[];
   iat: number;
   exp: number;
   iss: string;

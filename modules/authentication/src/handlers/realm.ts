@@ -8,6 +8,7 @@ import {
   TYPE,
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
+import { authFromClaims } from '../utils/sessionAuth.logic.js';
 import {
   ConduitBoolean,
   ConduitString,
@@ -290,6 +291,7 @@ export class RealmHandlers {
       clientId,
       config,
       realm: String(ctx.team._id),
+      auth: authFromClaims(jwtPayload) ?? undefined,
       ...enterRealmTokenFlags(jwtPayload),
     });
   }
@@ -493,6 +495,10 @@ export class RealmHandlers {
       clientId,
       config,
       realm: targetId,
+      auth:
+        source.flow === 'session'
+          ? (authFromClaims(source.jwtPayload) ?? undefined)
+          : undefined,
       ...flags,
     });
   }

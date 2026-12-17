@@ -8,6 +8,11 @@ import {
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
 import {
+  authFromClaims,
+  completeSecondFactor,
+  type SessionAuth,
+} from '../utils/sessionAuth.logic.js';
+import {
   ConduitString,
   ConfigController,
   RoutingManager,
@@ -292,6 +297,7 @@ export class TwoFa implements IAuthenticationStrategy {
       code,
       clientId,
       sessionRealmId(context),
+      authFromClaims(context.jwtPayload),
     );
   }
 
@@ -391,6 +397,7 @@ export class TwoFa implements IAuthenticationStrategy {
     code: string,
     clientId: string,
     realm: string | null = null,
+    priorAuth?: SessionAuth | null,
   ): Promise<{ userId?: string; accessToken?: string; refreshToken?: string }> {
     const twoFaMethod = normalizeTwoFaMethod(user.twoFaMethod);
     if (twoFaMethod === 'sms') {
@@ -424,9 +431,10 @@ export class TwoFa implements IAuthenticationStrategy {
         config,
         twoFaPass: true,
         realm,
+        auth: completeSecondFactor(priorAuth, 'sms', nowSeconds()),
       });
     } else if (user.twoFaMethod == 'authenticator') {
-      return this.verifyAuthenticatorCodeForLogin(clientId, user, code, realm);
+      return this.verifyAuthenticatorCodeForLogin(clientId, user, code, realm, priorAuth);
     } else {
       throw new ModuleError(errors.TWO_FA_METHOD_UNAVAILABLE);
     }
@@ -572,6 +580,11 @@ export class TwoFa implements IAuthenticationStrategy {
       config,
       twoFaPass: true,
       realm,
+      auth: completeSecondFactor(
+        authFromClaims(call.request.context.jwtPayload),
+        'otp',
+        nowSeconds(),
+      ),
     });
 
     result.message = `You have ${codeSet.codes.length} back up codes left`;
@@ -672,6 +685,7 @@ export class TwoFa implements IAuthenticationStrategy {
     user: User,
     code: string,
     realm: string | null = null,
+    priorAuth?: SessionAuth | null,
   ): Promise<{ userId?: string; accessToken?: string; refreshToken?: string }> {
     const secret = await TwoFactorSecret.getInstance().findOne(
       {
@@ -692,6 +706,7 @@ export class TwoFa implements IAuthenticationStrategy {
       config,
       twoFaPass: true,
       realm,
+      auth: completeSecondFactor(priorAuth, 'otp', nowSeconds()),
     });
   }
 
@@ -718,4 +733,8 @@ export class TwoFa implements IAuthenticationStrategy {
     }
     return codes;
   }
+}
+
+function nowSeconds() {
+  return Math.floor(Date.now() / 1000);
 }

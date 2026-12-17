@@ -50,6 +50,7 @@ import {
 import { isSyntheticSid } from './tokenClaims.logic.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import { pickUserExtensionData } from '../utils/userData.logic.js';
+import { authFromClaims } from '../utils/sessionAuth.logic.js';
 import getToken = AuthUtils.getToken;
 
 export class CommonHandlers implements IAuthenticationStrategy {
@@ -299,6 +300,7 @@ export class CommonHandlers implements IAuthenticationStrategy {
             config,
             realm: sessionRealmId(context),
             sessionId: context.sessionId ?? null,
+            auth: authFromClaims(context.jwtPayload),
           }),
       },
       { password, code },
