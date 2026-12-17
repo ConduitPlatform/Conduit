@@ -1,8 +1,16 @@
+import { jsonResponse } from './oauthError.logic.js';
 import { exportJWK, importSPKI } from 'jose';
 import { OIDC_SIGNING_ALG } from '../../utils/oidcSigningKeys.logic.js';
 import { previousKeyActive, type SigningConfig } from '../../utils/signingKeys.logic.js';
 
 export const OIDC_CACHE_CONTROL = 'public, max-age=300';
+
+// The router's own response cache (cacheControl on the route) would hide a rotated key or a
+// disabled issuer for as long as the max-age, so the policy goes out as a plain header and
+// is left to the relying parties and shared caches.
+export function cacheableJson(body: Record<string, unknown>) {
+  return jsonResponse(200, body, { 'Cache-Control': OIDC_CACHE_CONTROL });
+}
 
 export type DiscoveryInput = {
   issuer: string;

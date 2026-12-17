@@ -4,6 +4,8 @@ import { createPublicKey } from 'node:crypto';
 import {
   buildDiscoveryDocument,
   buildJwks,
+  cacheableJson,
+  OIDC_CACHE_CONTROL,
   publishedPublicKeys,
 } from './discovery.logic.js';
 import { ensureOidcSigning, rotateOidc } from '../../utils/oidcSigningKeys.logic.js';
@@ -111,5 +113,14 @@ describe('jwks', () => {
   it('is empty without a keyset', () => {
     assert.deepEqual(publishedPublicKeys(emptySigning(), 0), []);
     assert.deepEqual(publishedPublicKeys(null, 0), []);
+  });
+});
+
+describe('cacheableJson', () => {
+  it('leaves caching to the client through a header instead of the router response cache', () => {
+    const response = cacheableJson({ keys: [] });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['Cache-Control'], OIDC_CACHE_CONTROL);
+    assert.deepEqual(JSON.parse(response.result), { keys: [] });
   });
 });
