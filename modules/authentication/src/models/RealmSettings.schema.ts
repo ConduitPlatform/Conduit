@@ -62,6 +62,9 @@ const schema: ConduitModel = {
     metamask: { enabled: enabledFlag() },
     biometric: { enabled: enabledFlag() },
     oauth: oauthSchema,
+    // [{ connection: <OAuthConnection id>, accountLinking?: boolean }]; JSON because SQL
+    // flattens nested objects
+    connections: { type: TYPE.JSON, default: [] },
   },
   registration: {
     allowWithoutInvite: enabledFlag(),

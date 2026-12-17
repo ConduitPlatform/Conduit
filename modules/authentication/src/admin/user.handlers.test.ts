@@ -15,6 +15,7 @@ import { AuthUtils } from '../utils/index.js';
 import { TokenType } from '../constants/index.js';
 import {
   AccessToken,
+  ExternalIdentity,
   RealmMembership,
   RefreshToken,
   Team,
@@ -32,6 +33,7 @@ AccessToken.getInstance(database);
 RefreshToken.getInstance(database);
 Team.getInstance(database);
 RealmMembership.getInstance(database);
+ExternalIdentity.getInstance(database);
 TwoFactorSecret.getInstance(database);
 TwoFactorBackUpCodes.getInstance(database);
 

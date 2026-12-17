@@ -10,3 +10,5 @@ export * from './Client.model.js';
 export * from './RealmSettings.schema.js';
 export * from './RealmMembership.schema.js';
 export * from './OAuthClient.schema.js';
+export * from './OAuthConnection.schema.js';
+export * from './ExternalIdentity.schema.js';

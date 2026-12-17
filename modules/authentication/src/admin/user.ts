@@ -44,6 +44,7 @@ import {
   resolveRealmById,
   uniqueIdentifierQuery,
 } from '../utils/realm.js';
+import { deleteUserExternalIdentities } from '../handlers/connections/connectionStore.js';
 
 /** The identifier of a validated `{ email }` or `{ username }` query. */
 function identifierOf(query: Record<string, unknown>): IdentifierQuery {
@@ -416,6 +417,7 @@ export class UserAdmin {
         { transaction: db },
       );
       await deleteUserRealmMemberships(String(user._id), db);
+      await deleteUserExternalIdentities(String(user._id), db);
       return deleted;
     });
     // no session may outlive its user: revoke before anything else can fail
@@ -446,6 +448,7 @@ export class UserAdmin {
     await this.grpcSdk.database!.withOptionalTransaction(async db => {
       await User.getInstance().deleteMany({ _id: { $in: ids } }, { transaction: db });
       await deleteUserRealmMemberships(deletedIds, db);
+      await deleteUserExternalIdentities(deletedIds, db);
     });
     // no session may outlive its user: revoke before anything else can fail
     await TokenProvider.getInstance().deleteUserTokens({ user: { $in: deletedIds } });
