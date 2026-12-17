@@ -5,3 +5,4 @@ export * from './validateAppleClients.js';
 export * from './oauthMode.js';
 export * from './verifiedEmail.js';
 export * from './oauthStateBinding.js';
+export * from './registerOAuthUser.js';
