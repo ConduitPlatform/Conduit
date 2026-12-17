@@ -59,6 +59,7 @@ describe('buildRealmDiscovery', () => {
         biometric: false,
         oauth: ['google', 'linkedin'],
       },
+      connections: [],
       policies: { requireTwoFa: true, requireVerifiedEmail: false, guestsAllowed: false },
     });
     assert.equal(JSON.stringify(discovery).includes('shh'), false);

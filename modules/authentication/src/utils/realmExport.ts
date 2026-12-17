@@ -6,7 +6,7 @@ import { ConduitGrpcSdk, Indexable, parseErrorPayload } from '@conduitplatform/g
 import { ModuleError } from '@conduitplatform/module-tools';
 import { isOauthServerSlugLocked } from './oauthServer.logic.js';
 import { errors } from '../errors.js';
-import { RealmSettings, Team } from '../models/index.js';
+import { OAuthConnection, RealmSettings, Team } from '../models/index.js';
 import { assertTeamPromotable } from '../admin/realm.logic.js';
 import { promoteTeamToRealm } from '../admin/realm.js';
 import {
@@ -26,9 +26,11 @@ import {
   exportRealmSettings,
   exportTeamRealm,
   ImportedRealm,
+  importedConnectionSlugs,
   ImportTally,
   parseImportedRealm,
   realmsDisabledSkipMessage,
+  resolveImportedConnections,
   topLevelTeamQuery,
   TrustedHomeRealmsDecision,
 } from './realmExport.logic.js';
@@ -49,12 +51,17 @@ export async function buildTeamRealmExports(
     : [];
   const settingsByTeam = new Map(settings.map(item => [String(item.team), item]));
   const slugById = buildSlugById(teams);
+  const connectionSlugById = new Map(
+    (await OAuthConnection.getInstance().findMany({}, { select: '_id slug' })).map(
+      connection => [String(connection._id), connection.slug],
+    ),
+  );
   for (const team of teams) {
     const id = String(team._id);
     const entry: Indexable = { realm: exportTeamRealm(team) };
     const stored = settingsByTeam.get(id);
     if (team.realm?.enabled === true && stored) {
-      entry.realmSettings = exportRealmSettings(stored, slugById);
+      entry.realmSettings = exportRealmSettings(stored, slugById, connectionSlugById);
     }
     exports.set(id, entry);
   }
@@ -266,8 +273,18 @@ async function writeImportedRealm(
       ? normalizeIdList(stored.policies?.guests?.allowedHomeRealms)
       : null,
   });
+  const slugs = importedConnectionSlugs(parsed.input);
+  const connections = slugs.length
+    ? await OAuthConnection.getInstance().findMany(
+        { slug: { $in: slugs } },
+        { select: '_id slug' },
+      )
+    : [];
   const built = buildImportedSettings({
-    input: parsed.input,
+    input: resolveImportedConnections(
+      parsed.input,
+      new Map(connections.map(connection => [connection.slug, String(connection._id)])),
+    ),
     existingSecrets: stored?.oauthSecrets,
     existingOAuthServer: stored?.oauthServer,
     oauthServerContext: {

@@ -1,8 +1,10 @@
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import {
+  CONNECTION_STRATEGY_PREFIX,
   EffectiveAuthSettings,
   evaluateRealmAccess,
+  realmConnectionEntry,
   REALM_OAUTH_PROVIDERS,
   RealmPolicies,
   withHomeScope,
@@ -17,13 +19,21 @@ import { isGlobalOAuthAvailable } from './oauth2/utils/oauthSettings.logic.js';
 /**
  * Whether a strategy is enabled in the effective realm settings. Keys are the
  * strategy names ('local', 'username', 'magicLink', 'phone', 'metamask',
- * 'biometric') or `oauth.<provider>`.
+ * 'biometric'), `oauth.<provider>` or `connection:<id>` (the realm allows the connection).
  */
 export function isStrategyEnabled(
   effective: Pick<EffectiveAuthSettings, 'strategies'>,
   strategyKey: string,
 ): boolean {
   const strategies = effective.strategies as unknown as Record<string, any>;
+  if (strategyKey.startsWith(CONNECTION_STRATEGY_PREFIX)) {
+    return (
+      realmConnectionEntry(
+        strategies,
+        strategyKey.slice(CONNECTION_STRATEGY_PREFIX.length),
+      ) !== undefined
+    );
+  }
   if (strategyKey.startsWith('oauth.')) {
     return strategies.oauth?.[strategyKey.slice('oauth.'.length)]?.enabled === true;
   }
@@ -92,13 +102,16 @@ export function isHomeRealm(
  * Whether a strategy is enabled in the global module config. Keys are the strategy
  * names ('local', 'username', 'magicLink', 'phone', 'metamask', 'biometric') or
  * `oauth.<provider>`, which is available when the provider is enabled with complete
- * credentials (the rule the OAuth handlers use, see isGlobalOAuthAvailable).
+ * credentials (the rule the OAuth handlers use, see isGlobalOAuthAvailable), or
+ * `connection:<id>`, which is always available globally (the handler checks that it is enabled).
  * Unknown keys throw, so a typo cannot silently read as disabled.
  */
 export function isGlobalStrategyEnabled(
   config: Record<string, any> | null | undefined,
   strategyKey: string,
 ): boolean {
+  // connections are global: a connection that exists is available to global users
+  if (strategyKey.startsWith(CONNECTION_STRATEGY_PREFIX)) return true;
   if (strategyKey.startsWith('oauth.')) {
     const provider = strategyKey.slice('oauth.'.length);
     if (!(REALM_OAUTH_PROVIDERS as readonly string[]).includes(provider)) {

@@ -28,8 +28,42 @@ export type RealmDiscovery = {
     biometric: boolean;
     oauth: string[];
   };
+  /** enabled connections the realm allows, for login buttons */
+  connections: ConnectionButton[];
   policies: RealmPolicySummary & { guestsAllowed: boolean };
 };
+
+export type ConnectionButton = { slug: string; displayName: string; icon?: string };
+
+/**
+ * The login buttons of a realm: its allowed connections that exist and are enabled, in
+ * the order the realm lists them.
+ */
+export function connectionButtons(
+  allowed: ReadonlyArray<{ connection: string }>,
+  connections: ReadonlyArray<{
+    _id: unknown;
+    slug: string;
+    displayName: string;
+    icon?: string | null;
+    enabled?: boolean;
+  }>,
+): ConnectionButton[] {
+  const byId = new Map(
+    connections.map(connection => [String(connection._id), connection]),
+  );
+  return allowed.flatMap(({ connection }) => {
+    const found = byId.get(String(connection));
+    if (!found || found.enabled === false) return [];
+    return [
+      {
+        slug: found.slug,
+        displayName: found.displayName,
+        ...(found.icon ? { icon: found.icon } : {}),
+      },
+    ];
+  });
+}
 
 export type RealmRef = { _id: string; name: string; slug: string };
 
@@ -54,6 +88,7 @@ export function summarizePolicies(
 export function buildRealmDiscovery(
   team: { name: string; realm?: { enabled?: boolean; slug?: string } | null },
   effective: Pick<EffectiveAuthSettings, 'strategies' | 'policies'>,
+  connections: ConnectionButton[] = [],
 ): RealmDiscovery {
   const { strategies, policies } = effective;
   return {
@@ -70,6 +105,7 @@ export function buildRealmDiscovery(
         provider => strategies.oauth[provider]?.enabled === true,
       ),
     },
+    connections,
     policies: {
       ...summarizePolicies(policies),
       guestsAllowed: policies.guests.allowed,

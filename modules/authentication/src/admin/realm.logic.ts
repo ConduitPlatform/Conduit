@@ -401,6 +401,27 @@ function sanitizeStrategyToggle(key: (typeof STRATEGY_TOGGLES)[number], value: u
   return clean;
 }
 
+/** `strategies.connections`: `[{ connection: <id>, accountLinking?: boolean | null }]`. */
+function sanitizeConnections(value: unknown): Record_[] {
+  if (!Array.isArray(value)) fail('strategies.connections must be an array');
+  const seen = new Set<string>();
+  return value.map((raw, index) => {
+    const path = `strategies.connections[${index}]`;
+    const entry = readRecord(raw, path);
+    const connection = entry.connection;
+    if (typeof connection !== 'string' || !isRealmId(connection)) {
+      fail(`${path}.connection must be a connection id`);
+    }
+    if (seen.has(connection)) fail(`${path}.connection is listed twice`);
+    seen.add(connection);
+    const clean: Record_ = { connection };
+    if (entry.accountLinking !== undefined && entry.accountLinking !== null) {
+      clean.accountLinking = readBoolean(entry.accountLinking, `${path}.accountLinking`);
+    }
+    return clean;
+  });
+}
+
 function sanitizeStrategies(value: unknown): Record_ {
   const strategies = readRecord(value, 'strategies');
   const clean: Record_ = {};
@@ -409,6 +430,9 @@ function sanitizeStrategies(value: unknown): Record_ {
     clean[key] = sanitizeStrategyToggle(key, strategies[key]);
   }
   if (strategies.oauth !== undefined) clean.oauth = sanitizeOAuth(strategies.oauth);
+  if (strategies.connections !== undefined) {
+    clean.connections = sanitizeConnections(strategies.connections);
+  }
   return clean;
 }
 

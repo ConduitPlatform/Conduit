@@ -19,7 +19,7 @@ import {
 import { isNil } from 'lodash-es';
 import { AUTH_CREDENTIALS, OAUTH_CALLBACK, TokenType } from '../constants/index.js';
 import { errors } from '../errors.js';
-import { RealmMembership, Token, User } from '../models/index.js';
+import { OAuthConnection, RealmMembership, Token, User } from '../models/index.js';
 import { collectTeamSubtreeIds, requireAuthorization } from '../utils/teamRealm.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import {
@@ -39,6 +39,7 @@ import {
 } from '../utils/realm.js';
 import {
   buildRealmDiscovery,
+  connectionButtons,
   buildUserRealms,
   enterRealmTokenFlags,
   isLeaveRefused,
@@ -95,6 +96,13 @@ export class RealmHandlers {
           biometric: ConduitBoolean.Required,
           oauth: { type: [TYPE.String], required: true },
         },
+        connections: [
+          {
+            slug: ConduitString.Required,
+            displayName: ConduitString.Required,
+            icon: ConduitString.Optional,
+          },
+        ],
         policies: {
           requireTwoFa: ConduitBoolean.Required,
           requireVerifiedEmail: ConduitBoolean.Required,
@@ -249,7 +257,18 @@ export class RealmHandlers {
 
   async getRealm(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const ctx = await this.requireRealm(call.request.params.slug);
-    return buildRealmDiscovery(ctx.team, ctx.effective);
+    const allowed = ctx.effective.strategies.connections ?? [];
+    const connections = allowed.length
+      ? await OAuthConnection.getInstance().findMany({
+          _id: { $in: allowed.map(entry => entry.connection) },
+          enabled: true,
+        })
+      : [];
+    return buildRealmDiscovery(
+      ctx.team,
+      ctx.effective,
+      connectionButtons(allowed, connections),
+    );
   }
 
   async getUserRealms(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {

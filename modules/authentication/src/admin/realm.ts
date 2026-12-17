@@ -19,6 +19,10 @@ import {
 import escapeStringRegexp from 'escape-string-regexp';
 import { isNil } from 'lodash-es';
 import { REALM_UPDATE_EVENT } from '../constants/index.js';
+import {
+  assertConnectionsExist,
+  connectionIdsOf,
+} from '../handlers/connections/connectionStore.js';
 import { errors } from '../errors.js';
 import {
   OAuthClient,
@@ -668,6 +672,7 @@ export class RealmsAdmin {
       oauthServerContext: { slug, hostUrl: await this.hostUrl(params) },
     });
     await assertRealmTeamIds(settings.policies.guests.allowedHomeRealms, teamId);
+    await assertConnectionsExist(connectionIdsOf(settings.strategies));
     if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();
 
     const promoted = await promoteTeamToRealm(
@@ -709,6 +714,9 @@ export class RealmsAdmin {
     }
     if (params.policies?.guests?.allowedHomeRealms !== undefined) {
       await assertRealmTeamIds(settings.policies.guests.allowedHomeRealms, teamId);
+    }
+    if (params.strategies?.connections !== undefined) {
+      await assertConnectionsExist(connectionIdsOf(settings.strategies));
     }
 
     if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();

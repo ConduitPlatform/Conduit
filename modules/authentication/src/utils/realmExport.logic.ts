@@ -35,6 +35,7 @@ import {
   assertValidSlug,
   defaultRealmSettings,
   maskRealmSettings,
+  connectionEntriesOf,
   normalizeIdList,
   RealmOAuthSecrets,
 } from './realm.logic.js';
@@ -75,6 +76,7 @@ export function exportTeamRealm(team: Indexable): ExportedTeamRealm {
 export function exportRealmSettings(
   stored: Indexable,
   slugById: ReadonlyMap<string, string>,
+  connectionSlugById: ReadonlyMap<string, string> = new Map(),
 ): Indexable {
   const masked = maskRealmSettings({
     ...stored,
@@ -97,7 +99,11 @@ export function exportRealmSettings(
   );
   return {
     active: fields.active,
-    strategies: { ...fields.strategies, oauth },
+    strategies: {
+      ...fields.strategies,
+      oauth,
+      connections: exportConnections(fields.strategies.connections, connectionSlugById),
+    },
     registration: fields.registration,
     policies: {
       ...fields.policies,
@@ -106,6 +112,65 @@ export function exportRealmSettings(
     linking: fields.linking,
     // the issuer is not exported: it is frozen from the slug and hostUrl of the target
     oauthServer: omitIssuer(fields.oauthServer),
+  };
+}
+
+/**
+ * Connections are exported by slug (ids differ between environments); an id without a
+ * connection is dropped. Import maps the slugs back (see resolveImportedConnections).
+ */
+function exportConnections(
+  entries: unknown,
+  slugById: ReadonlyMap<string, string>,
+): Indexable[] {
+  return connectionEntriesOf(entries).flatMap(entry => {
+    const slug = slugById.get(entry.connection);
+    if (!slug) return [];
+    return [
+      {
+        connection: slug,
+        ...(typeof entry.accountLinking === 'boolean'
+          ? { accountLinking: entry.accountLinking }
+          : {}),
+      },
+    ];
+  });
+}
+
+/** The connection slugs an imported settings input names. */
+export function importedConnectionSlugs(input: Indexable): string[] {
+  const list = input.strategies?.connections;
+  if (list === undefined) return [];
+  if (!Array.isArray(list))
+    invalid('realmSettings.strategies.connections must be an array');
+  return list.map(entry => {
+    if (!isRecord(entry) || typeof entry.connection !== 'string') {
+      invalid('realmSettings.strategies.connections entries need a connection slug');
+    }
+    return entry.connection;
+  });
+}
+
+/** Replaces the connection slugs of an imported input by ids; an unknown slug fails. */
+export function resolveImportedConnections(
+  input: Indexable,
+  idBySlug: ReadonlyMap<string, string>,
+): Indexable {
+  const slugs = importedConnectionSlugs(input);
+  if (slugs.length === 0) return input;
+  const missing = slugs.filter(slug => !idBySlug.has(slug));
+  if (missing.length > 0) {
+    invalid(`connections not found: ${missing.join(', ')}`);
+  }
+  return {
+    ...input,
+    strategies: {
+      ...input.strategies,
+      connections: (input.strategies.connections as Indexable[]).map(entry => ({
+        ...entry,
+        connection: idBySlug.get(entry.connection)!,
+      })),
+    },
   };
 }
 

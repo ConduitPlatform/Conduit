@@ -95,6 +95,56 @@ export type RealmOAuthSecrets = Partial<
   Record<RealmOAuthProviderKey, { clientSecret?: string; privateKey?: string }>
 >;
 
+/** A connection a realm allows; presence in the list is the opt-in. */
+export type RealmConnectionEntry = {
+  /** OAuthConnection id */
+  connection: string;
+  /** overrides the connection's own account linking setting for this realm */
+  accountLinking?: boolean | null;
+};
+
+export const CONNECTION_STRATEGY_PREFIX = 'connection:';
+
+/** The strategy key of a connection (see isStrategyEnabled). */
+export function connectionStrategyKey(connectionId: string): string {
+  return `${CONNECTION_STRATEGY_PREFIX}${connectionId}`;
+}
+
+/**
+ * Normalizes the stored `strategies.connections` (JSON: a missing, null or malformed
+ * value reads as none; entries without a connection id are dropped, duplicates collapse).
+ */
+export function connectionEntriesOf(value: unknown): RealmConnectionEntry[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const entries: RealmConnectionEntry[] = [];
+  for (const raw of value) {
+    if (!isRecord(raw)) continue;
+    const id = raw.connection;
+    if (typeof id !== 'string' && typeof id !== 'number') continue;
+    const connection = String(id).trim();
+    if (connection === '' || seen.has(connection)) continue;
+    seen.add(connection);
+    entries.push({
+      connection,
+      ...(typeof raw.accountLinking === 'boolean'
+        ? { accountLinking: raw.accountLinking }
+        : {}),
+    });
+  }
+  return entries;
+}
+
+/** The realm's entry for a connection, or undefined when the realm does not allow it. */
+export function realmConnectionEntry(
+  strategies: { connections?: unknown } | null | undefined,
+  connectionId: string,
+): RealmConnectionEntry | undefined {
+  return connectionEntriesOf(strategies?.connections).find(
+    entry => entry.connection === String(connectionId),
+  );
+}
+
 export type RealmStrategies = {
   local: { enabled: boolean; verificationRequired?: boolean };
   username: { enabled: boolean };
@@ -103,6 +153,8 @@ export type RealmStrategies = {
   metamask: { enabled: boolean };
   biometric: { enabled: boolean };
   oauth: Partial<Record<RealmOAuthProviderKey, RealmOAuthStrategy>>;
+  /** Allowed OAuth connections (JSON; absent on realms created before connections). */
+  connections?: RealmConnectionEntry[];
 };
 
 /** Strategies as stored in RealmSettings: oauth entries carry no secrets. */
@@ -238,6 +290,7 @@ export type EffectiveAuthSettings = {
     metamask: { enabled: boolean };
     biometric: { enabled: boolean };
     oauth: Record<RealmOAuthProviderKey, EffectiveOAuthSettings>;
+    connections: RealmConnectionEntry[];
   };
   registration: { allowWithoutInvite: boolean };
   policies: Omit<RealmPolicies, 'session'> & {
@@ -759,6 +812,7 @@ export function defaultRealmSettings(): RealmSettingsData {
       metamask: { enabled: false },
       biometric: { enabled: false },
       oauth: {},
+      connections: [],
     },
     registration: { allowWithoutInvite: false },
     policies: {
@@ -873,6 +927,7 @@ export function toFullLeafStrategies(
     metamask: toggle('metamask'),
     biometric: toggle('biometric'),
     oauth,
+    connections: connectionEntriesOf(strategies.connections),
   };
 }
 
@@ -983,7 +1038,12 @@ export function maskRealmSettings<
   const local = isRecord(rawLocal) ? { local: omitNullKeys(rawLocal) } : {};
   return {
     ...rest,
-    strategies: { ...(strategies as any), ...local, oauth },
+    strategies: {
+      ...(strategies as any),
+      ...local,
+      oauth,
+      connections: connectionEntriesOf((strategies as any)?.connections),
+    },
   } as Omit<T, 'strategies' | 'oauthSecrets'> & { strategies: MaskedRealmStrategies };
 }
 
@@ -1198,6 +1258,7 @@ function effectiveStrategies(
     metamask: enabledOf(strategies.metamask),
     biometric: enabledOf(strategies.biometric),
     oauth,
+    connections: connectionEntriesOf(strategies.connections),
   };
 }
 
