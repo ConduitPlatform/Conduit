@@ -66,9 +66,32 @@ describe('isBlockedAddress', () => {
     assert.equal(isBlockedAddress('2002:7f00:1::'), true);
   });
 
+  it('blocks transition and special-purpose IPv6 ranges', () => {
+    for (const ip of [
+      '64:ff9b:1::1',
+      '64:ff9b:1:ffff::1',
+      '2001::1',
+      '2001:0:4136:e378:8000:63bf:3fff:fdd2',
+      '2001:2::1',
+      '2001:10::1',
+      '2001:db8::1',
+      '3fff::1',
+      '100::1',
+      '::ffff:0:7f00:1',
+      '::ffff:0:a00:1',
+      '5f00::1',
+      '4000::1',
+      'e000::1',
+    ]) {
+      assert.equal(isBlockedAddress(ip), true, ip);
+    }
+    assert.equal(isBlockedAddress('::ffff:0:808:808'), false);
+  });
+
   it('allows public IPv6', () => {
     assert.equal(isBlockedAddress('2606:4700:4700::1111'), false);
     assert.equal(isBlockedAddress('2001:4860:4860::8888'), false);
+    assert.equal(isBlockedAddress('2a00:1450:4001::1'), false);
   });
 
   it('blocks anything that is not an address', () => {
