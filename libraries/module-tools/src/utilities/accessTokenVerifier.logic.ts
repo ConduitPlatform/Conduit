@@ -40,7 +40,12 @@ const FAILURES = {
   expired: authErrors.TOKEN_EXPIRED,
   'version mismatch': authErrors.TOKEN_REVOKED,
   'client mismatch': authErrors.TOKEN_CLIENT_MISMATCH,
+  'unsupported token type': authErrors.TOKEN_INVALID,
+  'issuer mismatch': authErrors.TOKEN_INVALID,
 } as const;
+
+/** Issuer of Conduit's own access tokens. Tokens minted for third parties (OAuth/OIDC) never carry it. */
+export const ACCESS_TOKEN_ISSUER = 'conduit';
 
 export type AccessTokenFailure = keyof typeof FAILURES;
 
@@ -101,6 +106,9 @@ export function verifyAccessToken(
   try {
     const decoded = decode(token);
     if (decoded.header.alg !== 'EdDSA') fail('unsupported algorithm');
+    if (String(decoded.header.typ ?? '').toLowerCase() === 'at+jwt') {
+      fail('unsupported token type');
+    }
     kid = decoded.header.kid;
   } catch (e) {
     if (e instanceof GrpcError) throw e;
@@ -124,6 +132,7 @@ export function verifyAccessToken(
   ) {
     fail('malformed token');
   }
+  if (claims.iss !== ACCESS_TOKEN_ISSUER) fail('issuer mismatch');
   if (now / 1000 >= claims.exp + leeway) fail('expired');
   if (claims.tv !== state.tokenVersion) fail('version mismatch');
   if (options.clientId !== undefined && claims.cid !== options.clientId) {
