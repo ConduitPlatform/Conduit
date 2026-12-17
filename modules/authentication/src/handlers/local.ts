@@ -498,6 +498,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
     // a failure here must not leave the new anonymous user behind either
     return rollbackUserOnFailure(this.grpcSdk, anonymousUser, () =>
       TokenProvider.getInstance().provideUserTokens({
+        authMethod: 'pwd',
         user: anonymousUser,
         clientId: context.clientId,
         config,
@@ -552,6 +553,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
       loginVerificationOverride(realmCtx, principal, config.local.verification.required),
     );
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'pwd',
       user: principal.user,
       clientId,
       config,

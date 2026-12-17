@@ -28,6 +28,7 @@ import { Indexable } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { isRecord } from './common.logic.js';
+import { oauthServerSettingsOf } from './oauthServer.logic.js';
 import { buildRealmSettingsWrite, pickSettingsFields } from '../admin/realm.logic.js';
 import type { ImportResultEntry } from '@conduitplatform/module-tools';
 import {
@@ -103,7 +104,14 @@ export function exportRealmSettings(
       guests: { ...guests, allowedHomeRealmSlugs: slugs },
     },
     linking: fields.linking,
+    // the issuer is not exported: it is frozen from the slug and hostUrl of the target
+    oauthServer: omitIssuer(fields.oauthServer),
   };
+}
+
+function omitIssuer(settings: unknown): Indexable {
+  const { issuer: _issuer, ...rest } = (settings ?? {}) as Indexable;
+  return rest;
 }
 
 /** Realm team id -> slug for every enabled realm among the teams. */
@@ -216,6 +224,12 @@ function sanitizeImportedSettings(settings: Indexable): {
     if (!isRecord(settings.linking)) invalid('realmSettings.linking must be an object');
     input.linking = settings.linking;
   }
+  if (settings.oauthServer !== undefined) {
+    if (!isRecord(settings.oauthServer)) {
+      invalid('realmSettings.oauthServer must be an object');
+    }
+    input.oauthServer = omitIssuer(settings.oauthServer);
+  }
   if (settings.policies !== undefined) {
     const { policies, ...trusted } = sanitizeImportedPolicies(settings.policies);
     input.policies = policies;
@@ -253,9 +267,16 @@ export function parseImportedRealm(record: Indexable): ImportedRealm {
 export function buildImportedSettings(params: {
   input: Indexable;
   existingSecrets?: RealmOAuthSecrets | null;
+  /** the stored `oauthServer` of a realm that exists: its frozen issuer is kept */
+  existingOAuthServer?: unknown;
+  /** the slug and router hostUrl the issuer of a newly enabled server is frozen from */
+  oauthServerContext?: { slug: string; hostUrl: unknown };
 }) {
+  const base = defaultRealmSettings();
+  const existingIssuer = oauthServerSettingsOf(params.existingOAuthServer).issuer;
   const { settings, oauthSecrets } = buildRealmSettingsWrite({
-    base: defaultRealmSettings(),
+    base: { ...base, oauthServer: { ...base.oauthServer!, issuer: existingIssuer } },
+    oauthServerContext: params.oauthServerContext,
     baseSecrets: params.existingSecrets,
     input: params.input,
     // secrets are never imported: a provider with its own clientId arrives before its

@@ -15,6 +15,13 @@ import {
   refreshMaxExpiresOn,
 } from '../utils/refreshToken.logic.js';
 import { Cookie } from '../interfaces/index.js';
+import {
+  authClaims,
+  authFromRefreshRow,
+  initialSessionAuth,
+  type AuthMethod,
+  type SessionAuth,
+} from '../utils/sessionAuth.logic.js';
 import { buildAccessTokenClaims, isSyntheticSid } from './tokenClaims.logic.js';
 import { loadTeamClaims } from '../utils/teamClaims.js';
 import { deleteSessionTokens } from '../utils/sessionRevocation.js';
@@ -45,7 +52,16 @@ export interface TokenOptions {
    * global. A value that is not id-shaped is a programming error (INVALID_ARGUMENT).
    */
   realm?: string | null;
+  /** how the user authenticated, recorded as `amr` (omitted: no method recorded) */
+  authMethod?: AuthMethod;
+  /**
+   * The login time and methods when the caller already knows them (a completed second
+   * factor, a realm switch); wins over `authMethod`.
+   */
+  auth?: SessionAuth;
 }
+
+type IssuedClaims = { authorized: boolean; sudo: boolean; auth: SessionAuth | null };
 
 /** A freshly minted refresh token: the row plus the one-time plaintext. */
 export type IssuedRefreshToken = RefreshToken & { token: string };
@@ -352,19 +368,28 @@ export class TokenProvider {
     // the tokens should not be created during the refresh token flow
     // and the noSudo flag needs to be false or not set
     const sudo = authorized && !tokenOptions.isRefresh && !tokenOptions.noSudo;
+    const auth =
+      tokenOptions.auth ??
+      initialSessionAuth(tokenOptions.authMethod, Math.floor(Date.now() / 1000));
 
     if (isJwtAccessMode(tokenOptions.config)) {
-      return this.createJwtUserTokens(tokenOptions, { authorized, sudo });
+      return this.createJwtUserTokens(tokenOptions, { authorized, sudo, auth });
     }
 
     const { accessToken, realm } = await this.createAccessToken(tokenOptions, {
       authorized,
       sudo,
+      auth,
     });
 
     let refreshToken: IssuedRefreshToken | undefined;
     if (tokenOptions.config.refreshTokens.enabled && authorized) {
-      refreshToken = await this.createRefreshRow(tokenOptions, realm, accessToken._id);
+      refreshToken = await this.createRefreshRow(
+        tokenOptions,
+        realm,
+        auth,
+        accessToken._id,
+      );
       // session link: logging out through this access token ends the session
       await AccessToken.getInstance().findByIdAndUpdate(accessToken._id, {
         session: refreshToken._id,
@@ -384,6 +409,7 @@ export class TokenProvider {
   private async createRefreshRow(
     tokenOptions: TokenOptions,
     realm: string | undefined,
+    auth: SessionAuth | null,
     accessTokenId?: string,
   ): Promise<IssuedRefreshToken> {
     const policy = await resolveRefreshPolicyForRealm(realm, tokenOptions.config);
@@ -396,6 +422,7 @@ export class TokenProvider {
       tokenHash: hashRefreshToken(plaintext),
       ...(accessTokenId ? { accessToken: accessTokenId } : {}),
       issuedAt,
+      ...(auth ? { authTime: new Date(auth.authTime * 1000), amr: auth.amr } : {}),
       extendable: policy.extendable,
       maxExpiresOn: refreshMaxExpiresOn(issuedAt, policy.maxLifetime),
       expiresOn: initialRefreshExpiry(issuedAt, policy.expiryPeriod, policy.maxLifetime),
@@ -454,14 +481,18 @@ export class TokenProvider {
    */
   private async createJwtUserTokens(
     tokenOptions: TokenOptions,
-    claims: { authorized: boolean; sudo: boolean },
+    claims: IssuedClaims,
   ): Promise<[MintedAccessToken, IssuedRefreshToken?]> {
     const realmClaims = await this.resolveRealmClaims(tokenOptions);
     let refreshToken: IssuedRefreshToken | undefined;
     let sid: string;
     let ttlMs: number;
     if (tokenOptions.config.refreshTokens.enabled && claims.authorized) {
-      refreshToken = await this.createRefreshRow(tokenOptions, realmClaims.realm);
+      refreshToken = await this.createRefreshRow(
+        tokenOptions,
+        realmClaims.realm,
+        claims.auth,
+      );
       sid = String(refreshToken._id);
       ttlMs = new Date(refreshToken.expiresOn).getTime() - Date.now();
     } else {
@@ -522,7 +553,7 @@ export class TokenProvider {
   /** Signs an EdDSA access token carrying the claims of AccessTokenClaims. */
   private async signJwtAccessToken(
     tokenOptions: TokenOptions,
-    claims: { authorized: boolean; sudo: boolean },
+    claims: IssuedClaims,
     sid: string,
     realmClaims: RealmClaims,
   ): Promise<MintedAccessToken> {
@@ -559,6 +590,7 @@ export class TokenProvider {
       hasGuestMembership,
       authorized: claims.authorized,
       sudo: claims.sudo,
+      auth: claims.auth,
       tokenVersion: accessTokens.tokenVersion,
       teams,
       now,
@@ -576,7 +608,7 @@ export class TokenProvider {
    */
   private async createAccessToken(
     tokenOptions: TokenOptions,
-    claims: { authorized: boolean; sudo: boolean },
+    claims: IssuedClaims,
     session?: string,
   ): Promise<{ accessToken: AccessToken; realm?: string }> {
     const signTokenOptions: SignOptions = {
@@ -596,6 +628,7 @@ export class TokenProvider {
           sudo: claims.sudo,
           realm: realmSlug,
           home: homeSlug,
+          ...authClaims(claims.auth),
         },
         tokenOptions.config.accessTokens.jwtSecret,
         signTokenOptions,
@@ -616,7 +649,10 @@ export class TokenProvider {
    */
   async provideRenewedAccessToken(
     tokenOptions: Omit<TokenOptions, 'isRefresh' | 'twoFaPass'>,
-    refreshToken: Pick<RefreshToken, '_id' | 'accessToken' | 'expiresOn'>,
+    refreshToken: Pick<
+      RefreshToken,
+      '_id' | 'accessToken' | 'expiresOn' | 'issuedAt' | 'authTime' | 'amr'
+    >,
     presentedRefreshToken?: string,
   ) {
     const options: TokenOptions = { ...tokenOptions, isRefresh: true, twoFaPass: true };
@@ -625,11 +661,13 @@ export class TokenProvider {
       throw new ModuleError(authErrors.USER_BLOCKED);
     }
     let accessToken: MintedAccessToken;
+    // the session keeps the login time and methods it was created with
+    const auth = authFromRefreshRow(refreshToken);
     if (isJwtAccessMode(options.config)) {
       const realmClaims = await this.resolveRealmClaims(options);
       accessToken = await this.signJwtAccessToken(
         options,
-        { authorized: true, sudo: false },
+        { authorized: true, sudo: false, auth },
         String(refreshToken._id),
         realmClaims,
       );
@@ -651,7 +689,7 @@ export class TokenProvider {
       let sessionRealm: string | undefined;
       ({ accessToken, realm: sessionRealm } = await this.createAccessToken(
         options,
-        { authorized: true, sudo: false },
+        { authorized: true, sudo: false, auth },
         String(refreshToken._id),
       ));
       // heals a registry entry lost to a Redis flush or failover (same as jwt mode)
@@ -701,8 +739,10 @@ export class TokenProvider {
     realm?: string | null;
     /** session (refresh token id) of the presenting access token, if any */
     sessionId?: string | null;
+    /** login time and methods of the presenting session, kept on the sudo token */
+    auth?: SessionAuth | null;
   }): Promise<{ accessToken: string }> {
-    const { sessionId, ...rest } = options;
+    const { sessionId, auth, ...rest } = options;
     const tokenOptions: TokenOptions = {
       ...rest,
       twoFaPass: true,
@@ -717,7 +757,7 @@ export class TokenProvider {
       const sid = sessionId ? String(sessionId) : uuid();
       const accessToken = await this.signJwtAccessToken(
         tokenOptions,
-        { authorized: true, sudo: true },
+        { authorized: true, sudo: true, auth: auth ?? null },
         sid,
         realmClaims,
       );
@@ -743,7 +783,7 @@ export class TokenProvider {
     }
     const { accessToken } = await this.createAccessToken(
       tokenOptions,
-      { authorized: true, sudo: true },
+      { authorized: true, sudo: true, auth: auth ?? null },
       sessionId ? String(sessionId) : undefined,
     );
     return { accessToken: accessToken.token };

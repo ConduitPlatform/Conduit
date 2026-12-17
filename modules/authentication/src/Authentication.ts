@@ -88,6 +88,11 @@ import {
 } from './utils/jwtSecret.js';
 import { reconcileSharedAccessTokenJwtSecret } from './utils/jwtSecretReconciler.js';
 import { reconcileSharedSigningKeys } from './utils/signingReconciler.js';
+import { reconcileOidcSigningKeys } from './utils/oidcSigningReconciler.js';
+import {
+  oidcKeysRequired,
+  prepareOAuthServerConfigUpdate,
+} from './utils/oauthServer.logic.js';
 import { configureSessionServicesFromSdk } from './utils/sessionServices.js';
 import { deleteSessionTokens, purgeAllSessionTokens } from './utils/sessionRevocation.js';
 import { getUserHandler, resolveUserById } from './utils/userResolver.js';
@@ -207,6 +212,7 @@ export default class Authentication extends ManagedModule<Config> {
   private userRouter: AuthenticationRoutes;
   private database: DatabaseProvider;
   private refreshAppRoutesTimeout: NodeJS.Timeout | null = null;
+  private pendingAllowedScopes: string[] | undefined;
   private tokenCleanupInterval: ReturnType<typeof setInterval> | null = null;
   private monitorsActive = false;
   private realmBusSubscribed = false;
@@ -373,6 +379,9 @@ export default class Authentication extends ManagedModule<Config> {
 
   private notifyRealmsImported() {
     invalidateRealmCache();
+    this.ensureOidcSigningKeys(true).catch(err =>
+      ConduitGrpcSdk.Logger.error(err as Error),
+    );
     this.grpcSdk.bus?.publish(REALM_UPDATE_EVENT, JSON.stringify({ import: true }));
     if (ConfigController.getInstance().config?.active) this.refreshAppRoutes();
   }
@@ -409,10 +418,20 @@ export default class Authentication extends ManagedModule<Config> {
     const sessionUpdate = incoming
       ? prepareSessionConfigUpdate(currentConfig, incoming)
       : { error: null, incoming };
+    const oauthUpdate = incoming
+      ? prepareOAuthServerConfigUpdate(
+          currentConfig,
+          sessionUpdate.incoming ?? incoming,
+          incoming.oauthServer?.enabled === true
+            ? (await this.grpcSdk.config.get('router'))?.hostUrl
+            : undefined,
+        )
+      : { error: null, incoming };
     const configError =
       identityModeConfigError(incomingTeams?.realms?.identityMode) ??
       magicLinkExpiryError(incoming?.magic_link?.expiry_period) ??
       sessionUpdate.error ??
+      oauthUpdate.error ??
       totpIssuerConfigError(incoming?.twoFa);
     if (configError) {
       return callback(
@@ -421,9 +440,15 @@ export default class Authentication extends ManagedModule<Config> {
     }
     // server-managed fields (tokenVersion, signing) and the keypair minted on a switch to
     // jwt mode are applied to the update before it is merged
-    if (incoming && sessionUpdate.incoming !== incoming) {
-      call.request.newConfig = JSON.stringify(sessionUpdate.incoming);
+    const preparedIncoming = oauthUpdate.incoming ?? sessionUpdate.incoming;
+    if (incoming && preparedIncoming !== incoming) {
+      call.request.newConfig = JSON.stringify(preparedIncoming);
     }
+    // lodash merge combines arrays by index, a shorter list would not shrink: preConfig
+    // puts the update's list back
+    this.pendingAllowedScopes = Array.isArray(incoming?.oauthServer?.allowedScopes)
+      ? [...incoming.oauthServer.allowedScopes]
+      : undefined;
     const previousTeams = currentConfig?.teams;
     if (isIdentityModeRevertTransition(previousTeams, incomingTeams)) {
       try {
@@ -512,6 +537,10 @@ export default class Authentication extends ManagedModule<Config> {
     if (this.configInitialized) {
       ensureAccessTokenJwtSecret(config);
     }
+    if (this.pendingAllowedScopes) {
+      config.oauthServer.allowedScopes = this.pendingAllowedScopes;
+      this.pendingAllowedScopes = undefined;
+    }
     if (config.captcha?.hasOwnProperty('provider')) {
       delete (config as Config & { captcha: { provider?: string } }).captcha.provider;
     }
@@ -586,6 +615,7 @@ export default class Authentication extends ManagedModule<Config> {
     invalidateRealmCache();
     await this.ensureSharedAccessTokenJwtSecret(config);
     await this.ensureSharedSigningKeys(config);
+    await this.ensureOidcSigningKeys();
     // this module's own verifier (jwt mode middleware, validateAccessToken) follows the
     // applied config: other modules get it through the config bus
     AccessTokenVerifier.getInstance(this.grpcSdk).applyConfig(
@@ -628,6 +658,8 @@ export default class Authentication extends ManagedModule<Config> {
             if (!this.grpcSdk.state) throw new Error('State manager is not initialized');
             return this.grpcSdk.state.withLock(resource, ttl, fn);
           },
+          ensureOidcSigningKeys: () => this.ensureOidcSigningKeys(true),
+          getHostUrl: async () => (await this.grpcSdk.config.get('router'))?.hostUrl,
         },
       );
       this.refreshAppRoutes();
@@ -716,6 +748,44 @@ export default class Authentication extends ManagedModule<Config> {
         return this.grpcSdk.state.withLock(resource, ttl, fn);
       },
     });
+  }
+
+  /**
+   * The OIDC (RS256) keyset exists while the global server or any realm's server is
+   * enabled: same adopt / mint-under-lock / verify pattern as the access token keys.
+   * `runtime` is the path of a realm that was just enabled (always checks the persisted
+   * block and publishes a minted one).
+   */
+  private async ensureOidcSigningKeys(runtime = false) {
+    await reconcileOidcSigningKeys(
+      ConfigController.getInstance().config,
+      {
+        configInitialized: this.configInitialized,
+        keysRequired: async () =>
+          oidcKeysRequired(
+            ConfigController.getInstance().config.oauthServer,
+            await this.anyRealmOAuthServerEnabled(),
+          ),
+        readPersisted: () => this.readPersistedAuthenticationConfig(),
+        syncConfig: next => {
+          if (this.config) this.config.load(next);
+          ConfigController.getInstance().config = next;
+        },
+        persistOverride: next => this.persistConfigOverride(next),
+        withLock: (resource, ttl, fn) => {
+          if (!this.grpcSdk.state) throw new Error('State manager is not initialized');
+          return this.grpcSdk.state.withLock(resource, ttl, fn);
+        },
+        publish: json => this.grpcSdk.bus?.publish('authentication:config:update', json),
+      },
+      runtime,
+    );
+  }
+
+  private async anyRealmOAuthServerEnabled(): Promise<boolean> {
+    if (!realmsEnabled()) return false;
+    const query: Indexable = { 'oauthServer.enabled': true };
+    return (await models.RealmSettings.getInstance().countDocuments(query)) > 0;
   }
 
   /**

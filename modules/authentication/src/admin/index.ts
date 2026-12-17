@@ -17,9 +17,17 @@ import { UserAdmin } from './user.js';
 import { TeamsAdmin } from './team.js';
 import { RealmsAdmin } from './realm.js';
 import { SigningKeysAdmin, SigningKeysAdminDeps } from './signingKeys.js';
+import { OidcSigningKeysAdmin } from './oidcSigningKeys.js';
 import { User } from '../models/index.js';
 import { Config } from '../config/index.js';
 import { errors } from '../errors.js';
+
+export type AdminHandlersDeps = SigningKeysAdminDeps & {
+  /** mints the OIDC keyset when missing (a realm just enabled its OAuth server) */
+  ensureOidcSigningKeys?: () => Promise<void>;
+  /** the router hostUrl, the base of every issuer */
+  getHostUrl?: () => Promise<string>;
+};
 
 export class AdminHandlers {
   private readonly userAdmin: UserAdmin;
@@ -27,6 +35,7 @@ export class AdminHandlers {
   private readonly teamsAdmin: TeamsAdmin;
   private readonly realmsAdmin: RealmsAdmin;
   private readonly signingKeysAdmin: SigningKeysAdmin;
+  private readonly oidcSigningKeysAdmin: OidcSigningKeysAdmin;
   private readonly routingManager: RoutingManager;
   private teamsUnavailableWarned = false;
 
@@ -34,12 +43,16 @@ export class AdminHandlers {
     private readonly server: GrpcServer,
     private readonly grpcSdk: ConduitGrpcSdk,
     onRealmChange?: () => void,
-    signingKeysDeps?: SigningKeysAdminDeps,
+    deps?: AdminHandlersDeps,
   ) {
     this.userAdmin = new UserAdmin(this.grpcSdk);
     this.teamsAdmin = new TeamsAdmin(this.grpcSdk);
-    this.realmsAdmin = new RealmsAdmin(this.grpcSdk, onRealmChange);
-    this.signingKeysAdmin = new SigningKeysAdmin(signingKeysDeps);
+    this.realmsAdmin = new RealmsAdmin(this.grpcSdk, onRealmChange, {
+      ensureOidcSigningKeys: deps?.ensureOidcSigningKeys,
+      getHostUrl: deps?.getHostUrl,
+    });
+    this.signingKeysAdmin = new SigningKeysAdmin(deps);
+    this.oidcSigningKeysAdmin = new OidcSigningKeysAdmin(deps);
     this.routingManager = new RoutingManager(this.grpcSdk.admin, this.server);
     this.registerAdminRoutes();
   }
@@ -324,6 +337,7 @@ export class AdminHandlers {
     );
 
     this.signingKeysAdmin.declareRoutes(this.routingManager);
+    this.oidcSigningKeysAdmin.declareRoutes(this.routingManager);
 
     const config: Config = ConfigController.getInstance().config;
     const teamsActivated =

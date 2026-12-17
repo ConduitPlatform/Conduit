@@ -393,6 +393,7 @@ describe('buildRealmSettingsWrite', () => {
     assert.deepEqual(Object.keys(picked).sort(), [
       'active',
       'linking',
+      'oauthServer',
       'policies',
       'registration',
       'strategies',

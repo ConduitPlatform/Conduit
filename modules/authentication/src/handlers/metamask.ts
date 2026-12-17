@@ -233,6 +233,7 @@ export class MetamaskHandlers implements IAuthenticationStrategy {
 
     const config = ConfigController.getInstance().config;
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'wallet',
       user,
       clientId: context.clientId,
       config,

@@ -190,6 +190,7 @@ export class MagicLinkHandlers implements IAuthenticationStrategy {
         config.magic_link.redirect_uri.replace(/\/$/, '');
       return TokenProvider.getInstance().provideUserTokens(
         {
+          authMethod: 'link',
           user,
           clientId: data.clientId,
           config,
@@ -207,6 +208,7 @@ export class MagicLinkHandlers implements IAuthenticationStrategy {
     const config = ConfigController.getInstance().config;
     return this.redeemMagicToken(magicToken, (user, data, realmCtx) =>
       TokenProvider.getInstance().provideUserTokens({
+        authMethod: 'link',
         user,
         clientId: data.clientId,
         config,
