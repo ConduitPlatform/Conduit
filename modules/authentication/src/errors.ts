@@ -670,6 +670,33 @@ export const errors = {
     description: 'Rotating again requires the previous key to retire, or force',
   },
 
+  OIDC_SIGNING_KEYS_UNAVAILABLE: {
+    conduitCode: 'OIDC_SIGNING_KEYS_UNAVAILABLE',
+    grpcCode: status.UNAVAILABLE,
+    message: 'OIDC signing keys are not available',
+    description: 'The OAuth server signing keys are not ready; retry shortly',
+  },
+  OAUTH_SERVER_NOT_ENABLED: {
+    conduitCode: 'OAUTH_SERVER_NOT_ENABLED',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth server is not enabled',
+    description: 'The OAuth server is not enabled for this issuer',
+  },
+  OAUTH_SERVER_NOT_APPLICABLE: {
+    conduitCode: 'OAUTH_SERVER_NOT_APPLICABLE',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'OAuth server signing keys do not exist yet',
+    description:
+      'Enable the OAuth server (globally or on a realm) before rotating its keys',
+  },
+  REALM_SLUG_LOCKED: {
+    conduitCode: 'REALM_SLUG_LOCKED',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'The realm slug is part of its OAuth issuer and cannot be changed',
+    description:
+      'A realm whose OAuth server was enabled keeps its slug, because the issuer is frozen',
+  },
+
   // Teams
 
   // some client handlers used INVALID_ARGUMENT

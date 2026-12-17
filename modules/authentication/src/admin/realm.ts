@@ -231,6 +231,10 @@ export class RealmsAdmin {
     private readonly grpcSdk: ConduitGrpcSdk,
     /** runs on this replica after a realm write (the bus skips the publisher) */
     private readonly onRealmChange?: () => void,
+    private readonly oidc: {
+      ensureOidcSigningKeys?: () => Promise<void>;
+      getHostUrl?: () => Promise<string>;
+    } = {},
   ) {}
 
   declareRoutes(routingManager: RoutingManager) {
@@ -281,6 +285,7 @@ export class RealmsAdmin {
           policies: ConduitJson.Optional,
           registration: ConduitJson.Optional,
           linking: ConduitJson.Optional,
+          oauthServer: ConduitJson.Optional,
         },
         errors: [
           errors.REALMS_DISABLED,
@@ -320,11 +325,13 @@ export class RealmsAdmin {
           policies: ConduitJson.Optional,
           registration: ConduitJson.Optional,
           linking: ConduitJson.Optional,
+          oauthServer: ConduitJson.Optional,
         },
         errors: [
           errors.REALMS_DISABLED,
           errors.REALM_NOT_FOUND,
           errors.REALM_SLUG_CHANGE_REQUIRES_FORCE,
+          errors.REALM_SLUG_LOCKED,
           errors.REALM_SLUG_INVALID,
           errors.REALM_SETTINGS_INVALID,
           errors.REALM_SLUG_TAKEN,
@@ -499,6 +506,13 @@ export class RealmsAdmin {
     );
   }
 
+  /** The router hostUrl, read only when the write touches the OAuth server settings. */
+  private async hostUrl(params: Indexable): Promise<string | undefined> {
+    if (params.oauthServer === undefined) return undefined;
+    if (this.oidc.getHostUrl) return this.oidc.getHostUrl();
+    return (await this.grpcSdk.config.get('router'))?.hostUrl;
+  }
+
   private notifyRealmChange(teamId: string) {
     notifyRealmChange(this.grpcSdk, teamId, this.onRealmChange);
   }
@@ -645,8 +659,10 @@ export class RealmsAdmin {
     const { settings, oauthSecrets } = buildRealmSettingsWrite({
       base: defaultRealmSettings(),
       input: params,
+      oauthServerContext: { slug, hostUrl: await this.hostUrl(params) },
     });
     await assertRealmTeamIds(settings.policies.guests.allowedHomeRealms, teamId);
+    if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();
 
     const promoted = await promoteTeamToRealm(
       this.grpcSdk,
@@ -666,11 +682,20 @@ export class RealmsAdmin {
     if (!stored) throw new ModuleError(realmErrors.notFound);
 
     const currentSlug = team.realm?.slug;
-    const newSlug = resolveSlugChange(currentSlug, params.slug, params.force);
+    const newSlug = resolveSlugChange(
+      currentSlug,
+      params.slug,
+      params.force,
+      stored.oauthServer,
+    );
     const { settings, oauthSecrets } = buildRealmSettingsWrite({
       base: stored,
       baseSecrets: stored.oauthSecrets,
       input: params,
+      oauthServerContext: {
+        slug: newSlug ?? currentSlug ?? '',
+        hostUrl: await this.hostUrl(params),
+      },
     });
     if (newSlug) {
       assertValidSlug(newSlug);
@@ -679,6 +704,8 @@ export class RealmsAdmin {
     if (params.policies?.guests?.allowedHomeRealms !== undefined) {
       await assertRealmTeamIds(settings.policies.guests.allowedHomeRealms, teamId);
     }
+
+    if (settings.oauthServer?.enabled) await this.oidc.ensureOidcSigningKeys?.();
 
     try {
       if (newSlug) {
@@ -693,6 +720,7 @@ export class RealmsAdmin {
         registration: settings.registration,
         policies: settings.policies,
         linking: settings.linking,
+        oauthServer: settings.oauthServer,
         oauthSecrets,
       } as Indexable);
     } catch (e) {

@@ -2,6 +2,13 @@ import { Indexable } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { isRecord } from './common.logic.js';
+import {
+  defaultOAuthServerSettings,
+  isReservedOidcSlug,
+  oauthServerSettingsOf,
+  type OAuthServerPatch,
+  type OAuthServerSettings,
+} from './oauthServer.logic.js';
 
 /*
  * Pure realm logic (no database or grpc access) so it can be unit tested like
@@ -152,6 +159,7 @@ export type RealmSettingsData = {
   registration: { allowWithoutInvite: boolean };
   policies: RealmPolicies;
   linking: RealmLinking;
+  oauthServer?: OAuthServerSettings;
 };
 
 /** Settings as stored: secrets live in `oauthSecrets` (select: false), not in oauth. */
@@ -192,6 +200,7 @@ export type RealmSettingsInput = {
   registration?: Partial<RealmSettingsData['registration']>;
   policies?: PartialRealmPolicies;
   linking?: Partial<RealmLinking>;
+  oauthServer?: OAuthServerPatch;
 };
 
 /** The part of a write body that goes into RealmSettings (no secrets, no read flags). */
@@ -203,6 +212,7 @@ export type RealmSettingsPatch = {
   registration?: Partial<RealmSettingsData['registration']>;
   policies?: PartialRealmPolicies;
   linking?: Partial<RealmLinking>;
+  oauthServer?: OAuthServerPatch;
 };
 
 /** Global module config, as read from ConfigController (loosely typed on purpose). */
@@ -234,6 +244,7 @@ export type EffectiveAuthSettings = {
     session: { refreshTokens: EffectiveRefreshPolicy };
   };
   linking: RealmLinking;
+  oauthServer: OAuthServerSettings;
 };
 
 export type RealmAssurance = {
@@ -347,6 +358,12 @@ export function assertValidSlug(slug: unknown): string {
     throw new ModuleError({
       ...errors.REALM_SLUG_INVALID,
       message: `Realm slug must match ${REALM_SLUG_PATTERN.source}`,
+    });
+  }
+  if (isReservedOidcSlug(normalized)) {
+    throw new ModuleError({
+      ...errors.REALM_SLUG_INVALID,
+      message: `Realm slug "${normalized}" is reserved for OpenID Connect endpoints`,
     });
   }
   return normalized;
@@ -752,6 +769,7 @@ export function defaultRealmSettings(): RealmSettingsData {
       session: { refreshTokens: nullRefreshPolicy() },
     },
     linking: { inbound: false, outbound: true },
+    oauthServer: defaultOAuthServerSettings(),
   };
 }
 
@@ -987,6 +1005,7 @@ export function splitRealmSettingsInput(input: RealmSettingsInput | null | undef
   if (input.active !== undefined) settings.active = input.active;
   if (input.registration !== undefined) settings.registration = { ...input.registration };
   if (input.linking !== undefined) settings.linking = { ...input.linking };
+  if (input.oauthServer !== undefined) settings.oauthServer = { ...input.oauthServer };
   if (input.policies !== undefined) {
     settings.policies = {
       ...input.policies,
@@ -1140,6 +1159,7 @@ export function withRealmFieldDefaults(settings: Indexable): Indexable {
   return {
     ...settings,
     linking: linkingFlagsOf(settings.linking),
+    oauthServer: oauthServerSettingsOf(settings.oauthServer),
     policies: {
       ...policies,
       guests: { ...policies.guests, directSignIn: directSignInOf(policies.guests) },
@@ -1227,6 +1247,7 @@ export function buildEffectiveSettings(
     },
     policies: effectivePolicies(policies, defaults.policies, globalConfig),
     linking: linkingFlagsOf(realmSettings.linking),
+    oauthServer: oauthServerSettingsOf(realmSettings.oauthServer),
   };
 }
 

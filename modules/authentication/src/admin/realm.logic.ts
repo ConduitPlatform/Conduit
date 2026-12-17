@@ -21,6 +21,12 @@ import {
   StoredRealmSettingsData,
   withRealmFieldDefaults,
 } from '../utils/realm.logic.js';
+import {
+  isOauthServerSlugLocked,
+  oauthServerSettingsOf,
+  pickOAuthServerPatch,
+  resolveRealmOAuthServer,
+} from '../utils/oauthServer.logic.js';
 
 /*
  * Pure rules of the realm admin routes (no database or grpc access). IO lives in
@@ -171,6 +177,7 @@ export function resolveSlugChange(
   currentSlug: string | undefined | null,
   requestedSlug: unknown,
   force: unknown,
+  storedOAuthServer?: unknown,
 ): string | undefined {
   if (requestedSlug === undefined || requestedSlug === null) return undefined;
   if (typeof requestedSlug !== 'string') {
@@ -181,6 +188,10 @@ export function resolveSlugChange(
   }
   const normalized = normalizeSlug(requestedSlug);
   if (normalized === (currentSlug ?? '')) return undefined;
+  // the slug is part of the frozen OAuth issuer: not even force changes it
+  if (isOauthServerSlugLocked(storedOAuthServer)) {
+    throw new ModuleError(errors.REALM_SLUG_LOCKED);
+  }
   if (force !== true) {
     throw new ModuleError(errors.REALM_SLUG_CHANGE_REQUIRES_FORCE);
   }
@@ -425,6 +436,11 @@ export function sanitizeRealmInput(body: unknown): RealmSettingsInput {
   if (input.strategies !== undefined) {
     result.strategies = sanitizeStrategies(input.strategies);
   }
+  if (input.oauthServer !== undefined) {
+    const picked = pickOAuthServerPatch(input.oauthServer, { realm: true });
+    if (picked.error !== null) fail(picked.error);
+    result.oauthServer = picked.patch;
+  }
   return result as RealmSettingsInput;
 }
 
@@ -478,6 +494,7 @@ export function pickSettingsFields(stored: Indexable): RealmSettingsFields {
       session: { refreshTokens: refreshPolicyOf(policies.session?.refreshTokens) },
     },
     linking: linkingFlagsOf(stored.linking),
+    oauthServer: oauthServerSettingsOf(stored.oauthServer),
   };
 }
 
@@ -552,6 +569,8 @@ export function buildRealmSettingsWrite(params: {
    * provider fails closed at request time) until the secret is set.
    */
   allowIncompleteCredentials?: boolean;
+  /** the realm slug and router hostUrl, to freeze the OAuth issuer on first enable */
+  oauthServerContext?: { slug: string; hostUrl: unknown };
 }): { settings: RealmSettingsFields; oauthSecrets: RealmOAuthSecrets } {
   const { settings: patch, oauthSecrets: secretsUpdate } = splitRealmSettingsInput(
     sanitizeRealmInput(params.input),
@@ -559,6 +578,14 @@ export function buildRealmSettingsWrite(params: {
   const settings = deepMergeClearing(pickSettingsFields(params.base), patch);
   settings.strategies.oauth = settings.strategies.oauth ?? {};
   assertRefreshPolicyConsistent(settings.policies);
+  const resolved = resolveRealmOAuthServer({
+    stored: settings.oauthServer,
+    patch: patch.oauthServer,
+    slug: params.oauthServerContext?.slug ?? '',
+    hostUrl: params.oauthServerContext?.hostUrl,
+  });
+  if (resolved.error) fail(resolved.error);
+  settings.oauthServer = resolved.settings;
   // a provider entry that was never switched on stays off (the toggle is explicit)
   for (const entry of Object.values(settings.strategies.oauth) as Indexable[]) {
     if (entry && typeof entry === 'object' && entry.enabled === undefined) {

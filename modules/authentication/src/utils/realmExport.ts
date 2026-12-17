@@ -4,6 +4,7 @@
  */
 import { ConduitGrpcSdk, Indexable, parseErrorPayload } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
+import { isOauthServerSlugLocked } from './oauthServer.logic.js';
 import { errors } from '../errors.js';
 import { RealmSettings, Team } from '../models/index.js';
 import { assertTeamPromotable } from '../admin/realm.logic.js';
@@ -116,6 +117,9 @@ async function updateExistingRealm(
 ): Promise<void> {
   const teamId = String(team._id);
   await assertNoNestedRealm(teamId, undefined, { promote: true });
+  if (isOauthServerSlugLocked(stored?.oauthServer) && team.realm?.slug !== slug) {
+    throw new ModuleError(errors.REALM_SLUG_LOCKED);
+  }
   await assertSlugAvailable(slug, teamId);
 
   const previousRealm = team.realm;
@@ -125,6 +129,7 @@ async function updateExistingRealm(
         strategies: stored.strategies,
         registration: stored.registration,
         policies: stored.policies,
+        oauthServer: stored.oauthServer,
         oauthSecrets: stored.oauthSecrets ?? {},
       }
     : null;
@@ -264,6 +269,11 @@ async function writeImportedRealm(
   const built = buildImportedSettings({
     input: parsed.input,
     existingSecrets: stored?.oauthSecrets,
+    existingOAuthServer: stored?.oauthServer,
+    oauthServerContext: {
+      slug: parsed.slug,
+      hostUrl: (await grpcSdk.config.get('router'))?.hostUrl,
+    },
   });
   const settings = applyTrustedHomeRealms(built.settings, decision);
 
