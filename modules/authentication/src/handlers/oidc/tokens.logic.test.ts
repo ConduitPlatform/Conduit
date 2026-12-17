@@ -10,6 +10,7 @@ import {
   classifyRefreshToken,
   narrowScopes,
   randomSecret,
+  refreshScopePolicy,
   REFRESH_GRACE_MS,
   sha256Hex,
 } from './tokens.logic.js';
@@ -182,5 +183,47 @@ describe('refresh token classification', () => {
       ),
       'dead',
     );
+  });
+});
+
+describe('refreshScopePolicy', () => {
+  const base = {
+    grantScopes: ['openid', 'email', 'offline_access'],
+    clientAllowed: ['openid', 'email', 'offline_access'],
+    serverAllowed: ['openid', 'email', 'offline_access'],
+    offlineAccess: true,
+  };
+
+  it('keeps what both sides still allow', () => {
+    assert.deepEqual(
+      refreshScopePolicy({ ...base, serverAllowed: ['openid', 'offline_access'] }),
+      { ok: true, scopes: ['openid', 'offline_access'] },
+    );
+  });
+
+  it('fails when offline access is no longer allowed anywhere', () => {
+    assert.deepEqual(refreshScopePolicy({ ...base, offlineAccess: false }), {
+      ok: false,
+    });
+    assert.deepEqual(refreshScopePolicy({ ...base, clientAllowed: ['openid'] }), {
+      ok: false,
+    });
+    assert.deepEqual(refreshScopePolicy({ ...base, serverAllowed: ['openid'] }), {
+      ok: false,
+    });
+  });
+});
+
+describe('buildIdTokenClaims amr', () => {
+  it('emits RFC 8176 values', () => {
+    const claims = buildIdTokenClaims({
+      clientId: 'c',
+      scope: ['openid'],
+      user: {},
+      membership: null,
+      authTime: 1,
+      amr: ['pwd', 'bio'],
+    });
+    assert.deepEqual(claims.amr, ['pwd', 'user']);
   });
 });

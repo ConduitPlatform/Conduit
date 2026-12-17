@@ -4,20 +4,31 @@ import {
   OAuthAuthorizationRequest,
   OAuthConsent,
   OAuthGrant,
+  OAuthRefreshTokenHistory,
 } from '../../models/index.js';
 import { mergeScopes } from './consent.logic.js';
 
 const CLEANUP_INTERVAL_MS = 60_000;
 let lastCleanup = 0;
 
-/** Drops expired requests and codes; at most once a minute per process, never throws. */
+const USED_CODE_RETENTION_MS = 24 * 3600_000;
+
+/**
+ * Drops expired requests, unused expired codes, used codes after a retention period (so late
+ * replays still find them and revoke), and the history of expired grants. At most once a
+ * minute per process, never throws.
+ */
 export async function cleanupExpired(now = Date.now()): Promise<void> {
   if (now - lastCleanup < CLEANUP_INTERVAL_MS) return;
   lastCleanup = now;
   const expired = { expiresAt: { $lt: new Date(now) } };
   await Promise.all([
     OAuthAuthorizationRequest.getInstance().deleteMany(expired),
-    OAuthAuthorizationCode.getInstance().deleteMany(expired),
+    OAuthAuthorizationCode.getInstance().deleteMany({ ...expired, usedAt: null }),
+    OAuthAuthorizationCode.getInstance().deleteMany({
+      usedAt: { $lt: new Date(now - USED_CODE_RETENTION_MS) },
+    }),
+    OAuthRefreshTokenHistory.getInstance().deleteMany(expired),
   ]).catch(() => undefined);
 }
 
@@ -94,21 +105,35 @@ export async function createAuthorizationCode(
   return OAuthAuthorizationCode.getInstance().create(fields);
 }
 
-export type CodeRedemption =
+export function findAuthorizationCode(codeHash: string) {
+  return OAuthAuthorizationCode.getInstance().findOne(
+    { codeHash },
+    { readPreference: 'primary' },
+  );
+}
+
+export type CodeClaim =
   | { status: 'claimed'; code: OAuthAuthorizationCode }
   | { status: 'reused'; code: OAuthAuthorizationCode }
-  | { status: 'unknown' };
+  | { status: 'expired' };
 
-/** Single-use redemption of a code by its hash. */
-export async function redeemAuthorizationCode(
+/**
+ * Single-use claim of a code that already passed validation. A code that was claimed
+ * before is marked as reused.
+ */
+export async function claimAuthorizationCode(
   codeHash: string,
   now = new Date(),
-): Promise<CodeRedemption> {
+): Promise<CodeClaim> {
   const model = OAuthAuthorizationCode.getInstance();
-  const claimed = await claimOne(model, { codeHash, usedAt: null }, { usedAt: now });
+  const claimed = await claimOne(
+    model,
+    { codeHash, usedAt: null, expiresAt: { $gt: now } },
+    { usedAt: now },
+  );
   if (claimed) return { status: 'claimed', code: claimed as OAuthAuthorizationCode };
-  const existing = await model.findOne({ codeHash }, { readPreference: 'primary' });
-  if (!existing) return { status: 'unknown' };
+  const existing = await findAuthorizationCode(codeHash);
+  if (!existing || !existing.usedAt) return { status: 'expired' };
   await model.updateOne({ _id: existing._id }, { reusedAt: now }).catch(() => undefined);
   return { status: 'reused', code: existing };
 }

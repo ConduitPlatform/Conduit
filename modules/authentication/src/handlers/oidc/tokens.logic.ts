@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { toRfc8176Amr } from '../../utils/sessionAuth.logic.js';
 import { OAuthProtocolError } from './oauthError.logic.js';
 
 export const REFRESH_GRACE_MS = 10_000;
@@ -70,10 +71,11 @@ export function buildIdTokenClaims(params: {
   nonce?: string | null;
   accessToken?: string;
 }): Record<string, unknown> {
+  const amr = toRfc8176Amr(params.amr);
   return {
     ...buildUserClaims(params.user, params.scope, params.membership),
     auth_time: params.authTime,
-    ...(params.amr && params.amr.length > 0 ? { amr: [...params.amr] } : {}),
+    ...(amr.length > 0 ? { amr } : {}),
     azp: params.clientId,
     ...(params.nonce ? { nonce: params.nonce } : {}),
     ...(params.accessToken ? { at_hash: atHash(params.accessToken) } : {}),
@@ -114,6 +116,24 @@ export function narrowScopes(granted: readonly string[], requested: unknown): st
   return scope;
 }
 
+/**
+ * What a refresh may still carry given the current policy: the grant's scopes narrowed to
+ * what the client and the server allow now. Offline access that was switched off (server
+ * or client) ends the grant.
+ */
+export function refreshScopePolicy(params: {
+  grantScopes: readonly string[];
+  clientAllowed: readonly string[];
+  serverAllowed: readonly string[];
+  offlineAccess: boolean;
+}): { ok: true; scopes: string[] } | { ok: false } {
+  const scopes = params.grantScopes.filter(
+    s => params.clientAllowed.includes(s) && params.serverAllowed.includes(s),
+  );
+  if (!params.offlineAccess || !scopes.includes('offline_access')) return { ok: false };
+  return { ok: true, scopes };
+}
+
 export type RefreshableGrant = {
   revokedAt?: Date | string | null;
   absoluteExpiresAt: Date | string;
@@ -125,7 +145,7 @@ export type RefreshableGrant = {
 export type RefreshClassification =
   /** the live token: rotate */
   | 'current'
-  /** the token rotated moments ago, presented again (a concurrent refresh): rotate again */
+  /** the token rotated moments ago, presented again (a concurrent refresh): no new refresh token */
   | 'grace'
   /** a rotated token presented after the grace window: the family is compromised */
   | 'reuse'

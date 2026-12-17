@@ -3,6 +3,7 @@ import {
   OAuthAuthorizationCode,
   OAuthClient,
   OAuthGrant,
+  OAuthRefreshTokenHistory,
   User,
 } from '../../models/index.js';
 import { authenticateClient, parseClientCredentials } from './clientAuth.logic.js';
@@ -14,7 +15,7 @@ import {
   protocolErrorResponse,
 } from './oauthError.logic.js';
 import { verifyPkce } from './pkce.logic.js';
-import { claimOne, redeemAuthorizationCode } from './store.js';
+import { claimAuthorizationCode, claimOne, findAuthorizationCode } from './store.js';
 import {
   buildAccessTokenClaims,
   buildIdTokenClaims,
@@ -22,6 +23,7 @@ import {
   classifyRefreshToken,
   narrowScopes,
   randomSecret,
+  refreshScopePolicy,
   sha256Hex,
 } from './tokens.logic.js';
 
@@ -152,28 +154,34 @@ export class OidcTokenHandlers {
     if (typeof verifier !== 'string' || verifier === '') {
       throw new OAuthProtocolError('invalid_request', 'code_verifier is required');
     }
-    const redeemed = await redeemAuthorizationCode(sha256Hex(code));
-    if (redeemed.status === 'unknown') throw invalidGrant('Unknown authorization code');
-    const stored = redeemed.code;
-    if (redeemed.status === 'reused') {
+    const codeHash = sha256Hex(code);
+    const found = await findAuthorizationCode(codeHash);
+    if (!found) throw invalidGrant('Unknown authorization code');
+    // everything the client controls is checked before the code is burned, so a wrong
+    // attempt cannot be used to invalidate a code the legitimate client still holds
+    if (
+      found.clientId !== client.clientId ||
+      found.issuer !== ctx.issuer ||
+      (found.realm ? String(found.realm) : null) !== issuerRealmId(ctx)
+    ) {
+      throw invalidGrant('The authorization code is invalid or expired');
+    }
+    if (found.redirectUri !== redirectUri)
+      throw invalidGrant('redirect_uri does not match');
+    if (!verifyPkce(verifier, found.codeChallenge))
+      throw invalidGrant('PKCE verification failed');
+    const claim = await claimAuthorizationCode(codeHash);
+    if (claim.status === 'expired') {
+      throw invalidGrant('The authorization code is invalid or expired');
+    }
+    const stored = claim.code;
+    if (claim.status === 'reused') {
       await OAuthGrant.getInstance().updateMany(
         { codeId: String(stored._id), revokedAt: null },
         { revokedAt: new Date() },
       );
       throw invalidGrant('The authorization code was already used');
     }
-    if (
-      stored.clientId !== client.clientId ||
-      stored.issuer !== ctx.issuer ||
-      (stored.realm ? String(stored.realm) : null) !== issuerRealmId(ctx) ||
-      new Date(stored.expiresAt).getTime() <= Date.now()
-    ) {
-      throw invalidGrant('The authorization code is invalid or expired');
-    }
-    if (stored.redirectUri !== redirectUri)
-      throw invalidGrant('redirect_uri does not match');
-    if (!verifyPkce(verifier, stored.codeChallenge))
-      throw invalidGrant('PKCE verification failed');
 
     const user = await findUser(String(stored.user));
     const eligibility = user ? await eligibilityOf(ctx, user) : null;
@@ -250,7 +258,10 @@ export class OidcTokenHandlers {
         { $or: [{ refreshTokenHash: hash }, { previousRefreshTokenHash: hash }] },
         { readPreference: 'primary' },
       );
-      if (!grant) throw invalidGrant('Unknown refresh token');
+      if (!grant) {
+        await this.revokeOnRetiredToken(ctx, client, hash);
+        throw invalidGrant('Unknown refresh token');
+      }
       if (String(grant.client) !== String(client._id) || grant.issuer !== ctx.issuer) {
         throw invalidGrant('The refresh token was not issued to this client');
       }
@@ -267,30 +278,55 @@ export class OidcTokenHandlers {
         await revokeGrant(grant);
         throw invalidGrant('The user may no longer sign in');
       }
-      const scope = narrowScopes(grant.scopes, params.scope);
+      const policy = refreshScopePolicy({
+        grantScopes: grant.scopes,
+        clientAllowed: client.allowedScopes,
+        serverAllowed: ctx.settings.allowedScopes,
+        offlineAccess: ctx.settings.offlineAccess,
+      });
+      if (!policy.ok) {
+        await revokeGrant(grant);
+        throw invalidGrant('Offline access is no longer allowed');
+      }
+      const scope = narrowScopes(policy.scopes, params.scope);
+
+      if (state === 'grace') {
+        // The previous token was replayed inside the grace window (a concurrent request).
+        // It gets fresh access and id tokens but no refresh token and no change to the
+        // grant: the first request already received the successor, which stays valid.
+        return issueTokens({
+          ctx,
+          client,
+          user,
+          grant,
+          scope,
+          membership: eligibility.membership,
+        });
+      }
 
       const next = randomSecret();
       const now = new Date();
-      const rotated =
-        state === 'current'
-          ? await claimOne(
-              model,
-              { _id: String(grant._id), refreshTokenHash: hash, revokedAt: null },
-              {
-                refreshTokenHash: sha256Hex(next),
-                previousRefreshTokenHash: hash,
-                rotatedAt: now,
-                lastUsedAt: now,
-              },
-            )
-          : // within the grace window: the superseded token may be replayed by a concurrent
-            // request; it gets a fresh successor and the family stays alive
-            await claimOne(
-              model,
-              { _id: String(grant._id), previousRefreshTokenHash: hash, revokedAt: null },
-              { refreshTokenHash: sha256Hex(next), lastUsedAt: now },
-            );
+      const rotated = await claimOne(
+        model,
+        { _id: String(grant._id), refreshTokenHash: hash, revokedAt: null },
+        {
+          refreshTokenHash: sha256Hex(next),
+          previousRefreshTokenHash: hash,
+          rotatedAt: now,
+          lastUsedAt: now,
+        },
+      );
       if (!rotated) continue;
+      if (grant.previousRefreshTokenHash) {
+        await OAuthRefreshTokenHistory.getInstance()
+          .create({
+            hash: grant.previousRefreshTokenHash,
+            grant: String(grant._id),
+            retiredAt: now,
+            expiresAt: grant.absoluteExpiresAt,
+          })
+          .catch(() => undefined);
+      }
       return issueTokens({
         ctx,
         client,
@@ -302,5 +338,29 @@ export class OidcTokenHandlers {
       });
     }
     throw invalidGrant('The refresh token is invalid or expired');
+  }
+
+  /** A token retired two or more rotations ago was stolen or replayed: the family ends. */
+  private async revokeOnRetiredToken(
+    ctx: IssuerContext,
+    client: OAuthClient,
+    hash: string,
+  ) {
+    const entry = await OAuthRefreshTokenHistory.getInstance().findOne(
+      { hash },
+      { readPreference: 'primary' },
+    );
+    if (!entry) return;
+    await OAuthGrant.getInstance()
+      .updateOne(
+        {
+          _id: String(entry.grant),
+          client: String(client._id),
+          issuer: ctx.issuer,
+          revokedAt: null,
+        },
+        { revokedAt: new Date() },
+      )
+      .catch(() => undefined);
   }
 }
