@@ -490,7 +490,8 @@ await step(
       }),
       'B /user',
     );
-    assert.equal(me.email, realmUser.email);
+    // an untrusted connection does not put the remote email on the user
+    assert.ok(!me.email, 'user holds no email');
     bUserId = me._id;
     const ids = expectOk(
       await adminB('GET', `/authentication/users/${bUserId}/external-identities`),
@@ -676,7 +677,7 @@ await step('B: realm opt-in is enforced for connections', async () => {
     }),
     'B /user',
   );
-  assert.equal(me.email, fresh.email);
+  assert.ok(me._id && !me.email);
 });
 
 await step('B: connection to the global issuer logs in a global user', async () => {
@@ -715,7 +716,7 @@ await step('B: connection to the global issuer logs in a global user', async () 
     }),
     'B /user',
   );
-  assert.equal(me.email, globalUser.email);
+  assert.ok(me._id && !me.email);
 });
 
 /** Browser leg only: returns the callback URL the browser would land on. */
