@@ -20,7 +20,13 @@ import escapeStringRegexp from 'escape-string-regexp';
 import { isNil } from 'lodash-es';
 import { REALM_UPDATE_EVENT } from '../constants/index.js';
 import { errors } from '../errors.js';
-import { RealmMembership, RealmSettings, Team, User } from '../models/index.js';
+import {
+  OAuthClient,
+  RealmMembership,
+  RealmSettings,
+  Team,
+  User,
+} from '../models/index.js';
 import { deleteSessionTokens } from '../utils/sessionRevocation.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import {
@@ -749,6 +755,9 @@ export class RealmsAdmin {
       },
       deleteSettings: async () => {
         await RealmSettings.getInstance().deleteMany({ team: teamId });
+      },
+      deleteOAuthClients: async () => {
+        await OAuthClient.getInstance().deleteMany({ realm: teamId });
       },
       // the slug is released with an explicit null: nested objects are flattened columns
       // on SQL and a write only touches the leaves it defines

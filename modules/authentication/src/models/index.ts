@@ -9,3 +9,4 @@ export * from './BiometricToken.schema.js';
 export * from './Client.model.js';
 export * from './RealmSettings.schema.js';
 export * from './RealmMembership.schema.js';
+export * from './OAuthClient.schema.js';

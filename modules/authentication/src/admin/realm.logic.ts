@@ -139,6 +139,7 @@ export const DEMOTE_STEPS = [
   'blockHomeUsers',
   'deleteMemberships',
   'deleteSettings',
+  'deleteOAuthClients',
   'flipTeam',
   'publish',
   'sweepRealmTokens',

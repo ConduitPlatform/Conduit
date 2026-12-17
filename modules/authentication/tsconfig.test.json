@@ -35,6 +35,8 @@
     "src/handlers/realmDiscovery.logic.test.ts",
     "src/admin/realm.logic.ts",
     "src/admin/realm.logic.test.ts",
+    "src/admin/oauthClients.logic.test.ts",
+    "src/admin/oauthClients.handlers.test.ts",
     "src/utils/teamRealm.logic.ts",
     "src/utils/teamRealm.logic.test.ts",
     "src/utils/strategyRealms.logic.ts",

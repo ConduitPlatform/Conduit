@@ -16,6 +16,7 @@ import {
 import { UserAdmin } from './user.js';
 import { TeamsAdmin } from './team.js';
 import { RealmsAdmin } from './realm.js';
+import { OAuthClientsAdmin } from './oauthClients.js';
 import { SigningKeysAdmin, SigningKeysAdminDeps } from './signingKeys.js';
 import { User } from '../models/index.js';
 import { Config } from '../config/index.js';
@@ -26,6 +27,7 @@ export class AdminHandlers {
   private registrationGeneration = 0;
   private readonly teamsAdmin: TeamsAdmin;
   private readonly realmsAdmin: RealmsAdmin;
+  private readonly oauthClientsAdmin: OAuthClientsAdmin;
   private readonly signingKeysAdmin: SigningKeysAdmin;
   private readonly routingManager: RoutingManager;
   private teamsUnavailableWarned = false;
@@ -39,6 +41,7 @@ export class AdminHandlers {
     this.userAdmin = new UserAdmin(this.grpcSdk);
     this.teamsAdmin = new TeamsAdmin(this.grpcSdk);
     this.realmsAdmin = new RealmsAdmin(this.grpcSdk, onRealmChange);
+    this.oauthClientsAdmin = new OAuthClientsAdmin();
     this.signingKeysAdmin = new SigningKeysAdmin(signingKeysDeps);
     this.routingManager = new RoutingManager(this.grpcSdk.admin, this.server);
     this.registerAdminRoutes();
@@ -324,6 +327,7 @@ export class AdminHandlers {
     );
 
     this.signingKeysAdmin.declareRoutes(this.routingManager);
+    this.oauthClientsAdmin.declareRoutes(this.routingManager, { realms: false });
 
     const config: Config = ConfigController.getInstance().config;
     const teamsActivated =
@@ -341,6 +345,7 @@ export class AdminHandlers {
     if (teamsActivated) {
       this.teamsAdmin.declareRoutes(this.routingManager);
       this.realmsAdmin.declareRoutes(this.routingManager);
+      this.oauthClientsAdmin.declareRoutes(this.routingManager, { realms: true });
     }
 
     return this.routingManager
