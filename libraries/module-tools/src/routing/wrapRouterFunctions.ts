@@ -169,14 +169,16 @@ function parseResponseData(
           setCookies: r.setCookies,
         };
       }
-      const meta = extractResponseMeta(r);
+      // status and headers are honored from an explicit envelope only: a flat body is data
+      // (a document with a `statusCode` or `headers` field must not steer the response)
+      const isEnvelope = !!(r.result || r.redirect);
+      const meta = isEnvelope ? extractResponseMeta(r) : {};
       if (meta.statusCode !== undefined) {
         respObject = { ...respObject, statusCode: meta.statusCode };
       }
       if (meta.headers) {
         respObject = { ...respObject, headers: JSON.stringify(meta.headers) };
       }
-      const hasMeta = meta.statusCode !== undefined || meta.headers !== undefined;
       if (r.result || r.redirect) {
         callback(null, {
           ...respObject,
@@ -188,8 +190,7 @@ function parseResponseData(
             : undefined,
         });
       } else {
-        const { statusCode: _statusCode, headers: _headers, ...body } = r;
-        callback(null, { ...respObject, result: JSON.stringify(hasMeta ? body : r) });
+        callback(null, { ...respObject, result: JSON.stringify(r) });
       }
     }
   } else {
