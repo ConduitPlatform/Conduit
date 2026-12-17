@@ -81,7 +81,7 @@ export function remoteIdentityFrom(
 ): RemoteIdentity {
   // userinfo only fills what the id_token lacks, and only for the same subject
   const extra = userinfo && userinfo.sub === claims.sub ? userinfo : {};
-  const email = text(claims.email) ?? text(extra.email);
+  const email = (text(claims.email) ?? text(extra.email))?.toLowerCase();
   const emailFromToken = text(claims.email) !== undefined;
   const verifiedClaim = emailFromToken ? claims.email_verified : extra.email_verified;
   return {

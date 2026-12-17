@@ -154,6 +154,11 @@ function addConnection(overrides: Doc = {}) {
   });
 }
 
+function trustConnection() {
+  Object.assign(table('OAuthConnection')[0], { trustEmail: true });
+  invalidateConnectionCache();
+}
+
 function setConfig(overrides: Doc) {
   ConfigController.getInstance().config = {
     teams: { enabled: false, realms: { enabled: false } },
@@ -249,6 +254,7 @@ describe('init', () => {
 
 describe('callback: registration and login', () => {
   it('registers a verified user, links the identity and issues oauth tokens', async () => {
+    trustConnection();
     const { state } = await start({ redirectUri: APP });
     const res = (await callback(state)) as Doc;
     assert.equal(res.redirect, APP);
@@ -287,13 +293,34 @@ describe('callback: registration and login', () => {
     assert.equal(provided[0].options.user._id, provided[1].options.user._id);
   });
 
-  it('registers an unverified remote email as an unverified user', async () => {
+  it('registers an unverified remote email as a user without email', async () => {
+    trustConnection();
     remote.claims.email_verified = false;
     await callback((await start()).state);
     assert.equal(table('User')[0].isVerified, false);
+    assert.equal(table('User')[0].email, undefined);
+    assert.equal(table('ExternalIdentity')[0].email, 'new@b.co');
+  });
+
+  it('does not store the email nor verify the user of an untrusted connection', async () => {
+    await callback((await start()).state);
+    const user = table('User')[0];
+    assert.equal(user.email, undefined);
+    assert.equal(user.isVerified, false);
+    assert.equal(table('ExternalIdentity')[0].email, 'new@b.co');
+    assert.equal(provided.length, 1);
+  });
+
+  it('lowercases the remote email', async () => {
+    trustConnection();
+    remote.claims.email = ' New@B.co ';
+    await callback((await start()).state);
+    assert.equal(table('User')[0].email, 'new@b.co');
+    assert.equal(table('ExternalIdentity')[0].email, 'new@b.co');
   });
 
   it('reads the email from userinfo when the id_token has none', async () => {
+    trustConnection();
     remote.claims = { sub: 'remote-2' };
     await callback((await start()).state);
     assert.equal(table('User')[0].email, 'info@b.co');
@@ -447,5 +474,166 @@ describe('callback: protocol checks', () => {
       ),
       'OAUTH_PROVIDER_AUTH_FAILED',
     );
+  });
+});
+
+describe('callback: identities', () => {
+  const linking = { trustEmail: true, accountLinking: true };
+
+  it('refuses to link a holder that already has another account at the connection', async () => {
+    Object.assign(table('OAuthConnection')[0], linking);
+    invalidateConnectionCache();
+    table('User').push({ _id: 'u1', email: 'new@b.co', isVerified: true, active: true });
+    table('ExternalIdentity').push({
+      _id: 'i1',
+      connection: 'conn-1',
+      issuer: ISSUER,
+      sub: 'someone-else',
+      user: 'u1',
+    });
+    assert.equal(
+      await codeOf(callback((await start()).state)),
+      'OAUTH_ACCOUNT_ALREADY_LINKED',
+    );
+    assert.equal(table('ExternalIdentity').length, 1);
+  });
+
+  it('ignores an identity recorded for another issuer', async () => {
+    table('User').push({ _id: 'ghost', isVerified: true, active: true });
+    table('ExternalIdentity').push({
+      _id: 'i1',
+      connection: 'conn-1',
+      issuer: 'https://old.example',
+      sub: 'remote-1',
+      user: 'ghost',
+    });
+    await callback((await start()).state);
+    assert.notEqual(provided[0].options.user._id, 'ghost');
+  });
+
+  async function startAnonymous(params: Doc = {}) {
+    const url = new URL(
+      (await handlers.redirect(
+        call(
+          { connection: 'partner', ...params },
+          { context: { clientId: 'client-1', anonymousUser: { _id: 'anon1' } } },
+        ),
+      )) as string,
+    );
+    flow.challenge = url.searchParams.get('code_challenge')!;
+    flow.nonce = url.searchParams.get('nonce')!;
+    return url.searchParams.get('state')!;
+  }
+
+  it('upgrades an anonymous user and links the identity to it', async () => {
+    table('User').push({ _id: 'anon1', isAnonymous: true });
+    await callback(await startAnonymous());
+    assert.equal(table('User').length, 1);
+    assert.equal(table('User')[0].isAnonymous, false);
+    assert.equal(table('ExternalIdentity')[0].user, 'anon1');
+  });
+
+  it('leaves no identity behind when the anonymous upgrade is refused', async () => {
+    table('User').push({ _id: 'anon1', isAnonymous: true });
+    const state = await startAnonymous();
+    // the upgrade fails after the identity was created: email restrictions now refuse it
+    setConfig({
+      emailRestrictions: {
+        enabled: true,
+        blockDisposableEmails: false,
+        blockPlusAddressing: false,
+        blockedAddresses: [],
+        blockedDomains: ['b.co'],
+        allowedAddresses: [],
+        allowedDomains: [],
+      },
+    });
+    trustConnection();
+    assert.equal(await codeOf(callback(state)), 'EMAIL_NOT_ALLOWED');
+    assert.equal(table('ExternalIdentity').length, 0);
+    assert.equal(table('User')[0].isAnonymous, true);
+  });
+
+  it('keeps a trailing slash issuer exactly as the provider reports it', async () => {
+    const slashed = `${ISSUER}/`;
+    const original = discoveryBody.issuer;
+    discoveryBody.issuer = slashed;
+    try {
+      table('OAuthConnection')[0].issuerUrl = slashed;
+      invalidateConnectionCache();
+      remote.iss = slashed;
+      const res = (await callback((await start()).state, { iss: slashed })) as Doc;
+      assert.equal(provided.length, 1, String(res.redirect));
+      assert.equal(table('ExternalIdentity')[0].issuer, slashed);
+      assert.equal(
+        await codeOf(callback((await start()).state, { iss: ISSUER })),
+        'OAUTH_ISSUER_MISMATCH',
+      );
+    } finally {
+      discoveryBody.issuer = original;
+    }
+  });
+});
+
+describe('callback: isolated identity mode', () => {
+  beforeEach(() => {
+    setConfig({
+      teams: {
+        enabled: true,
+        allowRegistrationWithoutInvite: true,
+        realms: { enabled: true, identityMode: 'isolated' },
+      },
+    });
+    Object.assign(table('OAuthConnection')[0], {
+      trustEmail: true,
+      accountLinking: true,
+    });
+    invalidateConnectionCache();
+  });
+
+  it('does not treat an email held in another realm as a conflict', async () => {
+    table('User').push({
+      _id: 'u-r1',
+      email: 'new@b.co',
+      isVerified: true,
+      active: true,
+      homeRealm: 'r1',
+    });
+    await callback((await start()).state);
+    assert.equal(table('User').length, 2);
+    assert.notEqual(provided[0].options.user._id, 'u-r1');
+  });
+
+  it('keeps one account per realm for the same remote subject', async () => {
+    table('User').push({ _id: 'u-r1', isVerified: true, active: true, homeRealm: 'r1' });
+    table('ExternalIdentity').push({
+      _id: 'i1',
+      connection: 'conn-1',
+      issuer: ISSUER,
+      sub: 'remote-1',
+      user: 'u-r1',
+      realm: 'r1',
+    });
+    await callback((await start()).state);
+    assert.notEqual(provided[0].options.user._id, 'u-r1');
+    const created = table('ExternalIdentity').find(row => row._id !== 'i1')!;
+    assert.equal(created.realm, undefined);
+    assert.equal(table('ExternalIdentity').length, 2);
+  });
+});
+
+describe('callback: shared identity mode', () => {
+  it('finds an identity whatever realm it was recorded at', async () => {
+    table('User').push({ _id: 'u-r1', isVerified: true, active: true });
+    table('ExternalIdentity').push({
+      _id: 'i1',
+      connection: 'conn-1',
+      issuer: ISSUER,
+      sub: 'remote-1',
+      user: 'u-r1',
+      realm: 'r1',
+    });
+    await callback((await start()).state);
+    assert.equal(provided[0].options.user._id, 'u-r1');
   });
 });
