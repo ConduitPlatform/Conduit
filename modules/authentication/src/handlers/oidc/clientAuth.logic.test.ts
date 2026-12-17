@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { hashClientSecret } from '../../admin/oauthClients.logic.js';
+import { sha256Hex } from './tokens.logic.js';
 import {
   authenticateClient,
   parseClientCredentials,
@@ -26,7 +26,7 @@ const confidential = (
 ): AuthenticatableClient => ({
   clientType: 'confidential',
   tokenEndpointAuthMethod: method,
-  clientSecretHash: hashClientSecret('s3cret'),
+  clientSecretHash: sha256Hex('s3cret'),
 });
 const publicClient: AuthenticatableClient = {
   clientType: 'public',

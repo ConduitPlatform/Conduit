@@ -4,8 +4,6 @@ import { getConduitCode, GrpcError } from '@conduitplatform/grpc-sdk';
 import {
   buildClientCreate,
   buildClientPatch,
-  generateClientSecret,
-  hashClientSecret,
   toOAuthClientDto,
   validateLogo,
   validateRedirectUri,
@@ -13,6 +11,7 @@ import {
   validateScopes,
   verifyClientSecret,
 } from './oauthClients.logic.js';
+import { randomSecret, sha256Hex } from '../handlers/oidc/tokens.logic.js';
 
 function invalid(fn: () => unknown, pattern?: RegExp) {
   assert.throws(fn, (e: unknown) => {
@@ -171,14 +170,14 @@ describe('buildClientPatch', () => {
 
 describe('client secrets', () => {
   it('verifies the matching secret only', () => {
-    const secret = generateClientSecret();
-    const hash = hashClientSecret(secret);
+    const secret = randomSecret();
+    const hash = sha256Hex(secret);
     assert.match(hash, /^[0-9a-f]{64}$/);
     assert.equal(verifyClientSecret(secret, hash), true);
     assert.equal(verifyClientSecret(`${secret}x`, hash), false);
     assert.equal(verifyClientSecret(secret, ''), false);
     assert.equal(verifyClientSecret(secret, 'zz'), false);
-    assert.notEqual(generateClientSecret(), secret);
+    assert.notEqual(randomSecret(), secret);
   });
 });
 

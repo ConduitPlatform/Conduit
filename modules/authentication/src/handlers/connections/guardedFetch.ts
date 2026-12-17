@@ -137,7 +137,3 @@ export async function guardedRequest(
     req.end(request.body);
   });
 }
-
-/** The production transport. */
-export const defaultOutboundHttp: OutboundHttp = (url, request) =>
-  guardedRequest(url, request);

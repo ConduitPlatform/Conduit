@@ -34,7 +34,6 @@ export async function deleteUserOAuthData(userIds: string | string[]) {
   await OAuthConsent.getInstance().deleteMany(userQuery(userIds));
 }
 
-/** Client disabled. */
 export function revokeClientGrants(clientId: string) {
   return revoke({ client: String(clientId) });
 }
@@ -56,13 +55,12 @@ export function revokeUserRealmGrants(userId: string, realmId: string) {
   return revoke({ user: String(userId), realm: String(realmId) });
 }
 
-/** The user moved into a home realm: its global-issuer grants end (N2). */
+/** The user moved into a home realm: its global-issuer grants end. */
 export function revokeUserGlobalGrants(userIds: string | string[]) {
   if (asIds(userIds).length === 0) return Promise.resolve(0);
   return revoke({ ...userQuery(userIds), realm: null });
 }
 
-/** Global OAuth server disabled. */
 export function revokeGlobalGrants() {
   return revoke({ realm: null });
 }

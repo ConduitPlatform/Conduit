@@ -5,6 +5,11 @@ import { evaluateReauthentication } from './requests.logic.js';
 const base = { prompt: [] as string[], requestedAt: 100_000, now: 400_000 };
 
 describe('evaluateReauthentication', () => {
+  it('passes without max_age and prompt, and within max_age', () => {
+    assert.equal(evaluateReauthentication({ ...base, authTime: 10 }), null);
+    assert.equal(evaluateReauthentication({ ...base, authTime: 50, maxAge: 400 }), null);
+  });
+
   it('rejects a session older than max_age', () => {
     assert.equal(
       evaluateReauthentication({ ...base, authTime: 10, maxAge: 60 })?.error,

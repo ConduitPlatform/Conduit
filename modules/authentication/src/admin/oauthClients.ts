@@ -17,6 +17,7 @@ import {
   RoutingManager,
 } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
+import { randomSecret, sha256Hex } from '../handlers/oidc/tokens.logic.js';
 import { OAuthClient, Team } from '../models/index.js';
 import { realmsEnabled } from '../utils/realm.js';
 import { deleteClientOAuthData, revokeClientGrants } from '../utils/oauthGrants.js';
@@ -24,8 +25,6 @@ import {
   buildClientCreate,
   buildClientPatch,
   generateClientId,
-  generateClientSecret,
-  hashClientSecret,
   OAuthClientRecord,
   toOAuthClientDto,
 } from './oauthClients.logic.js';
@@ -191,15 +190,14 @@ export class OAuthClientsAdmin {
     const { teamId, ...input } = call.request.params;
     const realm = await resolveScope(teamId);
     const fields = buildClientCreate(input);
-    const clientSecret =
-      fields.type === 'confidential' ? generateClientSecret() : undefined;
+    const clientSecret = fields.type === 'confidential' ? randomSecret() : undefined;
     const { type: clientType, ...rest } = fields;
     const client = await OAuthClient.getInstance().create({
       ...rest,
       clientType,
       realm,
       clientId: generateClientId(),
-      ...(clientSecret ? { clientSecretHash: hashClientSecret(clientSecret) } : {}),
+      ...(clientSecret ? { clientSecretHash: sha256Hex(clientSecret) } : {}),
     });
     return { client: dto(client), ...(clientSecret ? { clientSecret } : {}) };
   }
@@ -230,9 +228,9 @@ export class OAuthClientsAdmin {
     if (existing.clientType !== 'confidential') {
       throw new ModuleError(errors.OAUTH_CLIENT_NOT_CONFIDENTIAL);
     }
-    const clientSecret = generateClientSecret();
+    const clientSecret = randomSecret();
     const updated = await OAuthClient.getInstance().findByIdAndUpdate(id, {
-      clientSecretHash: hashClientSecret(clientSecret),
+      clientSecretHash: sha256Hex(clientSecret),
     });
     return { client: dto(updated ?? existing), clientSecret };
   }

@@ -77,10 +77,6 @@ export function oauthServerSettingsOf(stored: unknown): OAuthServerSettings {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Issuers
-// ---------------------------------------------------------------------------
-
 /** The router hostUrl in its one canonical form: no trailing slash. */
 export function canonicalHostUrl(hostUrl: unknown): string {
   return typeof hostUrl === 'string' ? hostUrl.trim().replace(/\/+$/, '') : '';
@@ -144,10 +140,6 @@ export function issuerHostUrlError(hostUrl: unknown): string | null {
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
-
 /** The loginUrl must be https, or http for a loopback host. Returns an error or null. */
 export function loginUrlError(value: string): string | null {
   let url: URL;
@@ -171,7 +163,7 @@ export function loginUrlError(value: string): string | null {
  * Validates the fields present in a partial settings object (type, enum, range). Returns
  * an error message or null. `realm` allows `allowGuests`, which the global server has not.
  */
-export function oauthServerFieldsError(
+function oauthServerFieldsError(
   value: Record<string, unknown>,
   opts: { realm: boolean },
 ): string | null {
@@ -233,7 +225,7 @@ export function oauthServerFieldsError(
 }
 
 /** Enabling requires a loginUrl (https, or http on loopback). */
-export function oauthServerEnableError(merged: OAuthServerSettings): string | null {
+function oauthServerEnableError(merged: OAuthServerSettings): string | null {
   if (!merged.enabled) return null;
   if (merged.loginUrl === '') return 'oauthServer.loginUrl is required to enable';
   const urlError = loginUrlError(merged.loginUrl);
@@ -318,10 +310,6 @@ export function oidcKeysRequired(
 ): boolean {
   return oauthServerSettingsOf(globalSettings).enabled || anyRealmEnabled;
 }
-
-// ---------------------------------------------------------------------------
-// Global config update
-// ---------------------------------------------------------------------------
 
 type IncomingOAuthConfig = { oauthServer?: unknown; [key: string]: unknown };
 

@@ -18,10 +18,7 @@ function basicChallenge() {
   return { 'WWW-Authenticate': 'Basic realm="oauth", charset="UTF-8"' };
 }
 
-export function invalidClient(
-  basic: boolean,
-  description = 'Client authentication failed',
-) {
+function invalidClient(basic: boolean, description = 'Client authentication failed') {
   return new OAuthProtocolError('invalid_client', description, {
     status: 401,
     headers: basic ? basicChallenge() : {},

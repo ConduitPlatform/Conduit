@@ -18,7 +18,7 @@ describe('OAuth eligibility', () => {
     assert.deepEqual(evaluateEligibility(base), { ok: true, membership: null });
   });
 
-  it('refuses a user with a home realm at the global issuer (N1)', () => {
+  it('refuses a user with a home realm at the global issuer', () => {
     assert.deepEqual(
       evaluateEligibility({ ...base, user: { ...user, homeRealm: 'r1' } }),
       {

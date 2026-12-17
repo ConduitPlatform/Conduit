@@ -17,6 +17,10 @@ export type SessionAuth = {
 
 const MAX_AMR = 8;
 
+export function epochSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
 export function normalizeAmr(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();

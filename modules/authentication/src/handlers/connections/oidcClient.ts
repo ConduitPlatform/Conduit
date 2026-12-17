@@ -8,7 +8,7 @@ import {
   parseDiscoveryDocument,
   pickTokenAuthMethod,
 } from './discovery.logic.js';
-import { defaultOutboundHttp, GuardedResponse, OutboundHttp } from './guardedFetch.js';
+import { GuardedResponse, guardedRequest, OutboundHttp } from './guardedFetch.js';
 import { jwksNeedsRefetch, parseJwks } from './jwks.logic.js';
 import { OutboundUrlError, privateHostsAllowed } from './ssrf.logic.js';
 
@@ -41,7 +41,7 @@ export class OidcClient {
   private readonly jwksInflight = new Map<string, Promise<JSONWebKeySet>>();
 
   constructor(
-    private readonly http: OutboundHttp = defaultOutboundHttp,
+    private readonly http: OutboundHttp = guardedRequest,
     private readonly allowPrivateHosts: () => boolean = () => privateHostsAllowed(),
   ) {}
 

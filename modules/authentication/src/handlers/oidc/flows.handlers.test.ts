@@ -19,7 +19,6 @@ import {
   User,
 } from '../../models/index.js';
 import { createFakeDatabase, Doc } from '../../utils/fakeDatabase.testutil.js';
-import { hashClientSecret } from '../../admin/oauthClients.logic.js';
 import { ensureOidcSigning } from '../../utils/oidcSigningKeys.logic.js';
 import { emptySigning } from '../../utils/signingKeys.logic.js';
 import { defaultRealmSettings, invalidateRealmCache } from '../../utils/realm.js';
@@ -148,7 +147,7 @@ function seedClient(overrides: Doc = {}) {
     realm: null,
     clientType: 'confidential',
     tokenEndpointAuthMethod: 'client_secret_basic',
-    clientSecretHash: hashClientSecret(SECRET),
+    clientSecretHash: sha256Hex(SECRET),
     name: 'Demo app',
     logo: null,
     redirectUris: [REDIRECT],
@@ -673,7 +672,7 @@ describe('token: authorization_code', () => {
     seedClient({
       _id: 'c2',
       clientId: 'client2',
-      clientSecretHash: hashClientSecret('other'),
+      clientSecretHash: sha256Hex('other'),
     });
     const user = seedUser();
     for (const [overrides, headers] of [
@@ -700,7 +699,7 @@ describe('token: authorization_code', () => {
     seedClient({
       _id: 'c2',
       clientId: 'client2',
-      clientSecretHash: hashClientSecret('other'),
+      clientSecretHash: sha256Hex('other'),
     });
     const { resumed } = await login(seedUser());
     const code = urlOf(resumed).searchParams.get('code')!;
@@ -919,7 +918,7 @@ describe('token: refresh_token', () => {
     seedClient({
       _id: 'c2',
       clientId: 'client2',
-      clientSecretHash: hashClientSecret('other'),
+      clientSecretHash: sha256Hex('other'),
     });
     const { tokens } = await issueTokens();
     const second = body(await refresh(tokens.refresh_token));
@@ -975,7 +974,7 @@ describe('token: refresh_token', () => {
     seedClient({
       _id: 'c2',
       clientId: 'client2',
-      clientSecretHash: hashClientSecret('other'),
+      clientSecretHash: sha256Hex('other'),
     });
     const { tokens } = await issueTokens();
     assert.equal(body(await refresh('nope')).error, 'invalid_grant');
@@ -1006,7 +1005,7 @@ describe('token: refresh_token', () => {
     assert.equal(response.statusCode, 401);
   });
 
-  it('revokes a global grant when the user moved into a home realm (N1)', async () => {
+  it('revokes a global grant when the user moved into a home realm', async () => {
     seedClient();
     const { tokens } = await issueTokens();
     table('User')[0].homeRealm = REALM_ID;
@@ -1103,9 +1102,9 @@ describe('revoke', () => {
     assert.ok(table('OAuthGrant')[0].revokedAt);
   });
 
-  it('answers 200 for unknown tokens and access tokens', async () => {
+  it('answers 200 for an unknown token and leaves the grant', async () => {
     seedClient();
-    const { tokens } = await issueTokens();
+    await issueTokens();
     assert.equal((await revokeCall({ token: 'unknown' })).statusCode, 200);
     assert.equal(table('OAuthGrant')[0].revokedAt, undefined);
   });
@@ -1122,7 +1121,7 @@ describe('revoke', () => {
     seedClient({
       _id: 'c2',
       clientId: 'client2',
-      clientSecretHash: hashClientSecret('other'),
+      clientSecretHash: sha256Hex('other'),
     });
     const { tokens } = await issueTokens();
     const response = await revokeCall(
@@ -1138,7 +1137,7 @@ describe('revoke', () => {
     seedClient({
       _id: 'c2',
       clientId: 'client2',
-      clientSecretHash: hashClientSecret('other'),
+      clientSecretHash: sha256Hex('other'),
     });
     const { tokens } = await issueTokens();
     assert.equal(

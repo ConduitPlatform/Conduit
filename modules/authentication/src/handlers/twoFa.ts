@@ -9,6 +9,7 @@ import {
 } from '@conduitplatform/grpc-sdk';
 import {
   authFromClaims,
+  epochSeconds,
   completeSecondFactor,
   type SessionAuth,
 } from '../utils/sessionAuth.logic.js';
@@ -431,7 +432,7 @@ export class TwoFa implements IAuthenticationStrategy {
         config,
         twoFaPass: true,
         realm,
-        auth: completeSecondFactor(priorAuth, 'sms', nowSeconds()),
+        auth: completeSecondFactor(priorAuth, 'sms', epochSeconds()),
       });
     } else if (user.twoFaMethod == 'authenticator') {
       return this.verifyAuthenticatorCodeForLogin(clientId, user, code, realm, priorAuth);
@@ -583,7 +584,7 @@ export class TwoFa implements IAuthenticationStrategy {
       auth: completeSecondFactor(
         authFromClaims(call.request.context.jwtPayload),
         'otp',
-        nowSeconds(),
+        epochSeconds(),
       ),
     });
 
@@ -706,7 +707,7 @@ export class TwoFa implements IAuthenticationStrategy {
       config,
       twoFaPass: true,
       realm,
-      auth: completeSecondFactor(priorAuth, 'otp', nowSeconds()),
+      auth: completeSecondFactor(priorAuth, 'otp', epochSeconds()),
     });
   }
 
@@ -733,8 +734,4 @@ export class TwoFa implements IAuthenticationStrategy {
     }
     return codes;
   }
-}
-
-function nowSeconds() {
-  return Math.floor(Date.now() / 1000);
 }

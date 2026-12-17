@@ -1,6 +1,7 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
+import { sha256Hex } from '../handlers/oidc/tokens.logic.js';
 
 export const OAUTH_CLIENT_TYPES = ['confidential', 'public'] as const;
 export type OAuthClientType = (typeof OAUTH_CLIENT_TYPES)[number];
@@ -46,16 +47,8 @@ export function generateClientId(): string {
   return randomBytes(18).toString('base64url');
 }
 
-export function generateClientSecret(): string {
-  return randomBytes(32).toString('base64url');
-}
-
-export function hashClientSecret(secret: string): string {
-  return createHash('sha256').update(secret).digest('hex');
-}
-
 export function verifyClientSecret(secret: string, hash: string): boolean {
-  const actual = Buffer.from(hashClientSecret(secret), 'hex');
+  const actual = Buffer.from(sha256Hex(secret), 'hex');
   const expected = Buffer.from(hash ?? '', 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
@@ -144,14 +137,14 @@ export function validateLogo(logo: unknown): string | null {
   return logo;
 }
 
-export function validateType(type: unknown): OAuthClientType {
+function validateType(type: unknown): OAuthClientType {
   if (!OAUTH_CLIENT_TYPES.includes(type as OAuthClientType)) {
     invalid("type must be 'confidential' or 'public'");
   }
   return type as OAuthClientType;
 }
 
-export function resolveAuthMethod(
+function resolveAuthMethod(
   type: OAuthClientType,
   method: unknown,
 ): TokenEndpointAuthMethod {

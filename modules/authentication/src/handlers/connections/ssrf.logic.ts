@@ -46,7 +46,7 @@ const BLOCKED_IPV4: ReadonlyArray<readonly [string, number]> = [
   ['240.0.0.0', 4], // reserved, broadcast
 ];
 
-export function isBlockedIPv4(ip: string): boolean {
+function isBlockedIPv4(ip: string): boolean {
   const value = ipv4ToNumber(ip);
   if (value === null) return true;
   return BLOCKED_IPV4.some(([network, bits]) => {
@@ -84,7 +84,7 @@ export function expandIPv6(ip: string): number[] | null {
   return numbers.length === 8 && numbers.every(n => !Number.isNaN(n)) ? numbers : null;
 }
 
-export function isBlockedIPv6(ip: string): boolean {
+function isBlockedIPv6(ip: string): boolean {
   const groups = expandIPv6(ip);
   if (!groups) return true;
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
