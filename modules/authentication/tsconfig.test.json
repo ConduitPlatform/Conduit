@@ -113,6 +113,9 @@
     "src/handlers/sessionAuth.test.ts",
     "src/handlers/oidc/discovery.logic.test.ts",
     "src/handlers/oidc/issuer.logic.test.ts",
+    "src/utils/oauthGrants.test.ts",
+    "src/admin/user.oauthGrants.test.ts",
+    "src/utils/oauthGrants.ts",
     "src/constants/index.ts",
     "src/errors.ts",
     "src/data/disposable-email-domains.json"

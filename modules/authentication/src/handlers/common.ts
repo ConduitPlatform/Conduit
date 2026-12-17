@@ -51,6 +51,7 @@ import { isSyntheticSid } from './tokenClaims.logic.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import { pickUserExtensionData } from '../utils/userData.logic.js';
 import { authFromClaims } from '../utils/sessionAuth.logic.js';
+import { deleteUserOAuthData } from '../utils/oauthGrants.js';
 import getToken = AuthUtils.getToken;
 
 export class CommonHandlers implements IAuthenticationStrategy {
@@ -389,6 +390,7 @@ export class CommonHandlers implements IAuthenticationStrategy {
     await invalidateTeamClaims([String(user._id)]);
     // every session of the deleted user ends, not only the current one
     await TokenProvider.getInstance().deleteUserTokens({ user: String(user._id) });
+    await deleteUserOAuthData(String(user._id));
 
     return this.logOut(call);
   }

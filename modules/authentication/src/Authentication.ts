@@ -95,6 +95,11 @@ import {
 } from './utils/oauthServer.logic.js';
 import { configureSessionServicesFromSdk } from './utils/sessionServices.js';
 import { deleteSessionTokens, purgeAllSessionTokens } from './utils/sessionRevocation.js';
+import {
+  deleteUserOAuthData,
+  revokeGlobalGrants,
+  revokeUserGrants,
+} from './utils/oauthGrants.js';
 import { getUserHandler, resolveUserById } from './utils/userResolver.js';
 import { invalidateTeamClaims } from './utils/teamClaims.js';
 import {
@@ -492,6 +497,9 @@ export default class Authentication extends ManagedModule<Config> {
       }
     }
     const previousMode = currentConfig?.accessTokens?.mode ?? 'session';
+    const globalOAuthDisabled =
+      currentConfig?.oauthServer?.enabled === true &&
+      incoming?.oauthServer?.enabled === false;
     // sessions created from here on belong to the new mode and survive the purge
     const switchAt = new Date();
     let nextMode: string | undefined;
@@ -508,6 +516,16 @@ export default class Authentication extends ManagedModule<Config> {
     });
     if (nextMode && nextMode !== previousMode) {
       await this.invalidateSessionsOnModeSwitch(previousMode, nextMode, switchAt);
+    }
+    if (
+      globalOAuthDisabled &&
+      ConfigController.getInstance().config?.oauthServer?.enabled === false
+    ) {
+      await revokeGlobalGrants().catch(e =>
+        ConduitGrpcSdk.Logger.error(
+          `Failed to revoke global OAuth grants: ${parseErrorPayload(e).message}`,
+        ),
+      );
     }
   }
 
@@ -1158,6 +1176,7 @@ export default class Authentication extends ManagedModule<Config> {
         await deleteUserRealmMemberships(userId, db);
       });
       await deleteSessionTokens({ user: userId }, 'user deleted');
+      await deleteUserOAuthData(userId);
       await invalidateTeamClaims([userId]);
       return callback(null, {
         message: 'ok',
@@ -1208,6 +1227,7 @@ export default class Authentication extends ManagedModule<Config> {
       await models.User.getInstance().findByIdAndUpdate(user._id, {
         hashedPassword,
       });
+      await revokeUserGrants(String(user._id));
 
       return callback(null, { password });
     } catch (e) {
@@ -1434,6 +1454,7 @@ export default class Authentication extends ManagedModule<Config> {
           user: id,
         });
         TokenProvider.getInstance().trackLoggedOutUserMetric(id);
+        await revokeUserGrants(id);
       } catch (e) {
         ConduitGrpcSdk.Logger.error(
           `Failed to delete tokens of blocked user ${id}: ${parseErrorPayload(e).message}`,

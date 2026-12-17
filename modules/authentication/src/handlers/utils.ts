@@ -9,6 +9,7 @@ import { AccessToken, User } from '../models/index.js';
 import { Config } from '../config/index.js';
 import { AuthUtils } from '../utils/index.js';
 import { revokeOtherSessions } from '../utils/sessionRevocation.js';
+import { revokeUserGrants } from '../utils/oauthGrants.js';
 
 /** Codes of `authMiddleware` (session mode), declared by every authenticated route. */
 export const SESSION_AUTH_ERRORS = [
@@ -85,6 +86,7 @@ export async function changePassword(
   const { newPassword } = call.request.bodyParams;
   const hashedPassword = await AuthUtils.hashPassword(newPassword);
   await User.getInstance().findByIdAndUpdate(user._id, { hashedPassword });
+  await revokeUserGrants(String(user._id));
   const authToken = AuthUtils.getToken(
     call.request.headers,
     call.request.cookies,

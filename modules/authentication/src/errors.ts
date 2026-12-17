@@ -1005,4 +1005,29 @@ export const errors = {
     message: 'Public OAuth clients have no secret',
     description: 'Only confidential clients have a secret that can be rotated',
   },
+  OAUTH_REQUEST_NOT_FOUND: {
+    conduitCode: 'OAUTH_REQUEST_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth authorization request not found',
+    description: 'The authorization request does not exist, has expired or was used',
+  },
+  OAUTH_REQUEST_REALM_MISMATCH: {
+    conduitCode: 'OAUTH_REQUEST_REALM_MISMATCH',
+    grpcCode: status.PERMISSION_DENIED,
+    message: 'The session does not belong to the realm of this authorization request',
+    description:
+      'Sign in to the realm that issues the request (or without a realm for the global issuer)',
+  },
+  OAUTH_CONSENT_REQUIRED: {
+    conduitCode: 'OAUTH_CONSENT_REQUIRED',
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'A consent decision is required',
+    description: 'Send consent as granted or denied for this authorization request',
+  },
+  OAUTH_GRANT_NOT_FOUND: {
+    conduitCode: 'OAUTH_GRANT_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth grant not found',
+    description: 'No active OAuth grant with this id exists for the user',
+  },
 } as const satisfies Record<string, ModuleErrorDefinition>;

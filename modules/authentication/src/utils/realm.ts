@@ -42,6 +42,7 @@ import {
 } from './realm.logic.js';
 import { invalidateOAuthSettingsCache } from '../handlers/oauth2/utils/oauthSettings.logic.js';
 import { deleteSessionTokens } from './sessionRevocation.js';
+import { revokeUserRealmGrants } from './oauthGrants.js';
 
 /** The authorization client; a missing module is a typed error, not a TypeError. */
 export function requireAuthorization(grpcSdk: ConduitGrpcSdk) {
@@ -596,6 +597,7 @@ export async function revokeRealmMembership(
     throw new ModuleError(errors.HOME_USER_REMOVAL);
   }
   await RealmMembership.getInstance().deleteMany({ user: userId, realm: realmTeamId });
+  await revokeUserRealmGrants(userId, realmTeamId);
   await deleteSessionTokens(
     { user: userId, realm: realmTeamId },
     'realm membership revoked',
