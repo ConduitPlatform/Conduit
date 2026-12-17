@@ -10,3 +10,7 @@ export * from './Client.model.js';
 export * from './RealmSettings.schema.js';
 export * from './RealmMembership.schema.js';
 export * from './OAuthClient.schema.js';
+export * from './OAuthAuthorizationRequest.schema.js';
+export * from './OAuthAuthorizationCode.schema.js';
+export * from './OAuthConsent.schema.js';
+export * from './OAuthGrant.schema.js';

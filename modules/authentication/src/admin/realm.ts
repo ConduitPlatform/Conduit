@@ -28,6 +28,7 @@ import {
   User,
 } from '../models/index.js';
 import { deleteSessionTokens } from '../utils/sessionRevocation.js';
+import { revokeRealmGrants } from '../utils/oauthGrants.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import {
   assertNoNestedRealm,
@@ -738,6 +739,9 @@ export class RealmsAdmin {
       this.notifyRealmChange(teamId);
       throw e;
     }
+    if (stored.oauthServer?.enabled && !settings.oauthServer?.enabled) {
+      await revokeRealmGrants(teamId);
+    }
     this.notifyRealmChange(teamId);
     const updated = await Team.getInstance().findOne({ _id: teamId });
     return this.buildRealm(updated!);
@@ -786,6 +790,7 @@ export class RealmsAdmin {
       },
       deleteOAuthClients: async () => {
         await OAuthClient.getInstance().deleteMany({ realm: teamId });
+        await revokeRealmGrants(teamId);
       },
       // the slug is released with an explicit null: nested objects are flattened columns
       // on SQL and a write only touches the leaves it defines

@@ -8,11 +8,13 @@ import {
 import { ConfigController } from '@conduitplatform/module-tools';
 import { OAuthClientsAdmin } from './oauthClients.js';
 import { verifyClientSecret } from './oauthClients.logic.js';
-import { OAuthClient, Team } from '../models/index.js';
+import { OAuthClient, OAuthConsent, OAuthGrant, Team } from '../models/index.js';
 import { createFakeDatabase, Doc } from '../utils/fakeDatabase.testutil.js';
 
 const { table, tables, database } = createFakeDatabase();
 OAuthClient.getInstance(database);
+OAuthGrant.getInstance(database);
+OAuthConsent.getInstance(database);
 Team.getInstance(database);
 
 const admin = new OAuthClientsAdmin();

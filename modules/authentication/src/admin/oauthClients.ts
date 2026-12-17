@@ -19,6 +19,7 @@ import {
 import { errors } from '../errors.js';
 import { OAuthClient, Team } from '../models/index.js';
 import { realmsEnabled } from '../utils/realm.js';
+import { deleteClientOAuthData, revokeClientGrants } from '../utils/oauthGrants.js';
 import {
   buildClientCreate,
   buildClientPatch,
@@ -209,6 +210,7 @@ export class OAuthClientsAdmin {
     const existing = await findClient(id, realm);
     const patch = buildClientPatch({ type: existing.clientType }, input);
     const updated = await OAuthClient.getInstance().findByIdAndUpdate(id, patch);
+    if (patch.disabled === true) await revokeClientGrants(id);
     return dto(updated ?? { ...existing, ...patch });
   }
 
@@ -217,6 +219,7 @@ export class OAuthClientsAdmin {
     const realm = await resolveScope(teamId);
     await findClient(id, realm);
     await OAuthClient.getInstance().deleteOne({ _id: id });
+    await deleteClientOAuthData(id);
     return { message: 'OAuth client deleted' };
   }
 

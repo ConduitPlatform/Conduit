@@ -69,6 +69,7 @@ import {
   scopedUserQuery,
 } from './realmRequest.js';
 import { anyRealmEnables } from '../utils/strategyRealms.js';
+import { revokeUserGrants } from '../utils/oauthGrants.js';
 import {
   assertDiscoveryAllowed,
   DISCOVERY_RESPONSE_FIELDS,
@@ -633,6 +634,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
     await TokenProvider.getInstance().deleteUserTokens({
       user: user._id,
     });
+    await revokeUserGrants(String(user._id));
 
     TokenProvider.getInstance().trackLoggedOutUserMetric(user._id);
 

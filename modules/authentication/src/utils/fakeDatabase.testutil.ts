@@ -83,7 +83,8 @@ export function createFakeDatabase() {
     async updateOne(name: string, query: Doc, patch: Doc) {
       const row = table(name).find(doc => matches(doc, query));
       if (row) Object.assign(row, patch);
-      return { matchedCount: row ? 1 : 0, modifiedCount: row ? 1 : 0 };
+      // like the Mongo adapter: the updated document, or null when nothing matched
+      return row ? { ...row } : null;
     },
     async findByIdAndUpdate(name: string, id: string, patch: Doc) {
       const row = table(name).find(doc => doc._id === id);

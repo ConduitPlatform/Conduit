@@ -26,6 +26,7 @@ import { UsernameHandlers } from '../handlers/username.js';
 import { MetamaskHandlers } from '../handlers/metamask.js';
 import { RealmHandlers } from '../handlers/realm.js';
 import { OidcDiscoveryHandlers } from '../handlers/oidc/discovery.js';
+import { OidcFlowHandlers } from '../handlers/oidc/flows.js';
 import { realmsEnabled } from '../utils/realm.js';
 import { activeOrRealmEnabled } from '../utils/strategyRealms.js';
 
@@ -43,6 +44,7 @@ export class AuthenticationRoutes {
   private readonly metamaskHandlers: MetamaskHandlers;
   private readonly realmHandlers: RealmHandlers;
   private readonly oidcHandlers: OidcDiscoveryHandlers;
+  private readonly oidcFlowHandlers: OidcFlowHandlers;
 
   constructor(
     readonly server: GrpcServer,
@@ -59,6 +61,7 @@ export class AuthenticationRoutes {
     this.metamaskHandlers = new MetamaskHandlers(this.grpcSdk);
     this.realmHandlers = new RealmHandlers(this.grpcSdk);
     this.oidcHandlers = new OidcDiscoveryHandlers();
+    this.oidcFlowHandlers = new OidcFlowHandlers();
   }
 
   async registerRoutes() {
@@ -159,6 +162,7 @@ export class AuthenticationRoutes {
     }
 
     await this.oidcHandlers.declareRoutes(this._routingManager);
+    await this.oidcFlowHandlers.declareRoutes(this._routingManager);
 
     if (enabled) {
       this.commonHandlers.declareRoutes(this._routingManager);

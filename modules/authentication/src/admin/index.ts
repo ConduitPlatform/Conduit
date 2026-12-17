@@ -326,6 +326,48 @@ export class AdminHandlers {
     );
     this.routingManager.route(
       {
+        path: '/users/:id/oauth-grants',
+        action: ConduitRouteActions.GET,
+        description: `Returns the live OAuth grants of a user: the applications that hold refresh tokens or access tokens issued by this Conduit's OAuth server.`,
+        urlParams: { id: { type: TYPE.String, required: true } },
+        errors: [errors.USER_NOT_FOUND],
+      },
+      new ConduitRouteReturnDefinition('UserAdminOAuthGrants', {
+        grants: [
+          {
+            _id: ConduitString.Required,
+            client: {
+              _id: ConduitString.Required,
+              name: ConduitString.Required,
+              clientId: ConduitString.Required,
+            },
+            realm: ConduitString.Optional,
+            scopes: [ConduitString.Required],
+            createdAt: ConduitDate.Required,
+            lastUsedAt: ConduitDate.Optional,
+          },
+        ],
+      }),
+      this.userAdmin.getUserOAuthGrants.bind(this.userAdmin),
+    );
+    this.routingManager.route(
+      {
+        path: '/users/:id/oauth-grants/:grantId',
+        action: ConduitRouteActions.DELETE,
+        description: `Revokes an OAuth grant of a user: its refresh token stops working and its access tokens are rejected at userinfo.`,
+        urlParams: {
+          id: { type: TYPE.String, required: true },
+          grantId: { type: TYPE.String, required: true },
+        },
+        errors: [errors.OAUTH_GRANT_NOT_FOUND],
+      },
+      new ConduitRouteReturnDefinition('RevokeUserOAuthGrant', {
+        message: ConduitString.Required,
+      }),
+      this.userAdmin.revokeUserOAuthGrant.bind(this.userAdmin),
+    );
+    this.routingManager.route(
+      {
         path: '/users/toggle',
         action: ConduitRouteActions.POST,
         description: `Blocks or unblocks queried users. block true sets active to false and signs out every listed user. block false sets active to true and leaves sessions in place.`,
