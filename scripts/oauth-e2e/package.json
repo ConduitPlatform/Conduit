@@ -1,0 +1,11 @@
+{
+  "name": "oauth-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node e2e.mjs"
+  },
+  "dependencies": {
+    "openid-client": "^6.1.0"
+  }
+}
