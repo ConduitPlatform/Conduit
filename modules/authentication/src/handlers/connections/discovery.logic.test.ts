@@ -33,10 +33,14 @@ function doc(overrides: Record<string, unknown> = {}) {
 }
 
 describe('normalizeIssuerInput', () => {
-  it('trims and drops one trailing slash only', () => {
-    assert.equal(normalizeIssuerInput(` ${ISSUER}/ `), ISSUER);
+  it('trims and keeps a trailing slash, which discovery urls drop', () => {
+    assert.equal(normalizeIssuerInput(` ${ISSUER}/ `), `${ISSUER}/`);
     assert.equal(normalizeIssuerInput(ISSUER), ISSUER);
     assert.equal(discoveryUrlFor(ISSUER), `${ISSUER}/.well-known/openid-configuration`);
+    assert.equal(
+      discoveryUrlFor(`${ISSUER}/`),
+      `${ISSUER}/.well-known/openid-configuration`,
+    );
   });
 });
 
@@ -47,8 +51,29 @@ describe('parseDiscoveryDocument', () => {
     assert.equal(parsed.authorization_response_iss_parameter_supported, true);
   });
 
-  it('requires the issuer to match exactly', () => {
-    for (const issuer of [`${ISSUER}/`, 'https://evil.example', undefined, 5]) {
+  it('keeps the issuer as reported when only a trailing slash differs', () => {
+    assert.equal(
+      parseDiscoveryDocument(doc({ issuer: `${ISSUER}/` }), ISSUER, strict).issuer,
+      `${ISSUER}/`,
+    );
+    assert.equal(
+      parseDiscoveryDocument(doc({ issuer: ISSUER }), `${ISSUER}/`, strict).issuer,
+      ISSUER,
+    );
+    assert.equal(
+      parseDiscoveryDocument(doc({ issuer: `${ISSUER}/` }), `${ISSUER}/`, strict).issuer,
+      `${ISSUER}/`,
+    );
+  });
+
+  it('requires the issuer to match', () => {
+    for (const issuer of [
+      `${ISSUER}//`,
+      'https://evil.example',
+      `${ISSUER}x`,
+      undefined,
+      5,
+    ]) {
       assert.throws(
         () => parseDiscoveryDocument(doc({ issuer }), ISSUER, strict),
         DiscoveryError,

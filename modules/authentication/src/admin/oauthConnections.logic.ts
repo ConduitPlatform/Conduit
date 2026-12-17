@@ -33,7 +33,7 @@ function flag(value: unknown, field: string): boolean {
   return value;
 }
 
-/** An issuer URL as stored: trailing slash dropped, acceptable for outbound requests. */
+/** An issuer URL as stored: trimmed (a trailing slash is kept, discovery decides), acceptable for outbound requests. */
 export function readIssuerUrl(value: unknown, allowPrivateHosts: boolean): string {
   const issuer = normalizeIssuerInput(text(value, 'issuerUrl', 2048));
   try {

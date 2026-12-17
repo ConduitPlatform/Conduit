@@ -22,14 +22,18 @@ export type DiscoveryDocument = {
 
 export class DiscoveryError extends Error {}
 
-/** The configured issuer: trimmed, one trailing slash tolerated. Nothing else changes. */
+/** The configured issuer: trimmed, nothing else changes (a trailing slash is significant). */
 export function normalizeIssuerInput(input: string): string {
-  const trimmed = input.trim();
-  return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+  return input.trim();
+}
+
+/** The issuer without one trailing slash, as discovery URLs are built from it. */
+export function issuerBase(issuer: string): string {
+  return issuer.endsWith('/') ? issuer.slice(0, -1) : issuer;
 }
 
 export function discoveryUrlFor(issuerUrl: string): string {
-  return `${issuerUrl}/.well-known/openid-configuration`;
+  return `${issuerBase(issuerUrl)}/.well-known/openid-configuration`;
 }
 
 function isStringList(value: unknown): value is string[] {
@@ -63,7 +67,7 @@ function endpoint(
 
 /**
  * Validates a discovery response for the configured issuer: the `issuer` must equal it
- * exactly, the endpoints must be acceptable outbound URLs, and the provider must be able
+ * (a trailing slash may differ; the reported form is kept and is what `iss` is compared to), the endpoints must be acceptable outbound URLs, and the provider must be able
  * to do what the client always does (authorization code with S256 PKCE).
  */
 export function parseDiscoveryDocument(
@@ -75,7 +79,10 @@ export function parseDiscoveryDocument(
     throw new DiscoveryError('discovery response is not a JSON object');
   }
   const doc = raw as Record<string, unknown>;
-  if (doc.issuer !== issuerUrl) {
+  if (
+    typeof doc.issuer !== 'string' ||
+    issuerBase(doc.issuer) !== issuerBase(issuerUrl)
+  ) {
     throw new DiscoveryError('discovery issuer does not match the configured issuer');
   }
   const responseTypes = doc.response_types_supported;
@@ -91,7 +98,7 @@ export function parseDiscoveryDocument(
     }
   }
   const parsed: DiscoveryDocument = {
-    issuer: issuerUrl,
+    issuer: doc.issuer,
     authorization_endpoint: endpoint(doc, 'authorization_endpoint', options, true)!,
     token_endpoint: endpoint(doc, 'token_endpoint', options, true)!,
     jwks_uri: endpoint(doc, 'jwks_uri', options, true)!,
