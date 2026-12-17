@@ -4,7 +4,8 @@
  */
 import { ConduitGrpcSdk, Indexable, parseErrorPayload } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
-import { isOauthServerSlugLocked } from './oauthServer.logic.js';
+import { isOauthServerSlugLocked, oauthServerDisabledBy } from './oauthServer.logic.js';
+import { revokeRealmGrants } from './oauthGrants.js';
 import { errors } from '../errors.js';
 import { OAuthConnection, RealmSettings, Team } from '../models/index.js';
 import { assertTeamPromotable } from '../admin/realm.logic.js';
@@ -197,6 +198,9 @@ async function updateExistingRealm(
   } catch (e) {
     await restore();
     throw e;
+  }
+  if (oauthServerDisabledBy(stored?.oauthServer, write.settings.oauthServer)) {
+    await revokeRealmGrants(teamId);
   }
 }
 

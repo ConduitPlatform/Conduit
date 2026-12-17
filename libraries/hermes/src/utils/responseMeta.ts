@@ -13,7 +13,9 @@ const HOP_BY_HOP = new Set([
 ]);
 
 // Cookies go through setCookies/removeCookies so they pass the cookie option handling.
-const FORBIDDEN = new Set(['set-cookie', 'set-cookie2']);
+const FORBIDDEN = new Set(['set-cookie', 'set-cookie2', 'content-type', 'location']);
+// the CORS and framing headers belong to the router's own middleware
+const FORBIDDEN_PREFIXES = ['access-control-'];
 
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
@@ -50,6 +52,7 @@ export function parseResponseHeaders(value: unknown): Record<string, string> {
       !HEADER_NAME.test(name) ||
       FORBIDDEN.has(key) ||
       HOP_BY_HOP.has(key) ||
+      FORBIDDEN_PREFIXES.some(prefix => key.startsWith(prefix)) ||
       /[\r\n]/.test(headerValue)
     ) {
       continue;
@@ -59,8 +62,18 @@ export function parseResponseHeaders(value: unknown): Record<string, string> {
   return out;
 }
 
+/**
+ * Status and headers of a handler response, honored only for an envelope (`result` or
+ * `redirect` present): a flat body is data, whatever fields it has.
+ */
 export function extractResponseMeta(r: unknown): ResponseMeta {
-  const source = (r ?? {}) as { statusCode?: unknown; headers?: unknown };
+  const source = (r ?? {}) as {
+    statusCode?: unknown;
+    headers?: unknown;
+    result?: unknown;
+    redirect?: unknown;
+  };
+  if (!source.result && !source.redirect) return { headers: {} };
   return {
     statusCode: parseStatusCode(source.statusCode),
     headers: parseResponseHeaders(source.headers),

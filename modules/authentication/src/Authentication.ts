@@ -455,11 +455,6 @@ export default class Authentication extends ManagedModule<Config> {
     if (incoming && preparedIncoming !== incoming) {
       call.request.newConfig = JSON.stringify(preparedIncoming);
     }
-    // lodash merge combines arrays by index, a shorter list would not shrink: preConfig
-    // puts the update's list back
-    this.pendingAllowedScopes = Array.isArray(incoming?.oauthServer?.allowedScopes)
-      ? [...incoming.oauthServer.allowedScopes]
-      : undefined;
     const previousTeams = currentConfig?.teams;
     if (isIdentityModeRevertTransition(previousTeams, incomingTeams)) {
       try {
@@ -509,17 +504,37 @@ export default class Authentication extends ManagedModule<Config> {
     // sessions created from here on belong to the new mode and survive the purge
     const switchAt = new Date();
     let nextMode: string | undefined;
-    await super.setConfig(call, (error, response) => {
-      if (!error) {
-        try {
-          // the config the update resulted in (the applied one may still be queued)
-          nextMode = JSON.parse(response?.updatedConfig ?? '{}')?.accessTokens?.mode;
-        } catch {
-          nextMode = undefined;
+    // lodash merge combines arrays by index, a shorter list would not shrink: preConfig
+    // puts the update's list back. Set right before the (synchronous) merge, never kept.
+    this.pendingAllowedScopes = Array.isArray(incoming?.oauthServer?.allowedScopes)
+      ? [...incoming.oauthServer.allowedScopes]
+      : undefined;
+    try {
+      await super.setConfig(call, (error, response) => {
+        if (!error) {
+          try {
+            // the config the update resulted in (the applied one may still be queued)
+            nextMode = JSON.parse(response?.updatedConfig ?? '{}')?.accessTokens?.mode;
+          } catch {
+            nextMode = undefined;
+          }
         }
-      }
-      return callback(error, response);
-    });
+        return callback(error, response);
+      });
+    } finally {
+      this.pendingAllowedScopes = undefined;
+    }
+    if (
+      incoming?.oauthServer?.enabled === true &&
+      ConfigController.getInstance().config?.oauthServer?.enabled === true
+    ) {
+      // keys are minted only by the locked reconciler, right after the config persisted
+      await this.ensureOidcSigningKeys(true).catch(e =>
+        ConduitGrpcSdk.Logger.error(
+          `Failed to ensure the OIDC signing keys: ${parseErrorPayload(e).message}`,
+        ),
+      );
+    }
     if (nextMode && nextMode !== previousMode) {
       await this.invalidateSessionsOnModeSwitch(previousMode, nextMode, switchAt);
     }

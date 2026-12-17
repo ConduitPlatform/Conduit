@@ -338,9 +338,14 @@ export function buildImportedSettings(params: {
   oauthServerContext?: { slug: string; hostUrl: unknown };
 }) {
   const base = defaultRealmSettings();
-  const existingIssuer = oauthServerSettingsOf(params.existingOAuthServer).issuer;
+  const existing = oauthServerSettingsOf(params.existingOAuthServer);
+  // a file without oauthServer says nothing about it: the stored server stays as it is
+  const oauthServerBase =
+    params.input.oauthServer === undefined && params.existingOAuthServer
+      ? existing
+      : { ...base.oauthServer!, issuer: existing.issuer };
   const { settings, oauthSecrets } = buildRealmSettingsWrite({
-    base: { ...base, oauthServer: { ...base.oauthServer!, issuer: existingIssuer } },
+    base: { ...base, oauthServer: oauthServerBase },
     oauthServerContext: params.oauthServerContext,
     baseSecrets: params.existingSecrets,
     input: params.input,

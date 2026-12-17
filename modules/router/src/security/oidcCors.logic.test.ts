@@ -27,6 +27,8 @@ describe('isOidcPublicPath', () => {
       '/hook/authentication/oidc',
       '/hook/authentication/local',
       '/hook/oidc/token',
+      '/hook/other/oidc/token',
+      '/hook/other/oidc/acme/jwks',
       '/authentication/oidc/token',
       '/admin/hook/authentication/oidc/token',
       '/hook/authentication/oidcx/token',

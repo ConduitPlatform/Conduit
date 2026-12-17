@@ -120,6 +120,8 @@
     "src/utils/oidcSigningKeys.logic.test.ts",
     "src/utils/oidcSigningReconciler.test.ts",
     "src/admin/oidcSigningKeys.test.ts",
+    "src/admin/oidcIssuer.test.ts",
+    "src/admin/realm.oauthServer.test.ts",
     "src/utils/sessionAuth.logic.test.ts",
     "src/handlers/sessionAuth.test.ts",
     "src/handlers/oidc/discovery.logic.test.ts",

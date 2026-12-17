@@ -65,12 +65,35 @@ describe('route response status and headers', () => {
     assert.equal(res.headers.get('www-authenticate'), 'Bearer error="invalid_token"');
   });
 
-  it('keeps the metadata out of a body that is the handler response itself', async () => {
+  it('treats statusCode and headers of a flat body as data', async () => {
     respond = () => ({ statusCode: 202, headers: { 'X-A': 'b' }, ok: true });
     const res = await post();
-    assert.equal(res.status, 202);
-    assert.equal(res.headers.get('x-a'), 'b');
-    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-a'), null);
+    assert.deepEqual(await res.json(), {
+      statusCode: 202,
+      headers: { 'X-A': 'b' },
+      ok: true,
+    });
+  });
+
+  it('refuses Content-Type, Location, Access-Control-* and Content-Length headers', async () => {
+    respond = () => ({
+      headers: JSON.stringify({
+        'Content-Type': 'text/html',
+        Location: 'https://evil.example',
+        'Access-Control-Allow-Origin': '*',
+        'Content-Length': '1',
+        'X-Ok': 'yes',
+      }),
+      result: JSON.stringify({ a: 1 }),
+    });
+    const res = await post();
+    assert.equal(res.headers.get('location'), null);
+    assert.equal(res.headers.get('access-control-allow-origin'), null);
+    assert.match(res.headers.get('content-type') ?? '', /json/);
+    assert.equal(res.headers.get('x-ok'), 'yes');
+    assert.deepEqual(await res.json(), { a: 1 });
   });
 
   it('refuses Set-Cookie, hop-by-hop, non-string and malformed headers', async () => {

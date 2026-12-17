@@ -55,17 +55,21 @@ describe('router response status and headers', () => {
     assert.equal(res.statusCode, 400);
   });
 
-  it('leaves them out of a flat body', async () => {
+  it('treats statusCode and headers of a flat body as data', async () => {
     const res = await respond({ statusCode: 400, headers: { A: 'b' }, error: 'x' });
-    assert.equal(res.result, '{"error":"x"}');
-    assert.equal(res.statusCode, 400);
-  });
-
-  it('ignores invalid values and does not strip body fields that are not metadata', async () => {
-    const res = await respond({ statusCode: 'oops', headers: [1], error: 'x' });
+    assert.equal(res.result, '{"statusCode":400,"headers":{"A":"b"},"error":"x"}');
     assert.equal(res.statusCode, undefined);
     assert.equal(res.headers, undefined);
-    assert.equal(res.result, '{"statusCode":"oops","headers":[1],"error":"x"}');
+  });
+
+  it('forwards the metadata of a redirect', async () => {
+    const res = await respond({
+      redirect: 'https://a.io/',
+      statusCode: 303,
+      headers: { 'X-A': 'b' },
+    });
+    assert.equal(res.statusCode, 303);
+    assert.deepEqual(JSON.parse(res.headers), { 'X-A': 'b' });
   });
 
   it('does not set them for ordinary responses', async () => {
