@@ -5,6 +5,7 @@ import { getConduitCode } from '@conduitplatform/grpc-sdk';
 import { OidcClient } from './oidcClient.js';
 import { GuardedRequest, GuardedResponse } from './guardedFetch.js';
 import { DiscoveryDocument } from './discovery.logic.js';
+import { JWKS_MAX_AGE_MS } from './jwks.logic.js';
 
 const ISSUER = 'https://b.example/hook/authentication/oidc/acme';
 const discoveryBody = {
@@ -225,6 +226,63 @@ describe('keyResolver', () => {
     Date.now = () => realNow() + 31_000;
     try {
       await resolve(client, await sign(second.privateKey, 'k2'));
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(calls.length, 2);
+  });
+
+  it('refetches a cached key after the max age even when the kid is known', async () => {
+    const first = await keyPair('k1');
+    let keys = [first.jwk];
+    const { client, calls } = clientWith(() => json({ keys }));
+    await resolve(client, await sign(first.privateKey, 'k1'));
+    keys = [];
+    const realNow = Date.now;
+    Date.now = () => realNow() + JWKS_MAX_AGE_MS + 1;
+    try {
+      await assert.rejects(resolve(client, await sign(first.privateKey, 'k1')));
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(calls.length, 2);
+  });
+
+  it('keeps serving the old keys when an expired set cannot be refetched', async () => {
+    const first = await keyPair('k1');
+    let status = 200;
+    const { client, calls } = clientWith(() =>
+      status === 200 ? json({ keys: [first.jwk] }) : json({}, 500),
+    );
+    await resolve(client, await sign(first.privateKey, 'k1'));
+    status = 500;
+    const realNow = Date.now;
+    Date.now = () => realNow() + JWKS_MAX_AGE_MS + 1;
+    try {
+      await resolve(client, await sign(first.privateKey, 'k1'));
+      await resolve(client, await sign(first.privateKey, 'k1'));
+    } finally {
+      Date.now = realNow;
+    }
+    // the failed attempt counts against the rate limit
+    assert.equal(calls.length, 2);
+  });
+
+  it('refetches for a token without kid, at most once per window', async () => {
+    const first = await keyPair('k1');
+    const second = await keyPair('k2');
+    let keys = [first.jwk];
+    const { client, calls } = clientWith(() => json({ keys }));
+    const noKid = (privateKey: CryptoKey) =>
+      new SignJWT({}).setProtectedHeader({ alg: 'RS256' }).sign(privateKey);
+    await resolve(client, await noKid(first.privateKey));
+    keys = [second.jwk];
+    await resolve(client, await noKid(first.privateKey));
+    assert.equal(calls.length, 1);
+    const realNow = Date.now;
+    Date.now = () => realNow() + 31_000;
+    try {
+      await resolve(client, await noKid(second.privateKey));
     } finally {
       Date.now = realNow;
     }
