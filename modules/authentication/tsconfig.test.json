@@ -132,6 +132,7 @@
     "src/handlers/oidc/oauthError.logic.ts",
     "src/handlers/oidc/requests.logic.ts",
     "src/handlers/oidc/userinfo.logic.ts",
+    "src/handlers/oidc/flows.handlers.test.ts",
     "src/constants/index.ts",
     "src/errors.ts",
     "src/data/disposable-email-domains.json"
