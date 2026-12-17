@@ -1,5 +1,5 @@
 const OIDC_PUBLIC_PATH =
-  /^\/hook\/[^/]+\/oidc(?:\/[^/]+)?\/(?:\.well-known\/openid-configuration|jwks|token|userinfo|revoke)$/;
+  /^\/hook\/authentication\/oidc(?:\/[^/]+)?\/(?:\.well-known\/openid-configuration|jwks|token|userinfo|revoke)$/;
 
 /** Endpoints browsers call cross-origin with bearer tokens or client credentials, never cookies. */
 export function isOidcPublicPath(path: string): boolean {
