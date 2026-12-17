@@ -546,11 +546,14 @@ export class RealmsAdmin {
     );
   }
 
-  /** The router hostUrl, read only when the write touches the OAuth server settings. */
-  private async hostUrl(params: Indexable): Promise<string | undefined> {
-    if (params.oauthServer === undefined) return undefined;
+  private async routerHostUrl(): Promise<string | undefined> {
     if (this.oidc.getHostUrl) return this.oidc.getHostUrl();
     return (await this.grpcSdk.config.get('router'))?.hostUrl;
+  }
+
+  /** Read only when the write touches the OAuth server settings. */
+  private hostUrl(params: Indexable): Promise<string | undefined> | undefined {
+    return params.oauthServer === undefined ? undefined : this.routerHostUrl();
   }
 
   private notifyRealmChange(teamId: string) {
@@ -801,9 +804,7 @@ export class RealmsAdmin {
         message: `The realm slug "${slug}" cannot be used in an OAuth issuer`,
       });
     }
-    const hostUrl = this.oidc.getHostUrl
-      ? await this.oidc.getHostUrl()
-      : (await this.grpcSdk.config.get('router'))?.hostUrl;
+    const hostUrl = await this.routerHostUrl();
     const hostError = issuerHostUrlError(hostUrl);
     if (hostError) {
       throw new ModuleError({ ...errors.OAUTH_ISSUER_HOST_INVALID, message: hostError });

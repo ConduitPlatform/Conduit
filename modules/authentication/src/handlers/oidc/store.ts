@@ -3,7 +3,6 @@ import {
   OAuthAuthorizationCode,
   OAuthAuthorizationRequest,
   OAuthConsent,
-  OAuthGrant,
   OAuthRefreshTokenHistory,
 } from '../../models/index.js';
 import { mergeScopes } from './consent.logic.js';
@@ -159,8 +158,4 @@ export async function recordConsent(user: string, client: string, scopes: string
 export async function findConsentScopes(user: string, client: string) {
   const consent = await OAuthConsent.getInstance().findOne({ user, client });
   return consent ? consent.scopes : null;
-}
-
-export function findGrantById(id: string) {
-  return OAuthGrant.getInstance().findOne({ _id: id }, { readPreference: 'primary' });
 }

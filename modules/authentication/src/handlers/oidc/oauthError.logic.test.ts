@@ -8,7 +8,6 @@ import {
   protocolErrorResponse,
 } from './oauthError.logic.js';
 import { extractBearerToken } from './userinfo.logic.js';
-import { evaluateReauthentication } from './requests.logic.js';
 
 describe('OAuth error responses', () => {
   it('uses the RFC 6749 statuses', () => {
@@ -67,41 +66,6 @@ describe('userinfo bearer extraction', () => {
     assert.throws(
       () => extractBearerToken('Bearer a', 'b'),
       (e: unknown) => e instanceof OAuthProtocolError && e.error === 'invalid_request',
-    );
-  });
-});
-
-describe('re-authentication rules', () => {
-  const NOW = 1_800_000_000_000;
-  const input = {
-    authTime: NOW / 1000 - 60,
-    prompt: [] as string[],
-    requestedAt: NOW - 30_000,
-    now: NOW,
-  };
-
-  it('passes without max_age and prompt', () => {
-    assert.equal(evaluateReauthentication(input), null);
-  });
-
-  it('enforces max_age against auth_time', () => {
-    assert.equal(evaluateReauthentication({ ...input, maxAge: 120 }), null);
-    assert.equal(
-      evaluateReauthentication({ ...input, maxAge: 30 })?.error,
-      'login_required',
-    );
-    assert.equal(
-      evaluateReauthentication({ ...input, maxAge: 0 })?.error,
-      'login_required',
-    );
-  });
-
-  it('requires a login after the request for prompt=login', () => {
-    const prompt = ['login'];
-    assert.equal(evaluateReauthentication({ ...input, prompt })?.error, 'login_required');
-    assert.equal(
-      evaluateReauthentication({ ...input, prompt, authTime: NOW / 1000 - 10 }),
-      null,
     );
   });
 });

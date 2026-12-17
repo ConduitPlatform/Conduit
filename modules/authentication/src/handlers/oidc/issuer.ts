@@ -66,7 +66,6 @@ export function getOidcSigner(): OidcSigner {
   return signer;
 }
 
-/** Verifies a token signed by this server; see verifyJwtWithSigning. */
 export function verifyOidcJwt(token: string, options: OidcVerifyOptions) {
   return verifyJwtWithSigning(token, currentSigning(), options);
 }

@@ -1,5 +1,6 @@
 import { ParsedRouterRequest, UnparsedRouterResponse } from '@conduitplatform/grpc-sdk';
 import { OAuthClient } from '../../models/index.js';
+import { epochSeconds } from '../../utils/sessionAuth.logic.js';
 import { hashStateNonce, verifyStateNonce } from '../oauth2/utils/oauthStateBinding.js';
 import {
   bindingCookieName,
@@ -189,7 +190,7 @@ export class OidcAuthorizeHandlers {
       scope: request.scope,
       nonce: request.nonce,
       codeChallenge: request.codeChallenge,
-      authTime: request.authTime ?? Math.floor(Date.now() / 1000),
+      authTime: request.authTime ?? epochSeconds(),
       amr: request.amr ?? [],
       sid: request.sid,
       expiresAt: new Date(Date.now() + AUTHORIZATION_CODE_TTL_MS),

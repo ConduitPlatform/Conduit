@@ -194,7 +194,7 @@ async function createClient(base, extra = {}) {
   };
 }
 
-/** Everything the plan expects of a working issuer. */
+/** Checks a working issuer. */
 async function issuerSuite(label, issuer, base, creds, foreignCreds) {
   const client = await createClient(base);
   let flow;
@@ -290,7 +290,7 @@ async function issuerSuite(label, issuer, base, creds, foreignCreds) {
     );
   });
 
-  await step(`${label}: a user of the other scope is refused (N1)`, async () => {
+  await step(`${label}: a user of the other scope is refused`, async () => {
     const res = await codeFlow({ issuer, ...client, creds: foreignCreds });
     assert.equal(res.tokens, undefined, 'no tokens for a foreign user');
     const o = res.hop.outcome;
@@ -315,7 +315,6 @@ const realmClient = await issuerSuite(
   globalUser,
 );
 
-// ---- negative cases (global issuer) ----
 await step('negative: bad redirect_uri is never redirected', async () => {
   const u = new URL(`${issuerA}/authorize`);
   u.search = new URLSearchParams({
@@ -409,7 +408,6 @@ await step('negative: CORS preflight on /token and discovery headers', async () 
   assert.equal(disc.headers.get('access-control-allow-origin'), '*');
 });
 
-// ---- stack B: logging in through A ----
 async function connectionFlow(slug, realm, creds) {
   stub.creds = creds;
   stub.outcome = null;
@@ -492,7 +490,8 @@ await step(
       }),
       'B /user',
     );
-    assert.equal(me.email, realmUser.email);
+    // an untrusted connection does not put the remote email on the user
+    assert.ok(!me.email, 'user holds no email');
     bUserId = me._id;
     const ids = expectOk(
       await adminB('GET', `/authentication/users/${bUserId}/external-identities`),
@@ -678,7 +677,7 @@ await step('B: realm opt-in is enforced for connections', async () => {
     }),
     'B /user',
   );
-  assert.equal(me.email, fresh.email);
+  assert.ok(me._id && !me.email);
 });
 
 await step('B: connection to the global issuer logs in a global user', async () => {
@@ -717,10 +716,9 @@ await step('B: connection to the global issuer logs in a global user', async () 
     }),
     'B /user',
   );
-  assert.equal(me.email, globalUser.email);
+  assert.ok(me._id && !me.email);
 });
 
-// ---- lifecycle and edge cases ----
 /** Browser leg only: returns the callback URL the browser would land on. */
 async function authorizeOnly({
   issuer,

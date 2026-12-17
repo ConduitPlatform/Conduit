@@ -18,6 +18,7 @@ import { Cookie } from '../interfaces/index.js';
 import {
   authClaims,
   authFromRefreshRow,
+  epochSeconds,
   initialSessionAuth,
   type AuthMethod,
   type SessionAuth,
@@ -369,8 +370,7 @@ export class TokenProvider {
     // and the noSudo flag needs to be false or not set
     const sudo = authorized && !tokenOptions.isRefresh && !tokenOptions.noSudo;
     const auth =
-      tokenOptions.auth ??
-      initialSessionAuth(tokenOptions.authMethod, Math.floor(Date.now() / 1000));
+      tokenOptions.auth ?? initialSessionAuth(tokenOptions.authMethod, epochSeconds());
 
     if (isJwtAccessMode(tokenOptions.config)) {
       return this.createJwtUserTokens(tokenOptions, { authorized, sudo, auth });

@@ -1,4 +1,3 @@
-import { randomBytes } from 'crypto';
 import { v4 as uuid } from 'uuid';
 import {
   ConduitGrpcSdk,
@@ -75,6 +74,7 @@ import {
   discoveryFor,
   findConnectionBySlug,
 } from './connectionStore.js';
+import { randomSecret } from '../oidc/tokens.logic.js';
 import { allowedIdTokenAlgs } from './discovery.logic.js';
 import { remoteIdentityFrom, RemoteIdentity, verifyIdToken } from './idToken.logic.js';
 import { OidcClient } from './oidcClient.js';
@@ -219,7 +219,7 @@ export class ConduitOAuthHandlers {
     const redirectUri = connectionCallbackUrl(hostUrl, connection.slug);
 
     const codeVerifier = generateCodeVerifier();
-    const nonce = randomBytes(32).toString('base64url');
+    const nonce = randomSecret();
     const stateBinding = shouldBindState(
       ConfigController.getInstance().config,
       isBrowserRequest(call.request.headers),

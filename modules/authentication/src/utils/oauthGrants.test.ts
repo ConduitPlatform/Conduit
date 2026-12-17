@@ -83,7 +83,7 @@ describe('OAuth revocation cascades', () => {
     assert.deepEqual(revoked(), ['g2']);
   });
 
-  it('revokes the global grants of a user that moved into a home realm (N2)', async () => {
+  it('revokes the global grants of a user that moved into a home realm', async () => {
     assert.equal(await revokeUserGlobalGrants(['u1']), 1);
     assert.deepEqual(revoked(), ['g1']);
     assert.equal(await revokeUserGlobalGrants([]), 0);
