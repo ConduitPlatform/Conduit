@@ -343,6 +343,8 @@ describe('loopback hostUrl', () => {
       const prod = run();
       assert.match(prod.global.error ?? '', /not localhost/);
       assert.match(prod.realm.error ?? '', /not localhost/);
+      assert.equal('hostError' in prod.global && prod.global.hostError, true);
+      assert.equal(prod.realm.hostError, true);
       process.env.NODE_ENV = 'development';
       const dev = run();
       assert.equal(dev.global.error, null);

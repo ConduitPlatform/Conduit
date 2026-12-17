@@ -438,6 +438,14 @@ export default class Authentication extends ManagedModule<Config> {
             : undefined,
         )
       : { error: null, incoming };
+    if (oauthUpdate.error && 'hostError' in oauthUpdate && oauthUpdate.hostError) {
+      return callback(
+        grpcCallbackError({
+          ...errors.OAUTH_ISSUER_HOST_INVALID,
+          message: oauthUpdate.error,
+        }),
+      );
+    }
     const configError =
       identityModeConfigError(incomingTeams?.realms?.identityMode) ??
       magicLinkExpiryError(incoming?.magic_link?.expiry_period) ??

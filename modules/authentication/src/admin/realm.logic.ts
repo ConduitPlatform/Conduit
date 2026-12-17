@@ -609,6 +609,12 @@ export function buildRealmSettingsWrite(params: {
     slug: params.oauthServerContext?.slug ?? '',
     hostUrl: params.oauthServerContext?.hostUrl,
   });
+  if (resolved.hostError) {
+    throw new ModuleError({
+      ...errors.OAUTH_ISSUER_HOST_INVALID,
+      message: resolved.error!,
+    });
+  }
   if (resolved.error) fail(resolved.error);
   settings.oauthServer = resolved.settings;
   // a provider entry that was never switched on stays off (the toggle is explicit)

@@ -275,7 +275,7 @@ export function resolveRealmOAuthServer(params: {
   patch: OAuthServerPatch | undefined;
   slug: string;
   hostUrl: unknown;
-}): { settings: OAuthServerSettings; error: string | null } {
+}): { settings: OAuthServerSettings; error: string | null; hostError?: true } {
   const base = oauthServerSettingsOf(params.stored);
   const settings: OAuthServerSettings = { ...base, ...(params.patch ?? {}) };
   settings.issuer = base.issuer;
@@ -292,7 +292,7 @@ export function resolveRealmOAuthServer(params: {
       params.slug === ''
         ? 'The router hostUrl must be configured to enable the OAuth server'
         : issuerHostUrlError(params.hostUrl);
-    if (hostError) return { settings, error: hostError };
+    if (hostError) return { settings, error: hostError, hostError: true };
     settings.issuer = realmIssuer(params.hostUrl, params.slug);
   }
   return { settings, error: null };
@@ -314,7 +314,8 @@ export function oidcKeysRequired(
 type IncomingOAuthConfig = { oauthServer?: unknown; [key: string]: unknown };
 
 export type OAuthConfigUpdateResult<T> =
-  { error: string; incoming?: undefined } | { error: null; incoming: T };
+  | { error: string; hostError?: true; incoming?: undefined }
+  | { error: null; incoming: T };
 
 /**
  * Caller-path preparation of a global config update (setConfig). Drops the server-managed
@@ -337,7 +338,7 @@ export function prepareOAuthServerConfigUpdate<T extends IncomingOAuthConfig>(
   const next: Record<string, unknown> = { ...patch };
   if (merged.enabled && currentServer.issuer === '') {
     const hostError = issuerHostUrlError(hostUrl);
-    if (hostError) return { error: hostError };
+    if (hostError) return { error: hostError, hostError: true };
     next.issuer = globalIssuer(hostUrl);
   }
   return { error: null, incoming: { ...incoming, oauthServer: next } };
