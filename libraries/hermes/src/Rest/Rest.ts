@@ -10,6 +10,11 @@ import { SwaggerGenerator } from './Swagger.js';
 import { extractRequestData, validateParams } from './util.js';
 import { toErrorResponse } from '../utils/errors.js';
 import { extractClientIp } from '../utils/extractClientIp.js';
+import {
+  applyResponseMeta,
+  extractResponseMeta,
+  stripResponseMeta,
+} from '../utils/responseMeta.js';
 import { createHashKey, extractCaching } from '../cache.utils.js';
 import { ConduitRouter } from '../Router.js';
 import {
@@ -215,6 +220,7 @@ export class RestController extends ConduitRouter {
           }
         })
         .then(r => {
+          const meta = r.fromCache ? { headers: {} } : extractResponseMeta(r);
           if (r.setCookies && r.setCookies.length) {
             r.setCookies.forEach((cookie: Cookie) => {
               if (cookie.options.path === '') delete cookie.options.path;
@@ -236,7 +242,14 @@ export class RestController extends ConduitRouter {
           if (r.redirect) {
             res.removeHeader('Authorization');
             this._privateHeaders.forEach(h => res.removeHeader(h));
-            return res.redirect(r.redirect);
+            applyResponseMeta(res, { headers: meta.headers });
+            const redirectStatus =
+              meta.statusCode !== undefined &&
+              meta.statusCode >= 300 &&
+              meta.statusCode < 400
+                ? meta.statusCode
+                : 302;
+            return res.redirect(redirectStatus, r.redirect);
           } else {
             let result;
             if (r.fromCache) {
@@ -257,13 +270,19 @@ export class RestController extends ConduitRouter {
             }
             delete result.setCookies;
             delete result.removeCookies;
-            if (route.input.action === ConduitRouteActions.GET && caching) {
+            if (result === r) stripResponseMeta(result, meta);
+            // cached hits replay neither the status nor the headers
+            const cacheable =
+              (meta.statusCode === undefined || meta.statusCode < 300) &&
+              Object.keys(meta.headers).length === 0;
+            if (route.input.action === ConduitRouteActions.GET && caching && cacheable) {
               this.storeInCache(hashKey, result, cacheAge!);
               res.setHeader('Cache-Control', `${scope}, max-age=${cacheAge}`);
             } else {
               res.setHeader('Cache-Control', 'no-store');
             }
-            res.status(200).json(result);
+            applyResponseMeta(res, meta);
+            res.json(result);
             res.end();
           }
         })

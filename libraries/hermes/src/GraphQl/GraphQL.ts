@@ -28,6 +28,7 @@ import { isArray } from 'lodash-es';
 import { parseResolveInfo } from 'graphql-parse-resolve-info';
 
 import cookiePlugin from './utils/cookie.plugin.js';
+import { extractResponseMeta, stripResponseMeta } from '../utils/responseMeta.js';
 import { GraphQLResolveInfo } from 'graphql/index.js';
 
 function mergeValidatedBucket(
@@ -448,6 +449,7 @@ export class GraphQLController extends ConduitRouter {
             return r.data;
           } else {
             result = r.result ?? r;
+            if (result === r) stripResponseMeta(result, extractResponseMeta(r));
           }
           try {
             // Handle gRPC route responses
@@ -511,6 +513,7 @@ export class GraphQLController extends ConduitRouter {
         })
         .then(r => {
           let result = r.result ? r.result : r;
+          if (result === r) stripResponseMeta(result, extractResponseMeta(r));
           if (r.setCookies) {
             context.setCookie = r.setCookies;
           }

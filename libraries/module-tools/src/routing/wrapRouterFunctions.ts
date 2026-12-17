@@ -119,6 +119,27 @@ function parseRequestData(data?: string) {
   }
 }
 
+function extractResponseMeta(r: Indexable): {
+  statusCode?: number;
+  headers?: Record<string, string>;
+} {
+  const statusCode =
+    Number.isInteger(r.statusCode) && r.statusCode >= 200 && r.statusCode <= 599
+      ? (r.statusCode as number)
+      : undefined;
+  const entries =
+    r.headers && typeof r.headers === 'object' && !Array.isArray(r.headers)
+      ? Object.entries(r.headers).filter(([, v]) => typeof v === 'string')
+      : [];
+  return {
+    statusCode,
+    headers:
+      entries.length > 0
+        ? (Object.fromEntries(entries) as Record<string, string>)
+        : undefined,
+  };
+}
+
 function parseResponseData(
   r: any,
   routerRequest: boolean,
@@ -141,13 +162,21 @@ function parseResponseData(
     if (typeof r === 'string') {
       callback(null, { result: r });
     } else {
-      let respObject;
+      let respObject: Indexable | undefined;
       if (r.removeCookies || r.setCookies) {
         respObject = {
           removeCookies: r.removeCookies,
           setCookies: r.setCookies,
         };
       }
+      const meta = extractResponseMeta(r);
+      if (meta.statusCode !== undefined) {
+        respObject = { ...respObject, statusCode: meta.statusCode };
+      }
+      if (meta.headers) {
+        respObject = { ...respObject, headers: JSON.stringify(meta.headers) };
+      }
+      const hasMeta = meta.statusCode !== undefined || meta.headers !== undefined;
       if (r.result || r.redirect) {
         callback(null, {
           ...respObject,
@@ -159,7 +188,8 @@ function parseResponseData(
             : undefined,
         });
       } else {
-        callback(null, { ...respObject, result: JSON.stringify(r) });
+        const { statusCode: _statusCode, headers: _headers, ...body } = r;
+        callback(null, { ...respObject, result: JSON.stringify(hasMeta ? body : r) });
       }
     }
   } else {

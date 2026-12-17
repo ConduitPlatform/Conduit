@@ -66,6 +66,8 @@ message Response {
   string redirect = 2;
   repeated Cookie setCookies = 3;
   repeated Cookie removeCookies = 4;
+  optional int32 statusCode = 5;
+  string headers = 6;
 }
 message Cookie {
   string name = 1;

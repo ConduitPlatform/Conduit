@@ -16,6 +16,7 @@ import { toErrorResponse } from '../utils/errors.js';
 import { Cookie } from '../interfaces/index.js';
 import { ZodParser } from '../classes/ZodParser.js';
 import { CORE_MODULE } from './ToolRegistry.js';
+import { extractResponseMeta, stripResponseMeta } from '../utils/responseMeta.js';
 
 export class RouteToToolConverter {
   constructor(private readonly router: ConduitRouter) {}
@@ -280,6 +281,7 @@ export class RouteToToolConverter {
           //todo route requests redirect
         } else {
           result = r.result ?? r;
+          if (result === r) stripResponseMeta(result, extractResponseMeta(r));
 
           try {
             // Handle gRPC route responses
