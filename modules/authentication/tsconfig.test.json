@@ -7,6 +7,17 @@
     "sourceMap": false
   },
   "include": [
+    "src/handlers/connections/ssrf.logic.test.ts",
+    "src/handlers/connections/guardedFetch.test.ts",
+    "src/handlers/connections/discovery.logic.test.ts",
+    "src/handlers/connections/jwks.logic.test.ts",
+    "src/handlers/connections/idToken.logic.test.ts",
+    "src/handlers/connections/connection.logic.test.ts",
+    "src/handlers/connections/oidcClient.test.ts",
+    "src/handlers/connections/conduitOAuth.handlers.test.ts",
+    "src/admin/oauthConnections.logic.test.ts",
+    "src/admin/oauthConnections.handlers.test.ts",
+    "src/utils/realmConnections.test.ts",
     "src/utils/emailRestrictions.ts",
     "src/utils/emailRestrictions.test.ts",
     "src/utils/common.logic.ts",
