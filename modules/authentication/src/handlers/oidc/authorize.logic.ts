@@ -14,6 +14,13 @@ export type AuthorizeClient = {
   requirePkce?: boolean;
 };
 
+/** Public clients always need PKCE; a missing requirePkce counts as true. */
+export function pkceRequired(
+  client: Pick<AuthorizeClient, 'clientType' | 'requirePkce'>,
+) {
+  return client.clientType === 'public' || client.requirePkce !== false;
+}
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
 
 function str(value: unknown): string | undefined {
@@ -165,10 +172,7 @@ export function validateAuthorizeParams(
   const challenge = str(params.code_challenge);
   // only a confidential client whose admin turned requirePkce off may skip PKCE; a
   // challenge it does send is still checked, and binds the code like any other
-  const usePkce =
-    challenge !== undefined ||
-    client.clientType === 'public' ||
-    client.requirePkce !== false;
+  const usePkce = challenge !== undefined || pkceRequired(client);
   if (usePkce) {
     if (!challenge) return fail('invalid_request', 'code_challenge is required (PKCE)');
     if (params.code_challenge_method !== 'S256') {

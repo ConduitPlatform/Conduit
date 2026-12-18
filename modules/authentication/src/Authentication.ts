@@ -438,7 +438,7 @@ export default class Authentication extends ManagedModule<Config> {
             : undefined,
         )
       : { error: null, incoming };
-    if (oauthUpdate.error && 'hostError' in oauthUpdate && oauthUpdate.hostError) {
+    if (oauthUpdate.error !== null && oauthUpdate.hostError) {
       return callback(
         grpcCallbackError({
           ...errors.OAUTH_ISSUER_HOST_INVALID,

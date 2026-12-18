@@ -14,7 +14,10 @@ import {
   ConfigController,
   RoutingManager,
 } from '@conduitplatform/module-tools';
-import { oauthRateLimitsOf } from '../../utils/oauthRateLimits.logic.js';
+import {
+  oauthRateLimitsOf,
+  type OAuthRateLimits,
+} from '../../utils/oauthRateLimits.logic.js';
 import { errors } from '../../errors.js';
 import { oidcRouteScopes } from './discovery.js';
 import { OidcAuthorizeHandlers } from './authorize.js';
@@ -112,14 +115,7 @@ export class OidcFlowHandlers {
   private readonly userInfoHandlers = new OidcUserInfoHandlers();
   private readonly revokeHandlers = new OidcRevokeHandlers();
 
-  private rateLimits() {
-    return oauthRateLimitsOf(
-      ConfigController.getInstance().config?.oauthServer?.rateLimits,
-    );
-  }
-
-  private endpoints(): EndpointSpec[] {
-    const limits = this.rateLimits();
+  private endpoints(limits: OAuthRateLimits): EndpointSpec[] {
     return [
       {
         path: 'authorize',
@@ -207,11 +203,14 @@ export class OidcFlowHandlers {
   }
 
   async declareRoutes(routingManager: RoutingManager) {
+    const limits = oauthRateLimitsOf(
+      ConfigController.getInstance().config?.oauthServer?.rateLimits,
+    );
     const scopes = await oidcRouteScopes().catch(e => {
       ConduitGrpcSdk.Logger.error(e);
       return { global: false, realms: false };
     });
-    for (const endpoint of this.endpoints()) {
+    for (const endpoint of this.endpoints(limits)) {
       const common = {
         action: endpoint.action,
         queryParams: endpoint.queryParams,
@@ -252,11 +251,10 @@ export class OidcFlowHandlers {
         );
       }
     }
-    if (scopes.global || scopes.realms) this.declareRequestRoutes(routingManager);
+    if (scopes.global || scopes.realms) this.declareRequestRoutes(routingManager, limits);
   }
 
-  private declareRequestRoutes(routingManager: RoutingManager) {
-    const limits = this.rateLimits();
+  private declareRequestRoutes(routingManager: RoutingManager, limits: OAuthRateLimits) {
     const middlewares = ['authMiddleware'];
     if (ConfigController.getInstance().config?.anonymousUsers) {
       middlewares.push('denyAnonymousMiddleware');

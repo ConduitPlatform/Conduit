@@ -2,9 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   defaultOAuthRateLimits,
-  oauthRateLimitsError,
   oauthRateLimitsOf,
-  pickOAuthRateLimitsPatch,
+  parseOAuthRateLimitsPatch,
 } from './oauthRateLimits.logic.js';
 import { prepareOAuthServerConfigUpdate } from './oauthServer.logic.js';
 
@@ -39,6 +38,7 @@ describe('oauth rate limits', () => {
   });
 
   it('validates writes', () => {
+    const oauthRateLimitsError = (v: unknown) => parseOAuthRateLimitsPatch(v).error;
     assert.equal(oauthRateLimitsError({ token: { maxRequests: 10 } }), null);
     assert.equal(oauthRateLimitsError({}), null);
     assert.match(oauthRateLimitsError([]) ?? '', /object/);
@@ -61,10 +61,10 @@ describe('oauth rate limits', () => {
     );
   });
 
-  it('picks only known fields', () => {
+  it('picks the present fields of a valid write', () => {
     assert.deepEqual(
-      pickOAuthRateLimitsPatch({ token: { maxRequests: 3 }, other: { maxRequests: 1 } }),
-      { token: { maxRequests: 3 } },
+      parseOAuthRateLimitsPatch({ token: { maxRequests: 3 }, revoke: {} }).patch,
+      { token: { maxRequests: 3 }, revoke: {} },
     );
   });
 

@@ -14,6 +14,7 @@ import {
   OAuthProtocolError,
   protocolErrorResponse,
 } from './oauthError.logic.js';
+import { pkceRequired } from './authorize.logic.js';
 import { verifyPkce } from './pkce.logic.js';
 import { claimAuthorizationCode, claimOne, findAuthorizationCode } from './store.js';
 import {
@@ -181,7 +182,7 @@ export class OidcTokenHandlers {
     } else if (hasVerifier) {
       // a verifier for a code issued without a challenge is a downgrade attempt (RFC 9700 2.1.1)
       throw invalidGrant('code_verifier sent for a code issued without PKCE');
-    } else if (client.clientType === 'public' || client.requirePkce !== false) {
+    } else if (pkceRequired(client)) {
       // PKCE became required after this code was issued
       throw invalidGrant('PKCE is required for this client');
     }

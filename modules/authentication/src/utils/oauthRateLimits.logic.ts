@@ -10,23 +10,8 @@ import {
   OIDC_USERINFO,
 } from '../constants/routeRateLimits.js';
 
-export const OAUTH_RATE_LIMIT_KEYS = [
-  'authorize',
-  'resume',
-  'token',
-  'userinfo',
-  'revoke',
-  'request',
-  'connectionInit',
-  'connectionCallback',
-] as const;
-export type OAuthRateLimitKey = (typeof OAUTH_RATE_LIMIT_KEYS)[number];
-export type OAuthRateLimits = Record<OAuthRateLimitKey, RateLimitOptions>;
-
-export const RATE_LIMIT_MAX_REQUESTS_MAX = 100_000;
-export const RATE_LIMIT_RESET_INTERVAL_MAX = 86_400;
-
-const DEFAULTS: Record<OAuthRateLimitKey, RateLimitOptions> = {
+/** The single source of the defaults; the config schema is built from it. */
+export const OAUTH_RATE_LIMIT_DEFAULTS = {
   authorize: OIDC_AUTHORIZE,
   resume: OIDC_RESUME,
   token: OIDC_TOKEN,
@@ -36,10 +21,21 @@ const DEFAULTS: Record<OAuthRateLimitKey, RateLimitOptions> = {
   connectionInit: OAUTH_INIT,
   connectionCallback: OAUTH_CALLBACK,
 };
+export type OAuthRateLimitKey = keyof typeof OAUTH_RATE_LIMIT_DEFAULTS;
+export type OAuthRateLimits = Record<OAuthRateLimitKey, RateLimitOptions>;
+export type OAuthRateLimitsPatch = Partial<
+  Record<OAuthRateLimitKey, Partial<RateLimitOptions>>
+>;
+
+const KEYS = Object.keys(OAUTH_RATE_LIMIT_DEFAULTS) as OAuthRateLimitKey[];
+const KEY_SET = new Set<string>(KEYS);
+
+export const RATE_LIMIT_MAX_REQUESTS_MAX = 100_000;
+export const RATE_LIMIT_RESET_INTERVAL_MAX = 86_400;
 
 export function defaultOAuthRateLimits(): OAuthRateLimits {
   const out = {} as OAuthRateLimits;
-  for (const key of OAUTH_RATE_LIMIT_KEYS) out[key] = { ...DEFAULTS[key] };
+  for (const key of KEYS) out[key] = { ...OAUTH_RATE_LIMIT_DEFAULTS[key] };
   return out;
 }
 
@@ -57,7 +53,7 @@ function validInt(value: unknown, max: number): value is number {
 export function oauthRateLimitsOf(stored: unknown): OAuthRateLimits {
   const limits = defaultOAuthRateLimits();
   if (!isRecord(stored)) return limits;
-  for (const key of OAUTH_RATE_LIMIT_KEYS) {
+  for (const key of KEYS) {
     const entry = stored[key];
     if (!isRecord(entry)) continue;
     if (validInt(entry.maxRequests, RATE_LIMIT_MAX_REQUESTS_MAX)) {
@@ -70,49 +66,41 @@ export function oauthRateLimitsOf(stored: unknown): OAuthRateLimits {
   return limits;
 }
 
-/** Validates a (partial) admin write of oauthServer.rateLimits. Returns an error or null. */
-export function oauthRateLimitsError(value: unknown): string | null {
-  if (!isRecord(value)) return 'oauthServer.rateLimits must be an object';
+/**
+ * Validates a (partial) admin write of oauthServer.rateLimits and picks its fields:
+ * an error, or the patch holding only the known, present fields.
+ */
+export function parseOAuthRateLimitsPatch(
+  value: unknown,
+): { error: string; patch?: undefined } | { error: null; patch: OAuthRateLimitsPatch } {
+  if (!isRecord(value)) return { error: 'oauthServer.rateLimits must be an object' };
+  const patch: OAuthRateLimitsPatch = {};
   for (const [key, entry] of Object.entries(value)) {
-    if (!(OAUTH_RATE_LIMIT_KEYS as readonly string[]).includes(key)) {
-      return `oauthServer.rateLimits.${key} is not a known limit (${OAUTH_RATE_LIMIT_KEYS.join(', ')})`;
+    const where = `oauthServer.rateLimits.${key}`;
+    if (!KEY_SET.has(key)) {
+      return { error: `${where} is not a known limit (${KEYS.join(', ')})` };
     }
-    if (!isRecord(entry)) return `oauthServer.rateLimits.${key} must be an object`;
+    if (!isRecord(entry)) return { error: `${where} must be an object` };
+    const picked: Partial<RateLimitOptions> = {};
+    for (const [field, max] of [
+      ['maxRequests', RATE_LIMIT_MAX_REQUESTS_MAX],
+      ['resetInterval', RATE_LIMIT_RESET_INTERVAL_MAX],
+    ] as const) {
+      const v = entry[field];
+      if (v !== undefined && !validInt(v, max)) {
+        const unit = field === 'resetInterval' ? ' (seconds)' : '';
+        return {
+          error: `${where}.${field} must be an integer between 1 and ${max}${unit}`,
+        };
+      }
+      if (v !== undefined) picked[field] = v as number;
+    }
     for (const field of Object.keys(entry)) {
       if (field !== 'maxRequests' && field !== 'resetInterval') {
-        return `oauthServer.rateLimits.${key}.${field} is not a known field`;
+        return { error: `${where}.${field} is not a known field` };
       }
     }
-    if (
-      entry.maxRequests !== undefined &&
-      !validInt(entry.maxRequests, RATE_LIMIT_MAX_REQUESTS_MAX)
-    ) {
-      return `oauthServer.rateLimits.${key}.maxRequests must be an integer between 1 and ${RATE_LIMIT_MAX_REQUESTS_MAX}`;
-    }
-    if (
-      entry.resetInterval !== undefined &&
-      !validInt(entry.resetInterval, RATE_LIMIT_RESET_INTERVAL_MAX)
-    ) {
-      return `oauthServer.rateLimits.${key}.resetInterval must be an integer between 1 and ${RATE_LIMIT_RESET_INTERVAL_MAX} (seconds)`;
-    }
+    patch[key as OAuthRateLimitKey] = picked;
   }
-  return null;
-}
-
-/** Only the known, present fields of a validated rateLimits write. */
-export function pickOAuthRateLimitsPatch(
-  value: Record<string, unknown>,
-): Partial<Record<OAuthRateLimitKey, Partial<RateLimitOptions>>> {
-  const patch: Partial<Record<OAuthRateLimitKey, Partial<RateLimitOptions>>> = {};
-  for (const key of OAUTH_RATE_LIMIT_KEYS) {
-    const entry = value[key];
-    if (!isRecord(entry)) continue;
-    const picked: Partial<RateLimitOptions> = {};
-    if (entry.maxRequests !== undefined) picked.maxRequests = entry.maxRequests as number;
-    if (entry.resetInterval !== undefined) {
-      picked.resetInterval = entry.resetInterval as number;
-    }
-    patch[key] = picked;
-  }
-  return patch;
+  return { error: null, patch };
 }

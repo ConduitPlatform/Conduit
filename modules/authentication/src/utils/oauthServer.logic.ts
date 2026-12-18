@@ -1,7 +1,4 @@
-import {
-  oauthRateLimitsError,
-  pickOAuthRateLimitsPatch,
-} from './oauthRateLimits.logic.js';
+import { parseOAuthRateLimitsPatch } from './oauthRateLimits.logic.js';
 
 export const OAUTH_SERVER_SCOPES = [
   'openid',
@@ -340,18 +337,14 @@ export function prepareOAuthServerConfigUpdate<T extends IncomingOAuthConfig>(
   const { error, patch } = pickOAuthServerPatch(incoming.oauthServer, { realm: false });
   if (error) return { error };
   const rawLimits = (incoming.oauthServer as Record<string, unknown>).rateLimits;
-  if (rawLimits !== undefined) {
-    const limitsError = oauthRateLimitsError(rawLimits);
-    if (limitsError) return { error: limitsError };
-  }
+  const limits = rawLimits === undefined ? null : parseOAuthRateLimitsPatch(rawLimits);
+  if (limits?.error) return { error: limits.error };
   const currentServer = oauthServerSettingsOf(current?.oauthServer);
   const merged = { ...currentServer, ...patch };
   const enableError = oauthServerEnableError(merged);
   if (enableError) return { error: enableError };
   const next: Record<string, unknown> = { ...patch };
-  if (rawLimits !== undefined) {
-    next.rateLimits = pickOAuthRateLimitsPatch(rawLimits as Record<string, unknown>);
-  }
+  if (limits) next.rateLimits = limits.patch;
   if (merged.enabled && currentServer.issuer === '') {
     const hostError = issuerHostUrlError(hostUrl);
     if (hostError) return { error: hostError, hostError: true };

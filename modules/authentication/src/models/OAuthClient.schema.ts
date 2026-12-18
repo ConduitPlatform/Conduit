@@ -25,7 +25,7 @@ const schema: ConduitModel = {
     required: true,
   },
   firstParty: { type: TYPE.Boolean, default: false },
-  // clients stored before this field existed read as true
+  // read sites treat a missing value (clients stored before this field) as true
   requirePkce: { type: TYPE.Boolean, default: true },
   disabled: { type: TYPE.Boolean, default: false },
   createdAt: TYPE.Date,

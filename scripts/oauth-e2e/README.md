@@ -31,7 +31,7 @@ Against a realm issuer (`<hostUrl>/hook/authentication/oidc/<slug>`) pass `--rea
 node conformance-setup.mjs --realm
 ```
 
-The conformance clients are created with `requirePkce: false` (confidential clients may opt out of PKCE), so the Basic plan runs without patching the provider.
+The conformance clients are created with `requirePkce: false` (confidential clients may opt out of PKCE), so the Basic plan runs without patching the provider. A request without PKCE must carry a `nonce` (RFC 9700 2.1.1).
 
 Known results (same for the global and the realm issuer):
 

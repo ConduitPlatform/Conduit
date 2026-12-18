@@ -181,15 +181,18 @@ export async function startLoginStub(port, providerClientUrl) {
         if (res.status === 200) sessions.set(key, Object.assign(res, { at: Date.now() }));
         return res;
       };
-      let login = sessions.get(key) ?? (await signIn());
-      if (login.status !== 200) {
+      const failLogin = res => {
         stub.outcome = {
           ok: false,
           stage: 'login',
-          status: login.status,
-          code: login.body?.conduitCode,
+          status: res.status,
+          code: res.body?.conduitCode,
         };
         return reply(401, stub.outcome);
+      };
+      let login = sessions.get(key) ?? (await signIn());
+      if (login.status !== 200) {
+        return failLogin(login);
       }
       let auth = { authorization: `Bearer ${login.body.accessToken}` };
       // the request routes are rate limited too (60 per 15 minutes): only read the details when asked
@@ -224,13 +227,7 @@ export async function startLoginStub(port, providerClientUrl) {
         sessions.delete(key);
         login = await signIn();
         if (login.status !== 200) {
-          stub.outcome = {
-            ok: false,
-            stage: 'login',
-            status: login.status,
-            code: login.body?.conduitCode,
-          };
-          return reply(401, stub.outcome);
+          return failLogin(login);
         }
         auth = { authorization: `Bearer ${login.body.accessToken}` };
       }
