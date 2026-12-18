@@ -24,7 +24,7 @@ describe('consumeEmailVerificationCode', () => {
     await consumeEmailVerificationCode(
       async (...args) => {
         calls.push(args);
-        return true;
+        return 'ok' as const;
       },
       'user@example.com',
       '123456',
@@ -34,13 +34,33 @@ describe('consumeEmailVerificationCode', () => {
     assert.equal(EMAIL_CODE_MAX_ATTEMPTS, 5);
   });
 
-  it('rejects a code the state store does not consume', async () => {
+  it('rejects a wrong code', async () => {
     await assert.rejects(
-      () => consumeEmailVerificationCode(async () => false, 'user@example.com', '000000'),
+      () =>
+        consumeEmailVerificationCode(
+          async () => 'mismatch' as const,
+          'user@example.com',
+          '000000',
+        ),
       (err: unknown) =>
         err instanceof GrpcError &&
         err.code === status.INVALID_ARGUMENT &&
         getConduitCode(err) === errors.VERIFICATION_CODE_INVALID.conduitCode,
+    );
+  });
+
+  it('reports a missing code as expired', async () => {
+    await assert.rejects(
+      () =>
+        consumeEmailVerificationCode(
+          async () => 'missing' as const,
+          'user@example.com',
+          '123456',
+        ),
+      (err: unknown) =>
+        err instanceof GrpcError &&
+        err.code === status.FAILED_PRECONDITION &&
+        getConduitCode(err) === errors.VERIFICATION_CODE_EXPIRED.conduitCode,
     );
   });
 });

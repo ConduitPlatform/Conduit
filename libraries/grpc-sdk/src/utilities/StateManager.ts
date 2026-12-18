@@ -34,7 +34,7 @@ export async function isLockContention(error: unknown): Promise<boolean> {
 
 const CONSUME_KEY_IF_MATCHES_SCRIPT = `
 local stored = redis.call('GET', KEYS[1])
-if not stored then return 0 end
+if not stored then return -1 end
 if stored == ARGV[1] then
   redis.call('DEL', KEYS[1], KEYS[2])
   return 1
@@ -48,6 +48,8 @@ elseif attempts == 1 then
 end
 return 0
 `;
+
+export type ConsumeKeyResult = 'ok' | 'mismatch' | 'missing';
 
 export class StateManager {
   private readonly redisClient: Redis | Cluster;
@@ -193,6 +195,22 @@ export class StateManager {
     value: string,
     maxAttempts: number,
   ): Promise<boolean> {
+    return (
+      (await this.consumeKeyIfMatchesResult(keyName, attemptsKey, value, maxAttempts)) ===
+      'ok'
+    );
+  }
+
+  /**
+   * consumeKeyIfMatches with the reason: 'ok' (consumed), 'mismatch' (counted as an
+   * attempt) or 'missing' (keyName expired, was consumed, or ran out of attempts).
+   */
+  async consumeKeyIfMatchesResult(
+    keyName: string,
+    attemptsKey: string,
+    value: string,
+    maxAttempts: number,
+  ): Promise<ConsumeKeyResult> {
     const result = await this.redisClient.eval(
       CONSUME_KEY_IF_MATCHES_SCRIPT,
       2,
@@ -201,7 +219,9 @@ export class StateManager {
       value,
       maxAttempts,
     );
-    return result === 1;
+    if (result === 1) return 'ok';
+    if (result === -1) return 'missing';
+    return 'mismatch';
   }
 
   incr(keyName: string) {
