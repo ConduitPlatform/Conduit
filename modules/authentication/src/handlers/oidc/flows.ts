@@ -140,7 +140,7 @@ export class OidcFlowHandlers {
         description:
           'OAuth authorization endpoint, form-serialized POST variant (OpenID Connect Core 3.1.2.1).',
         bodyParams: authorizeQuery,
-        rateLimit: OIDC_AUTHORIZE,
+        rateLimit: limits.authorize,
         returnName: 'OidcErrorResponse',
         returnFields: errorFields,
         handler: (call, realm) => this.authorizeHandlers.authorize(call, realm),
