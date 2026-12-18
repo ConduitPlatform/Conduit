@@ -22,7 +22,7 @@ import * as models from './models/index.js';
 import { Token, User } from './models/index.js';
 import { AuthUtils } from './utils/index.js';
 import { purgeExpiredLinkProofs } from './handlers/realmDiscovery.js';
-import { REALM_UPDATE_EVENT, TokenType } from './constants/index.js';
+import { REALM_UPDATE_EVENT } from './constants/index.js';
 import { v4 as uuid } from 'uuid';
 import {
   AnonymousUserCreateRequest,
@@ -102,6 +102,7 @@ import { User as UserAuthz } from './authz/index.js';
 import { handleAuthentication } from './routes/middleware.js';
 import { fileURLToPath } from 'node:url';
 import { TeamsHandler } from './handlers/team.js';
+import { sendEmailVerification } from './handlers/emailVerification.js';
 import { validateAppleClients } from './handlers/oauth2/utils/validateAppleClients.js';
 import { totpIssuerConfigError } from './handlers/totpIssuer.js';
 import {
@@ -902,24 +903,15 @@ export default class Authentication extends ManagedModule<Config> {
       const sendEmail =
         ConfigController.getInstance().config.local.verification.send_email;
       const emailAvailable = this.grpcSdk.isAvailable('email');
+      // the user exists either way: a failed send is reported after the remaining setup
+      let deliveryError: unknown;
       if (verify && sendEmail && emailAvailable) {
-        const serverConfig = await this.grpcSdk.config.get('router');
-        const url = serverConfig.hostUrl;
-        const verificationToken: models.Token = await models.Token.getInstance().create({
-          tokenType: TokenType.VERIFICATION_TOKEN,
-          user: user._id,
-          token: uuid(),
-        });
-        const result = { verificationToken, hostUrl: url };
-        const link = `${result.hostUrl}/hook/authentication/verify-email/${result.verificationToken.token}`;
-        const safeUser = { ...user };
-        delete safeUser.hashedPassword;
-        await this.grpcSdk.emailProvider!.sendEmail('EmailVerification', {
-          email: user.email,
-          variables: {
-            link,
-            user: safeUser,
-          },
+        await sendEmailVerification(
+          this.grpcSdk,
+          this.grpcSdk.emailProvider!,
+          user,
+        ).catch(e => {
+          deliveryError = e;
         });
       } else if (verify) {
         ConduitGrpcSdk.Logger.error(
@@ -932,6 +924,12 @@ export default class Authentication extends ManagedModule<Config> {
           .catch(err => {
             ConduitGrpcSdk.Logger.error(err);
           });
+      }
+      if (deliveryError !== undefined) {
+        throw new ModuleError(
+          errors.AUTH_EMAIL_DELIVERY_FAILED,
+          parseErrorPayload(deliveryError).message,
+        );
       }
       return callback(null, { password });
     } catch (e) {

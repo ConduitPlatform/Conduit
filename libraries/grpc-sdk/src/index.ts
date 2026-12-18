@@ -1100,6 +1100,7 @@ export {
   SESSION_REGISTRY_PREFIX,
 } from './utilities/index.js';
 export { isLockContention } from './utilities/StateManager.js';
+export type { ConsumeKeyResult } from './utilities/StateManager.js';
 export * from './utilities/errors.js';
 export { refreshGrpcToken } from './utilities/grpcToken.js';
 export type { SessionRegistryData } from './utilities/SessionRegistry.js';
