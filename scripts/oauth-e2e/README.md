@@ -25,4 +25,19 @@ CONFORMANCE_DEV_MODE=1 CONFORMANCE_SERVER=https://localhost:8443/ python3 script
   --export-dir out "oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]" /tmp/oauth-e2e/conformance-config.json
 ```
 
-Known results: the Basic plan needs an OP that accepts requests without PKCE, which Conduit does not (PKCE is mandatory), and `prompt=none` with an existing session, which v1 does not support (there is no provider session). `oidcc-prompt-login` and `oidcc-max-age-1` finish their checks but wait for a screenshot of a second login page.
+Against a realm issuer (`<hostUrl>/hook/authentication/oidc/<slug>`) pass `--realm[=slug]` (default slug `conformance`) to the setup script; it enables teams and realms, creates a team and promotes it to a realm with its own OAuth server (loginUrl = the login stub), creates the user as a realm member (the stub signs in with the realm) and creates the clients through `/authentication/realms/:teamId/oauth-clients`. The suite config then points at the realm discovery URL. The test plan commands are the same.
+
+```
+node conformance-setup.mjs --realm
+```
+
+The conformance clients are created with `requirePkce: false` (confidential clients may opt out of PKCE), so the Basic plan runs without patching the provider.
+
+Known results (same for the global and the realm issuer):
+
+- Config plan (realm): 1 of 1 passed, no warnings.
+- Basic plan, global issuer: 20 passed, 5 warnings, 4 skipped (address/phone/all scopes, unsigned request objects), 2 failed, 2 review, 2 waiting for a screenshot. `oidcc-ensure-request-with-valid-pkce-succeeds` and the other PKCE tests pass.
+- Basic plan, realm issuer: the same outcome, plus one extra warning in `oidcc-server`: the id_token carries the realm-specific `membership` claim (`home` or `guest`), which the suite did not request. It is a documented claim, advertised in `claims_supported`.
+- Failed by design: `oidcc-prompt-none-logged-in` and `oidcc-id-token-hint` get `login_required` for `prompt=none` because v1 has no provider session.
+- Warnings by design: no `name`/profile claims on the test user, no `acr` claim for `acr_values`, `email` in the id_token with `scope=email`.
+- `oidcc-prompt-login` and `oidcc-max-age-1` finish their checks but wait for a screenshot of a second login page; the two redirect_uri tests wait for review.

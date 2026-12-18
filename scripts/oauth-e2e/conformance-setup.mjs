@@ -1,17 +1,28 @@
 // Prepares stack A for the OpenID conformance suite and serves the login stub until stopped.
-// Usage: node conformance-setup.mjs [suiteBase] [publicBase] [outFile]
+// Usage: node conformance-setup.mjs [--realm[=slug]] [suiteBase] [publicBase] [outFile]
+//   --realm: target a realm issuer (<publicBase>/hook/authentication/oidc/<slug>, default slug "conformance")
+//            instead of the global one; creates the team, promotes it to a realm and enables its OAuth server
 //   suiteBase: where the suite is served over https (default https://localhost:8443)
 //   publicBase: https URL that reaches stack A's client port (default https://localhost:3443); the suite rejects http endpoints
 import { writeFileSync } from 'node:fs';
 import { adminLogin, eventually, http, stacks, startLoginStub } from './lib.mjs';
 
-const suite = process.argv[2] ?? 'https://localhost:8443';
-const publicBase = process.argv[3] ?? 'https://localhost:3443';
-const out = process.argv[4] ?? '/tmp/oauth-e2e/conformance-config.json';
+const flags = process.argv.slice(2).filter(a => a.startsWith('--'));
+const args = process.argv.slice(2).filter(a => !a.startsWith('--'));
+const realmFlag = flags.find(f => f === '--realm' || f.startsWith('--realm='));
+const realmSlug = realmFlag ? realmFlag.split('=')[1] || 'conformance' : null;
+const suite = args[0] ?? 'https://localhost:8443';
+const publicBase = args[1] ?? 'https://localhost:3443';
+const out = args[2] ?? '/tmp/oauth-e2e/conformance-config.json';
 const alias = 'conduit';
 const A = stacks.a.client;
-const issuer = `${publicBase}/hook/authentication/oidc`;
-const user = { email: 'conformance@example.com', password: 'Passw0rd!x1' };
+const globalIssuer = `${publicBase}/hook/authentication/oidc`;
+const issuer = realmSlug ? `${globalIssuer}/${realmSlug}` : globalIssuer;
+const user = {
+  email: 'conformance@example.com',
+  password: 'Passw0rd!x1',
+  ...(realmSlug ? { realm: realmSlug } : {}),
+};
 const redirectUris = [`${suite}/test/a/${alias}/callback`];
 
 const admin = await adminLogin(stacks.a);
@@ -35,13 +46,46 @@ ok(
 );
 ok(
   await admin('PATCH', '/config/authentication', {
-    config: { oauthServer: { enabled: true, loginUrl: stub.url } },
+    config: {
+      ...(realmSlug ? { teams: { enabled: true, realms: { enabled: true } } } : {}),
+      oauthServer: { enabled: true, loginUrl: stub.url },
+    },
   }),
   'config',
 );
+let clientsBase = '/authentication/oauth-clients';
+if (realmSlug) {
+  // the team/realm routes appear a few seconds after the config change
+  const team = await eventually(async () => {
+    const res = await admin('POST', '/authentication/teams', { name: realmSlug });
+    if (res.status === 200) return res.body;
+    const list = await admin('GET', `/authentication/teams?search=${realmSlug}`);
+    return list.body?.teams?.find?.(t => t.name === realmSlug);
+  }, 'team');
+  const teamId = team._id;
+  const existing = await admin('GET', `/authentication/teams/${teamId}/realm`);
+  if (existing.status !== 200) {
+    ok(
+      await admin('POST', `/authentication/teams/${teamId}/realm`, {
+        slug: realmSlug,
+        registration: { allowWithoutInvite: true },
+        oauthServer: { enabled: true, loginUrl: stub.url },
+      }),
+      'create realm',
+    );
+  } else {
+    ok(
+      await admin('PATCH', `/authentication/teams/${teamId}/realm`, {
+        oauthServer: { enabled: true, loginUrl: stub.url },
+      }),
+      'enable realm oauth server',
+    );
+  }
+  clientsBase = `/authentication/realms/${teamId}/oauth-clients`;
+}
 await eventually(
   async () =>
-    (await http(`${A}/hook/authentication/oidc/.well-known/openid-configuration`))
+    (await http(`${issuer.replace(publicBase, A)}/.well-known/openid-configuration`))
       .status === 200,
   'discovery',
 );
@@ -57,13 +101,15 @@ for (const [name, method] of [
   ['conformance client post', 'client_secret_post'],
 ]) {
   const body = ok(
-    await admin('POST', '/authentication/oauth-clients', {
+    await admin('POST', clientsBase, {
       name,
       type: 'confidential',
       redirectUris,
       allowedScopes: ['openid', 'profile', 'email', 'offline_access'],
       tokenEndpointAuthMethod: method,
       firstParty: false,
+      // the Basic plan sends no PKCE; confidential clients may opt out
+      requirePkce: false,
     }),
     'create client',
   );
@@ -77,7 +123,7 @@ const callback = {
 };
 const config = {
   alias,
-  description: 'Conduit OIDC provider',
+  description: realmSlug ? `Conduit OIDC provider (realm ${realmSlug})` : 'Conduit OIDC provider',
   server: { discoveryUrl: `${issuer}/.well-known/openid-configuration` },
   client: { client_name: 'conformance client 1', ...clients[0] },
   client2: { client_name: 'conformance client 2', ...clients[1] },
