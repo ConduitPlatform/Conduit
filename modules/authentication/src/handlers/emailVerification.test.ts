@@ -16,10 +16,10 @@ User.getInstance(database);
 const user = { _id: 'user-1', email: 'user@example.com' } as User;
 const { codeKey, attemptsKey } = emailCodeKeys(user.email);
 
-/** In-memory state store; its lock runs callers one after another, like Redlock. */
+/** In-memory state store; like Redlock with no retries, a held lock is refused. */
 function createState() {
   const keys = new Map<string, { value: string; ttl?: number }>();
-  const locks = new Map<string, Promise<unknown>>();
+  const held = new Set<string>();
   const lockedResources: string[] = [];
   const state = {
     async setKey(key: string, value: string, ttl?: number) {
@@ -31,15 +31,17 @@ function createState() {
     async getKey(key: string) {
       return keys.get(key)?.value ?? null;
     },
-    async usingLock<T>(resource: string, _ttl: number, fn: () => Promise<T>) {
+    async tryAcquireLock(resource: string) {
+      if (held.has(resource)) return null;
+      held.add(resource);
       lockedResources.push(resource);
-      const previous = locks.get(resource) ?? Promise.resolve();
-      const run = previous.catch(() => undefined).then(fn);
-      locks.set(resource, run);
-      return run;
+      return { resource };
+    },
+    async releaseLock(lock: { resource: string }) {
+      held.delete(lock.resource);
     },
   };
-  return { state, keys, lockedResources };
+  return { state, keys, held, lockedResources };
 }
 
 type SentEmail = { template: string; params: Doc };
@@ -81,7 +83,7 @@ describe('sendEmailVerification in code mode', () => {
   beforeEach(() => setMethod('code'));
 
   it('stores the code before the email goes out and clears earlier attempts', async () => {
-    const { state, keys, lockedResources } = createState();
+    const { state, keys, held, lockedResources } = createState();
     await state.setKey(codeKey, '111111', EMAIL_CODE_TTL_MS);
     await state.setKey(attemptsKey, '3');
     let storedWhileSending: string | null = null;
@@ -99,12 +101,13 @@ describe('sendEmailVerification in code mode', () => {
     assert.deepEqual(keys.get(codeKey), { value: code, ttl: EMAIL_CODE_TTL_MS });
     assert.equal(keys.has(attemptsKey), false);
     assert.deepEqual(lockedResources, [`${codeKey}:send`]);
+    assert.equal(held.size, 0);
     assert.equal(table('Token').length, 1);
     assert.equal(table('Token')[0].tokenType, TokenType.VERIFICATION_TOKEN);
   });
 
-  it('leaves no valid code when the email fails', async () => {
-    const { state, keys } = createState();
+  it('leaves no valid code and no token when the email fails', async () => {
+    const { state, keys, held } = createState();
     await state.setKey(codeKey, '111111', EMAIL_CODE_TTL_MS);
     const { emailModule } = createEmail(async () => {
       throw new Error('smtp down');
@@ -115,22 +118,58 @@ describe('sendEmailVerification in code mode', () => {
       conduitCodeOf(errors.AUTH_EMAIL_DELIVERY_FAILED),
     );
     assert.equal(keys.has(codeKey), false);
+    assert.equal(table('Token').length, 0);
+    assert.equal(held.size, 0);
   });
 
-  it('keeps the stored code equal to the latest email when sends overlap', async () => {
+  it('gives up on a send that does not settle and frees the address', async () => {
+    const { state, keys, held } = createState();
+    const { emailModule } = createEmail(() => new Promise<void>(() => undefined));
+
+    await assert.rejects(
+      () => sendEmailVerification(sdkWith(state), emailModule, user, undefined, 10),
+      conduitCodeOf(errors.AUTH_EMAIL_DELIVERY_FAILED),
+    );
+    assert.equal(keys.has(codeKey), false);
+    assert.equal(table('Token').length, 0);
+    assert.equal(held.size, 0);
+  });
+
+  it('refuses an overlapping send without touching the running one', async () => {
     const { state, keys } = createState();
-    let calls = 0;
-    // without the lock the first send finishes last, after the second stored its code
-    const { emailModule, sent } = createEmail(async () => {
-      calls += 1;
-      await new Promise(resolve => setTimeout(resolve, calls === 1 ? 30 : 0));
-    });
+    let finishFirst!: () => void;
+    let firstStarted!: () => void;
+    const started = new Promise<void>(resolve => (firstStarted = resolve));
+    const { emailModule, sent } = createEmail(
+      () =>
+        new Promise<void>(resolve => {
+          finishFirst = resolve;
+          firstStarted();
+        }),
+    );
     const sdk = sdkWith(state);
 
-    await Promise.all([
-      sendEmailVerification(sdk, emailModule, user),
-      sendEmailVerification(sdk, emailModule, user),
-    ]);
+    const first = sendEmailVerification(sdk, emailModule, user);
+    await started;
+    await assert.rejects(
+      () => sendEmailVerification(sdk, emailModule, user),
+      conduitCodeOf(errors.VERIFICATION_RESEND_THROTTLED),
+    );
+    finishFirst();
+    await first;
+
+    assert.equal(sent.length, 1);
+    assert.equal(keys.get(codeKey)?.value, sent[0].params.variables.code);
+    assert.equal(table('Token').length, 1);
+  });
+
+  it('accepts the next send once the previous one finished', async () => {
+    const { state, keys } = createState();
+    const { emailModule, sent } = createEmail();
+    const sdk = sdkWith(state);
+
+    await sendEmailVerification(sdk, emailModule, user);
+    await sendEmailVerification(sdk, emailModule, user);
 
     assert.equal(sent.length, 2);
     assert.equal(keys.get(codeKey)?.value, sent[1].params.variables.code);
@@ -165,7 +204,7 @@ describe('sendEmailVerification in link mode', () => {
     );
   });
 
-  it('reports a failed send as a delivery error', async () => {
+  it('reports a failed send as a delivery error and removes the token', async () => {
     const { emailModule } = createEmail(async () => {
       throw new Error('smtp down');
     });
@@ -174,5 +213,6 @@ describe('sendEmailVerification in link mode', () => {
       () => sendEmailVerification(sdkWith(null), emailModule, user),
       conduitCodeOf(errors.AUTH_EMAIL_DELIVERY_FAILED),
     );
+    assert.equal(table('Token').length, 0);
   });
 });
