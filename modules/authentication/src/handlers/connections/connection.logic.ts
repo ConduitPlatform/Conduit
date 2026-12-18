@@ -130,16 +130,15 @@ export type UserResolution =
  *    trusted, account linking is on, the remote verified the email and the local account
  *    is verified and active; otherwise the login is refused (a second account with the
  *    same email is never created);
- *  - otherwise a new user is registered. The email lands on the user (and counts as
- *    verified) only when the connection is trusted and the remote verified it: an
- *    untrusted issuer must not mint accounts holding an address it cannot vouch for, or
- *    a later built-in provider login with that address would link to it.
+ *  - otherwise a new user is registered with the remote email. It counts as verified only
+ *    when the connection is trusted and the remote verified it; otherwise the user has to
+ *    confirm it, since built-in providers only link into verified accounts.
  */
 export function decideUserResolution(input: UserResolutionInput): UserResolution {
   if (input.identityExists) return { action: 'identity' };
   if (!input.email || !input.emailHolder) {
     const trusted = Boolean(input.email) && input.trustEmail && input.emailVerified;
-    return { action: 'register', isVerified: trusted, storeEmail: trusted };
+    return { action: 'register', isVerified: trusted, storeEmail: Boolean(input.email) };
   }
   if (!input.emailHolder.active) return { action: 'reject', error: 'USER_BLOCKED' };
   if (!(input.trustEmail && input.accountLinking && input.emailVerified)) {

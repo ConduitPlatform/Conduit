@@ -198,19 +198,19 @@ describe('decideUserResolution', () => {
     });
   });
 
-  it('never stores or verifies an email the remote did not verify', () => {
+  it('stores an email the remote did not verify as unverified', () => {
     assert.deepEqual(decide({ emailHolder: null, emailVerified: false }), {
       action: 'register',
       isVerified: false,
-      storeEmail: false,
+      storeEmail: true,
     });
   });
 
-  it('never stores or verifies the email of an untrusted connection', () => {
+  it('stores the email of an untrusted connection as unverified', () => {
     assert.deepEqual(decide({ emailHolder: null, trustEmail: false }), {
       action: 'register',
       isVerified: false,
-      storeEmail: false,
+      storeEmail: true,
     });
   });
 

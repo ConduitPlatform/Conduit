@@ -293,19 +293,19 @@ describe('callback: registration and login', () => {
     assert.equal(provided[0].options.user._id, provided[1].options.user._id);
   });
 
-  it('registers an unverified remote email as a user without email', async () => {
+  it('registers an unverified remote email as an unverified user email', async () => {
     trustConnection();
     remote.claims.email_verified = false;
     await callback((await start()).state);
     assert.equal(table('User')[0].isVerified, false);
-    assert.equal(table('User')[0].email, undefined);
+    assert.equal(table('User')[0].email, 'new@b.co');
     assert.equal(table('ExternalIdentity')[0].email, 'new@b.co');
   });
 
-  it('does not store the email nor verify the user of an untrusted connection', async () => {
+  it('stores the email of an untrusted connection unverified', async () => {
     await callback((await start()).state);
     const user = table('User')[0];
-    assert.equal(user.email, undefined);
+    assert.equal(user.email, 'new@b.co');
     assert.equal(user.isVerified, false);
     assert.equal(table('ExternalIdentity')[0].email, 'new@b.co');
     assert.equal(provided.length, 1);
