@@ -88,6 +88,8 @@ export class OidcRequestHandlers {
       issuer: ctx.issuer,
       realm: issuerRealmSlug(ctx),
       consentRequired: await consentRequiredFor(loaded, String(user._id)),
+      prompt: request.prompt ?? [],
+      maxAge: request.maxAge ?? null,
       expiresAt: request.expiresAt,
     };
   }

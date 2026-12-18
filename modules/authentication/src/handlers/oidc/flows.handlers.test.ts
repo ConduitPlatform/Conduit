@@ -354,6 +354,19 @@ describe('login app routes', () => {
     assert.equal(res.issuer, GLOBAL_ISSUER);
     assert.equal(res.realm, null);
     assert.equal(res.consentRequired, true);
+    assert.deepEqual(res.prompt, []);
+    assert.equal(res.maxAge, null);
+  });
+
+  it('exposes prompt and max_age so the login app can force a fresh sign-in', async () => {
+    seedClient();
+    const user = seedUser();
+    const id = await pendingRequest({ prompt: 'login', max_age: '1' });
+    const res = (await requests.getRequest(
+      call({ params: { id }, context: sessionContext(user) }),
+    )) as Doc;
+    assert.deepEqual(res.prompt, ['login']);
+    assert.equal(res.maxAge, 1);
   });
 
   it('reports no consent needed for a first-party client in skipFirstParty mode', async () => {

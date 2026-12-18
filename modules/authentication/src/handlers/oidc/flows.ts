@@ -134,6 +134,18 @@ export class OidcFlowHandlers {
         handler: (call, realm) => this.authorizeHandlers.authorize(call, realm),
       },
       {
+        path: 'authorize',
+        action: ConduitRouteActions.POST,
+        name: 'OidcAuthorizePost',
+        description:
+          'OAuth authorization endpoint, form-serialized POST variant (OpenID Connect Core 3.1.2.1).',
+        bodyParams: authorizeQuery,
+        rateLimit: OIDC_AUTHORIZE,
+        returnName: 'OidcErrorResponse',
+        returnFields: errorFields,
+        handler: (call, realm) => this.authorizeHandlers.authorize(call, realm),
+      },
+      {
         path: 'resume',
         action: ConduitRouteActions.GET,
         name: 'OidcResume',
@@ -277,6 +289,8 @@ export class OidcFlowHandlers {
         issuer: ConduitString.Required,
         realm: ConduitString.Optional,
         consentRequired: ConduitBoolean.Required,
+        prompt: [ConduitString.Required],
+        maxAge: ConduitNumber.Optional,
         expiresAt: ConduitDate.Required,
       }),
       (call: ParsedRouterRequest) => this.requestHandlers.getRequest(call),
