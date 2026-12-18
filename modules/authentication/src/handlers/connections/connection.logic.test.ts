@@ -194,23 +194,20 @@ describe('decideUserResolution', () => {
     assert.deepEqual(decide({ emailHolder: null }), {
       action: 'register',
       isVerified: true,
-      storeEmail: true,
     });
   });
 
-  it('stores an email the remote did not verify as unverified', () => {
+  it('registers an email the remote did not verify as unverified', () => {
     assert.deepEqual(decide({ emailHolder: null, emailVerified: false }), {
       action: 'register',
       isVerified: false,
-      storeEmail: true,
     });
   });
 
-  it('stores the email of an untrusted connection as unverified', () => {
+  it('registers an untrusted connection as unverified', () => {
     assert.deepEqual(decide({ emailHolder: null, trustEmail: false }), {
       action: 'register',
       isVerified: false,
-      storeEmail: true,
     });
   });
 
@@ -218,7 +215,6 @@ describe('decideUserResolution', () => {
     assert.deepEqual(decide({ email: undefined, emailHolder: null }), {
       action: 'register',
       isVerified: false,
-      storeEmail: false,
     });
   });
 });

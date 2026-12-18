@@ -120,7 +120,7 @@ export type UserResolutionError =
 export type UserResolution =
   | { action: 'identity' }
   | { action: 'link' }
-  | { action: 'register'; isVerified: boolean; storeEmail: boolean }
+  | { action: 'register'; isVerified: boolean }
   | { action: 'reject'; error: UserResolutionError };
 
 /**
@@ -130,15 +130,16 @@ export type UserResolution =
  *    trusted, account linking is on, the remote verified the email and the local account
  *    is verified and active; otherwise the login is refused (a second account with the
  *    same email is never created);
- *  - otherwise a new user is registered with the remote email. It counts as verified only
- *    when the connection is trusted and the remote verified it; otherwise the user has to
- *    confirm it, since built-in providers only link into verified accounts.
+ *  - otherwise a new user is registered. The remote email goes on the user, verified, only
+ *    when the connection is trusted and the remote verified it. Any other email stays on the
+ *    linked identity: an unverified address on the user would let whoever claims it first
+ *    capture the real owner's sign-in (magic link, invitations, sign-up).
  */
 export function decideUserResolution(input: UserResolutionInput): UserResolution {
   if (input.identityExists) return { action: 'identity' };
   if (!input.email || !input.emailHolder) {
     const trusted = Boolean(input.email) && input.trustEmail && input.emailVerified;
-    return { action: 'register', isVerified: trusted, storeEmail: Boolean(input.email) };
+    return { action: 'register', isVerified: trusted };
   }
   if (!input.emailHolder.active) return { action: 'reject', error: 'USER_BLOCKED' };
   if (!(input.trustEmail && input.accountLinking && input.emailVerified)) {

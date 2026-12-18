@@ -479,7 +479,7 @@ export class ConduitOAuthHandlers {
         invitationToken: context.invitationToken,
         anonymousUser,
         realmCtx,
-        email: decision.storeEmail ? identity.email : undefined,
+        email: decision.isVerified ? identity.email : undefined,
         userFields: {},
         isVerified: decision.isVerified,
       });
