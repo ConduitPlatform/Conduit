@@ -154,6 +154,7 @@ export async function startLoginStub(port, providerClientUrl) {
   const sessions = new Map();
   const stub = {
     readDetails: false,
+    freshLoginForReauth: false,
     consent: 'granted',
     creds: null,
     outcome: null,
@@ -172,14 +173,15 @@ export async function startLoginStub(port, providerClientUrl) {
       if (!id || !email) return reply(400, { error: 'stub not armed' });
       // one sign-in per user: the login routes are rate limited to 30 per 15 minutes
       const key = `${realm ?? ''}:${email}`;
-      let login = sessions.get(key);
-      if (!login) {
-        login = await http(`${providerClientUrl}/authentication/local`, {
+      const signIn = async () => {
+        const res = await http(`${providerClientUrl}/authentication/local`, {
           method: 'POST',
           json: { email, password, ...(realm ? { realm } : {}) },
         });
-        if (login.status === 200) sessions.set(key, login);
-      }
+        if (res.status === 200) sessions.set(key, Object.assign(res, { at: Date.now() }));
+        return res;
+      };
+      let login = sessions.get(key) ?? (await signIn());
       if (login.status !== 200) {
         stub.outcome = {
           ok: false,
@@ -189,10 +191,10 @@ export async function startLoginStub(port, providerClientUrl) {
         };
         return reply(401, stub.outcome);
       }
-      const auth = { authorization: `Bearer ${login.body.accessToken}` };
+      let auth = { authorization: `Bearer ${login.body.accessToken}` };
       // the request routes are rate limited too (60 per 15 minutes): only read the details when asked
       let details = { status: 200, body: null };
-      if (stub.readDetails) {
+      if (stub.readDetails || stub.freshLoginForReauth) {
         details = await http(`${providerClientUrl}/authentication/oauth/requests/${id}`, {
           headers: auth,
         });
@@ -206,14 +208,25 @@ export async function startLoginStub(port, providerClientUrl) {
           return reply(403, stub.outcome);
         }
       }
-      const done = await http(
-        `${providerClientUrl}/authentication/oauth/requests/${id}/complete`,
-        {
+      const complete = () =>
+        http(`${providerClientUrl}/authentication/oauth/requests/${id}/complete`, {
           method: 'POST',
           headers: auth,
           json: { consent: stub.consent ?? 'granted' },
-        },
-      );
+        });
+      const reauth =
+        stub.freshLoginForReauth &&
+        (details.body?.prompt?.includes('login') ||
+          (details.body?.maxAge != null &&
+            Date.now() - (login.at ?? 0) > details.body.maxAge * 1000));
+      if (reauth) {
+        // prompt=login and max_age need a sign-in newer than the cached one
+        sessions.delete(key);
+        login = await signIn();
+        if (login.status === 200)
+          auth = { authorization: `Bearer ${login.body.accessToken}` };
+      }
+      const done = await complete();
       if (done.status !== 200) {
         stub.outcome = {
           ok: false,
