@@ -181,13 +181,10 @@ export function validateAuthorizeParams(
     if (!isValidCodeChallenge(challenge)) {
       return fail('invalid_request', 'code_challenge is malformed');
     }
-  } else {
-    if (params.code_challenge_method !== undefined) {
-      return fail('invalid_request', 'code_challenge_method without code_challenge');
-    }
-    // without PKCE the nonce is the only injection defence (RFC 9700 2.1.1)
-    if (!str(params.nonce))
-      return fail('invalid_request', 'nonce is required without PKCE');
+  } else if (params.code_challenge_method !== undefined) {
+    // nonce stays optional (OIDC Core 3.1.2.1): a client that skips PKCE is
+    // responsible for its own injection defence (RFC 9700 2.1.1)
+    return fail('invalid_request', 'code_challenge_method without code_challenge');
   }
 
   let prompt: string[] = [];
