@@ -26,6 +26,8 @@ export interface OAuthClientFields {
   allowedScopes: string[];
   tokenEndpointAuthMethod: TokenEndpointAuthMethod;
   firstParty: boolean;
+  /** false lets a confidential client skip PKCE; public clients always need it. */
+  requirePkce: boolean;
   disabled: boolean;
 }
 
@@ -163,6 +165,13 @@ function resolveAuthMethod(
   return method;
 }
 
+function resolveRequirePkce(type: OAuthClientType, value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'boolean') invalid('requirePkce must be a boolean');
+  if (!value && type === 'public') invalid('Public clients must use PKCE');
+  return value;
+}
+
 export function buildClientCreate(input: Record<string, unknown>): OAuthClientFields {
   const type = validateType(input.type);
   return {
@@ -176,6 +185,7 @@ export function buildClientCreate(input: Record<string, unknown>): OAuthClientFi
         : validateScopes(input.allowedScopes),
     tokenEndpointAuthMethod: resolveAuthMethod(type, input.tokenEndpointAuthMethod),
     firstParty: input.firstParty === true,
+    requirePkce: resolveRequirePkce(type, input.requirePkce),
     disabled: input.disabled === true,
   };
 }
@@ -187,6 +197,7 @@ export const PATCHABLE_FIELDS = [
   'allowedScopes',
   'tokenEndpointAuthMethod',
   'firstParty',
+  'requirePkce',
   'disabled',
 ] as const;
 
@@ -213,6 +224,9 @@ export function buildClientPatch(
     );
   }
   if (input.firstParty !== undefined) patch.firstParty = input.firstParty === true;
+  if (input.requirePkce !== undefined) {
+    patch.requirePkce = resolveRequirePkce(existing.type, input.requirePkce);
+  }
   if (input.disabled !== undefined) patch.disabled = input.disabled === true;
   return patch;
 }
@@ -229,6 +243,7 @@ export function toOAuthClientDto(client: OAuthClientRecord) {
     allowedScopes: [...client.allowedScopes],
     tokenEndpointAuthMethod: client.tokenEndpointAuthMethod,
     firstParty: client.firstParty === true,
+    requirePkce: client.requirePkce !== false,
     disabled: client.disabled === true,
     createdAt: client.createdAt,
     updatedAt: client.updatedAt,

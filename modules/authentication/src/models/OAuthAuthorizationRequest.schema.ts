@@ -18,8 +18,9 @@ const schema: ConduitModel = {
   scope: { type: TYPE.JSON, required: true },
   state: { type: TYPE.String, required: false },
   nonce: { type: TYPE.String, required: false },
-  codeChallenge: { type: TYPE.String, required: true },
-  codeChallengeMethod: { type: TYPE.String, required: true },
+  // absent when the client does not require PKCE and sent no challenge
+  codeChallenge: { type: TYPE.String, required: false },
+  codeChallengeMethod: { type: TYPE.String, required: false },
   prompt: { type: TYPE.JSON, required: false },
   maxAge: { type: TYPE.Number, required: false },
   browserBindingHash: { type: TYPE.String, required: true },
@@ -72,8 +73,8 @@ export class OAuthAuthorizationRequest extends ConduitActiveSchema<OAuthAuthoriz
   scope: string[];
   state?: string | null;
   nonce?: string | null;
-  codeChallenge: string;
-  codeChallengeMethod: 'S256';
+  codeChallenge?: string | null;
+  codeChallengeMethod?: 'S256' | null;
   prompt?: string[] | null;
   maxAge?: number | null;
   browserBindingHash: string;

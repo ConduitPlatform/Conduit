@@ -25,6 +25,8 @@ const schema: ConduitModel = {
     required: true,
   },
   firstParty: { type: TYPE.Boolean, default: false },
+  // clients stored before this field existed read as true
+  requirePkce: { type: TYPE.Boolean, default: true },
   disabled: { type: TYPE.Boolean, default: false },
   createdAt: TYPE.Date,
   updatedAt: TYPE.Date,
@@ -67,6 +69,7 @@ export class OAuthClient extends ConduitActiveSchema<OAuthClient> {
   allowedScopes: string[];
   tokenEndpointAuthMethod: 'client_secret_basic' | 'client_secret_post' | 'none';
   firstParty: boolean;
+  requirePkce?: boolean;
   disabled: boolean;
   createdAt: Date;
   updatedAt: Date;

@@ -151,8 +151,9 @@ export class OidcTokenHandlers {
     if (typeof redirectUri !== 'string' || redirectUri === '') {
       throw new OAuthProtocolError('invalid_request', 'redirect_uri is required');
     }
-    if (typeof verifier !== 'string' || verifier === '') {
-      throw new OAuthProtocolError('invalid_request', 'code_verifier is required');
+    const hasVerifier = typeof verifier === 'string' && verifier !== '';
+    if (verifier !== undefined && !hasVerifier) {
+      throw new OAuthProtocolError('invalid_request', 'code_verifier is invalid');
     }
     const codeHash = sha256Hex(code);
     const found = await findAuthorizationCode(codeHash);
@@ -168,8 +169,19 @@ export class OidcTokenHandlers {
     }
     if (found.redirectUri !== redirectUri)
       throw invalidGrant('redirect_uri does not match');
-    if (!verifyPkce(verifier, found.codeChallenge))
-      throw invalidGrant('PKCE verification failed');
+    if (found.codeChallenge) {
+      if (!hasVerifier) {
+        throw new OAuthProtocolError('invalid_request', 'code_verifier is required');
+      }
+      if (!verifyPkce(verifier, found.codeChallenge))
+        throw invalidGrant('PKCE verification failed');
+    } else if (hasVerifier) {
+      // a verifier for a code issued without a challenge is a downgrade attempt (RFC 9700 2.1.1)
+      throw invalidGrant('code_verifier sent for a code issued without PKCE');
+    } else if (client.requirePkce !== false) {
+      // the admin turned PKCE back on after this code was issued
+      throw invalidGrant('PKCE is required for this client');
+    }
     const claim = await claimAuthorizationCode(codeHash);
     if (claim.status === 'expired') {
       throw invalidGrant('The authorization code is invalid or expired');

@@ -39,6 +39,7 @@ const bodyParams = {
   allowedScopes: [ConduitString.Required],
   tokenEndpointAuthMethod: ConduitString.Optional,
   firstParty: ConduitBoolean.Optional,
+  requirePkce: ConduitBoolean.Optional,
   disabled: ConduitBoolean.Optional,
 };
 

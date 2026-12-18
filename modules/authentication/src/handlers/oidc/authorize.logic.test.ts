@@ -172,6 +172,32 @@ describe('authorize: protocol parameters (redirected errors)', () => {
     assert.equal(failure({ code_challenge: 'short' }).error, 'invalid_request');
   });
 
+  it('lets a client with requirePkce off skip PKCE, but checks a challenge it sends', () => {
+    const relaxed = { ...client, requirePkce: false };
+    const skipped = validateAuthorizeParams(
+      { ...base, code_challenge: undefined, code_challenge_method: undefined },
+      relaxed,
+      server,
+    );
+    assert.equal(skipped.ok, true);
+    const request = (skipped as Extract<typeof skipped, { ok: true }>).request;
+    assert.equal(request.codeChallenge, undefined);
+    assert.equal(request.codeChallengeMethod, undefined);
+    for (const overrides of [
+      { code_challenge: 'short' },
+      { code_challenge_method: 'plain' },
+      { code_challenge: undefined },
+    ]) {
+      const result = validateAuthorizeParams({ ...base, ...overrides }, relaxed, server);
+      assert.equal(result.ok, false);
+    }
+    const kept = validateAuthorizeParams(base, relaxed, server);
+    assert.equal(
+      (kept as Extract<typeof kept, { ok: true }>).request.codeChallenge,
+      challenge,
+    );
+  });
+
   it('validates prompt and max_age', () => {
     assert.equal(failure({ prompt: 'select_account' }).error, 'invalid_request');
     assert.equal(failure({ prompt: 'none login' }).error, 'invalid_request');

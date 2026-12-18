@@ -20,7 +20,8 @@ const schema: ConduitModel = {
   redirectUri: { type: TYPE.String, required: true },
   scope: { type: TYPE.JSON, required: true },
   nonce: { type: TYPE.String, required: false },
-  codeChallenge: { type: TYPE.String, required: true },
+  // absent when the client does not require PKCE and sent no challenge
+  codeChallenge: { type: TYPE.String, required: false },
   authTime: { type: TYPE.Number, required: true },
   amr: { type: TYPE.JSON, required: false },
   sid: { type: TYPE.String, required: false },
@@ -64,7 +65,7 @@ export class OAuthAuthorizationCode extends ConduitActiveSchema<OAuthAuthorizati
   redirectUri: string;
   scope: string[];
   nonce?: string | null;
-  codeChallenge: string;
+  codeChallenge?: string | null;
   authTime: number;
   amr?: string[] | null;
   sid?: string | null;

@@ -707,6 +707,39 @@ describe('token: authorization_code', () => {
     assert.equal(table('OAuthGrant').length, 0);
   });
 
+  it('lets a client with requirePkce off redeem a code without PKCE', async () => {
+    seedClient({ requirePkce: false });
+    const user = seedUser();
+    const noPkce = { code_challenge: undefined, code_challenge_method: undefined };
+    const plain = await login(user, { params: noPkce });
+    const plainCode = urlOf(plain.resumed).searchParams.get('code')!;
+    assert.equal(table('OAuthAuthorizationCode')[0].codeChallenge, undefined);
+    // a verifier for a code issued without a challenge is refused (downgrade)
+    assert.equal(body(await redeem(plainCode)).error, 'invalid_grant');
+    assert.equal((await redeem(plainCode, { code_verifier: undefined })).statusCode, 200);
+
+    // a challenge the client does send is still enforced
+    const withPkce = await login(user);
+    const pkceCode = urlOf(withPkce.resumed).searchParams.get('code')!;
+    assert.equal(
+      body(await redeem(pkceCode, { code_verifier: undefined })).error,
+      'invalid_request',
+    );
+    assert.equal((await redeem(pkceCode)).statusCode, 200);
+  });
+
+  it('refuses a code without PKCE once the client requires it again', async () => {
+    const client = seedClient({ requirePkce: false });
+    const { resumed } = await login(seedUser(), {
+      params: { code_challenge: undefined, code_challenge_method: undefined },
+    });
+    (client as Doc).requirePkce = true;
+    const response = await redeem(urlOf(resumed).searchParams.get('code')!, {
+      code_verifier: undefined,
+    });
+    assert.equal(body(response).error, 'invalid_grant');
+  });
+
   it('does not burn the code on a wrong redirect_uri, verifier or client', async () => {
     seedClient();
     seedClient({

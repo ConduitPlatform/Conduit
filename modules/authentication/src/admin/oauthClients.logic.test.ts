@@ -119,7 +119,18 @@ describe('buildClientCreate', () => {
       'offline_access',
     ]);
     assert.equal(fields.firstParty, false);
+    assert.equal(fields.requirePkce, true);
     assert.equal(fields.disabled, false);
+  });
+
+  it('lets only confidential clients turn PKCE off', () => {
+    assert.equal(buildClientCreate({ ...base, requirePkce: false }).requirePkce, false);
+    invalid(() => buildClientCreate({ ...base, type: 'public', requirePkce: false }));
+    invalid(() => buildClientCreate({ ...base, requirePkce: 'no' }));
+    assert.equal(
+      buildClientCreate({ ...base, type: 'public', requirePkce: true }).requirePkce,
+      true,
+    );
   });
 
   it('forces none for public clients and refuses a secret method', () => {
@@ -165,6 +176,10 @@ describe('buildClientPatch', () => {
       ),
     );
     assert.deepEqual(buildClientPatch({ type: 'public' }, { logo: '' }), { logo: null });
+    invalid(() => buildClientPatch({ type: 'public' }, { requirePkce: false }));
+    assert.deepEqual(buildClientPatch({ type: 'confidential' }, { requirePkce: false }), {
+      requirePkce: false,
+    });
   });
 });
 
@@ -210,6 +225,7 @@ describe('toOAuthClientDto', () => {
       'name',
       'realm',
       'redirectUris',
+      'requirePkce',
       'tokenEndpointAuthMethod',
       'type',
       'updatedAt',

@@ -9,6 +9,8 @@ export type AuthorizeClient = {
   disabled?: boolean;
   redirectUris: string[];
   allowedScopes: string[];
+  /** Missing means required. */
+  requirePkce?: boolean;
 };
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
@@ -72,8 +74,9 @@ export type AuthorizeRequestFields = {
   scope: string[];
   state?: string;
   nonce?: string;
-  codeChallenge: string;
-  codeChallengeMethod: 'S256';
+  /** Absent only for a client that does not require PKCE and sent no challenge. */
+  codeChallenge?: string;
+  codeChallengeMethod?: 'S256';
   prompt: string[];
   maxAge?: number;
 };
@@ -115,7 +118,7 @@ export function resolveScopes(
  */
 export function validateAuthorizeParams(
   params: AuthorizeParams,
-  client: Pick<AuthorizeClient, 'allowedScopes'>,
+  client: Pick<AuthorizeClient, 'allowedScopes' | 'requirePkce'>,
   server: { allowedScopes: readonly string[]; offlineAccess: boolean },
 ): AuthorizeValidation {
   const fail = (error: OAuthErrorCode, description: string): AuthorizeValidation => ({
@@ -159,13 +162,20 @@ export function validateAuthorizeParams(
   if (!resolved.ok) return fail('invalid_scope', resolved.description);
 
   const challenge = params.code_challenge;
-  if (!str(challenge))
-    return fail('invalid_request', 'code_challenge is required (PKCE)');
-  if (params.code_challenge_method !== 'S256') {
-    return fail('invalid_request', 'code_challenge_method must be S256');
-  }
-  if (!isValidCodeChallenge(challenge)) {
-    return fail('invalid_request', 'code_challenge is malformed');
+  // a client may skip PKCE only when its admin turned requirePkce off; a challenge it
+  // does send is still checked, and binds the code like any other
+  const usePkce = str(challenge) !== undefined || client.requirePkce !== false;
+  if (usePkce) {
+    if (!str(challenge))
+      return fail('invalid_request', 'code_challenge is required (PKCE)');
+    if (params.code_challenge_method !== 'S256') {
+      return fail('invalid_request', 'code_challenge_method must be S256');
+    }
+    if (!isValidCodeChallenge(challenge)) {
+      return fail('invalid_request', 'code_challenge is malformed');
+    }
+  } else if (params.code_challenge_method !== undefined) {
+    return fail('invalid_request', 'code_challenge_method without code_challenge');
   }
 
   let prompt: string[] = [];
@@ -204,8 +214,10 @@ export function validateAuthorizeParams(
       scope: resolved.scope,
       state: str(params.state),
       nonce: str(params.nonce),
-      codeChallenge: challenge as string,
-      codeChallengeMethod: 'S256',
+      ...(usePkce && {
+        codeChallenge: challenge as string,
+        codeChallengeMethod: 'S256' as const,
+      }),
       prompt,
       maxAge,
     },
