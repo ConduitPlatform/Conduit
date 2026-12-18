@@ -194,6 +194,34 @@ describe('account state answers', () => {
     assert.equal(emails.length, 0);
   });
 
+  it('answers a resend the same while another send for the address is running', async () => {
+    table('User').push({
+      _id: 'u-new',
+      email: 'new@example.com',
+      isVerified: false,
+      active: true,
+    });
+    const config = ConfigController.getInstance().config;
+    config.local.verification.method = 'code';
+    const busySdk = {
+      ...grpcSdk,
+      state: {
+        usingLock: async () => {
+          throw new ModuleError(errors.VERIFICATION_RESEND_THROTTLED);
+        },
+      },
+    } as unknown as ConduitGrpcSdk;
+    const busyHandlers = new LocalHandlers(busySdk);
+
+    const unknown = await handlers.resendVerificationEmail(
+      call({ email: 'missing@example.com' }),
+    );
+    const busy = await busyHandlers.resendVerificationEmail(
+      call({ email: 'new@example.com' }),
+    );
+    assert.equal(busy, unknown);
+  });
+
   it('classifies account state errors only', () => {
     assert.equal(
       isAccountStateError(new ModuleError(errors.ANONYMOUS_USER_NOT_ELIGIBLE)),

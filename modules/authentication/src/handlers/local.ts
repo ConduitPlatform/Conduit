@@ -14,6 +14,7 @@ import {
   ConduitRouteActions,
   ConduitRouteReturnDefinition,
   Email,
+  hasConduitCode,
   Indexable,
   ParsedRouterRequest,
   UnparsedRouterResponse,
@@ -815,7 +816,11 @@ export class LocalHandlers implements IAuthenticationStrategy {
         tokenType: TokenType.VERIFICATION_TOKEN,
       });
     }
-    await this.handleEmailVerification(user);
+    await this.handleEmailVerification(user).catch(e => {
+      // another send for this address is running: answer like every other resend, or
+      // the error would reveal that the address has an account
+      if (!hasConduitCode(e, errors.VERIFICATION_RESEND_THROTTLED)) throw e;
+    });
     return message;
   }
 
