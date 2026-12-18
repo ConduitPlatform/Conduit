@@ -41,10 +41,11 @@ export default {
       format: 'Boolean',
       default: true,
     },
+    // Changes apply as the existing rate-limit windows expire, not instantly.
     rateLimits: {
       authorize: {
         maxRequests: {
-          doc: 'Per-IP request limit of the OIDC authorize routes (1 to 100000).',
+          doc: 'Per-IP request limit of the OIDC authorize routes (1 to 100000), counted separately for GET and POST. Changes apply as existing windows expire.',
           format: 'Number',
           default: 120,
         },

@@ -9,7 +9,8 @@ export type AuthorizeClient = {
   disabled?: boolean;
   redirectUris: string[];
   allowedScopes: string[];
-  /** Missing means required. */
+  clientType?: 'confidential' | 'public';
+  /** Missing means required. Public clients always need PKCE. */
   requirePkce?: boolean;
 };
 
@@ -118,7 +119,7 @@ export function resolveScopes(
  */
 export function validateAuthorizeParams(
   params: AuthorizeParams,
-  client: Pick<AuthorizeClient, 'allowedScopes' | 'requirePkce'>,
+  client: Pick<AuthorizeClient, 'allowedScopes' | 'requirePkce' | 'clientType'>,
   server: { allowedScopes: readonly string[]; offlineAccess: boolean },
 ): AuthorizeValidation {
   const fail = (error: OAuthErrorCode, description: string): AuthorizeValidation => ({
@@ -161,21 +162,28 @@ export function validateAuthorizeParams(
   );
   if (!resolved.ok) return fail('invalid_scope', resolved.description);
 
-  const challenge = params.code_challenge;
-  // a client may skip PKCE only when its admin turned requirePkce off; a challenge it
-  // does send is still checked, and binds the code like any other
-  const usePkce = str(challenge) !== undefined || client.requirePkce !== false;
+  const challenge = str(params.code_challenge);
+  // only a confidential client whose admin turned requirePkce off may skip PKCE; a
+  // challenge it does send is still checked, and binds the code like any other
+  const usePkce =
+    challenge !== undefined ||
+    client.clientType === 'public' ||
+    client.requirePkce !== false;
   if (usePkce) {
-    if (!str(challenge))
-      return fail('invalid_request', 'code_challenge is required (PKCE)');
+    if (!challenge) return fail('invalid_request', 'code_challenge is required (PKCE)');
     if (params.code_challenge_method !== 'S256') {
       return fail('invalid_request', 'code_challenge_method must be S256');
     }
     if (!isValidCodeChallenge(challenge)) {
       return fail('invalid_request', 'code_challenge is malformed');
     }
-  } else if (params.code_challenge_method !== undefined) {
-    return fail('invalid_request', 'code_challenge_method without code_challenge');
+  } else {
+    if (params.code_challenge_method !== undefined) {
+      return fail('invalid_request', 'code_challenge_method without code_challenge');
+    }
+    // without PKCE the nonce is the only injection defence (RFC 9700 2.1.1)
+    if (!str(params.nonce))
+      return fail('invalid_request', 'nonce is required without PKCE');
   }
 
   let prompt: string[] = [];
@@ -214,8 +222,8 @@ export function validateAuthorizeParams(
       scope: resolved.scope,
       state: str(params.state),
       nonce: str(params.nonce),
-      ...(usePkce && {
-        codeChallenge: challenge as string,
+      ...(challenge && {
+        codeChallenge: challenge,
         codeChallengeMethod: 'S256' as const,
       }),
       prompt,

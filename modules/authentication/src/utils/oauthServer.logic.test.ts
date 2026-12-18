@@ -86,6 +86,15 @@ describe('oauthServer patch validation', () => {
     assert.ok(pickOAuthServerPatch('x', realm).error);
   });
 
+  it('rateLimits is global only', () => {
+    const limits = { token: { maxRequests: 5 } };
+    assert.ok(pickOAuthServerPatch({ rateLimits: limits }, realm).error);
+    assert.equal(
+      pickOAuthServerPatch({ rateLimits: limits }, { realm: false }).error,
+      null,
+    );
+  });
+
   it('allowGuests is realm only', () => {
     assert.ok(pickOAuthServerPatch({ allowGuests: true }, { realm: false }).error);
     assert.equal(pickOAuthServerPatch({ allowGuests: true }, realm).error, null);

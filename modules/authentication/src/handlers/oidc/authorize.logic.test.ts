@@ -175,7 +175,12 @@ describe('authorize: protocol parameters (redirected errors)', () => {
   it('lets a client with requirePkce off skip PKCE, but checks a challenge it sends', () => {
     const relaxed = { ...client, requirePkce: false };
     const skipped = validateAuthorizeParams(
-      { ...base, code_challenge: undefined, code_challenge_method: undefined },
+      {
+        ...base,
+        nonce: 'n1',
+        code_challenge: undefined,
+        code_challenge_method: undefined,
+      },
       relaxed,
       server,
     );
@@ -195,6 +200,45 @@ describe('authorize: protocol parameters (redirected errors)', () => {
     assert.equal(
       (kept as Extract<typeof kept, { ok: true }>).request.codeChallenge,
       challenge,
+    );
+  });
+
+  it('requires a nonce when PKCE is skipped', () => {
+    const noPkce = {
+      ...base,
+      code_challenge: undefined,
+      code_challenge_method: undefined,
+    };
+    const result = validateAuthorizeParams(
+      noPkce,
+      { ...client, requirePkce: false },
+      server,
+    );
+    assert.deepEqual(result, {
+      ok: false,
+      error: 'invalid_request',
+      description: 'nonce is required without PKCE',
+    });
+    // with PKCE the nonce stays optional
+    assert.equal(validateAuthorizeParams(base, client, server).ok, true);
+  });
+
+  it('never lets a public client skip PKCE', () => {
+    const noPkce = {
+      ...base,
+      nonce: 'n1',
+      code_challenge: undefined,
+      code_challenge_method: undefined,
+    };
+    const result = validateAuthorizeParams(
+      noPkce,
+      { ...client, clientType: 'public', requirePkce: false },
+      server,
+    );
+    assert.equal(result.ok, false);
+    assert.equal(
+      (result as Extract<typeof result, { ok: false }>).description,
+      'code_challenge is required (PKCE)',
     );
   });
 

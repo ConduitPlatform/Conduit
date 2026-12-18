@@ -740,6 +740,24 @@ describe('token: authorization_code', () => {
     assert.equal(body(response).error, 'invalid_grant');
   });
 
+  it('refuses a code without PKCE for a public client despite requirePkce off', async () => {
+    const client = seedClient({ requirePkce: false });
+    const { resumed } = await login(seedUser(), {
+      params: { code_challenge: undefined, code_challenge_method: undefined },
+    });
+    Object.assign(client, {
+      clientType: 'public',
+      tokenEndpointAuthMethod: 'none',
+      clientSecretHash: undefined,
+    });
+    const response = await redeem(
+      urlOf(resumed).searchParams.get('code')!,
+      { code_verifier: undefined, client_id: 'client1' },
+      {},
+    );
+    assert.equal(body(response).error, 'invalid_grant');
+  });
+
   it('does not burn the code on a wrong redirect_uri, verifier or client', async () => {
     seedClient();
     seedClient({

@@ -223,8 +223,16 @@ export async function startLoginStub(port, providerClientUrl) {
         // prompt=login and max_age need a sign-in newer than the cached one
         sessions.delete(key);
         login = await signIn();
-        if (login.status === 200)
-          auth = { authorization: `Bearer ${login.body.accessToken}` };
+        if (login.status !== 200) {
+          stub.outcome = {
+            ok: false,
+            stage: 'login',
+            status: login.status,
+            code: login.body?.conduitCode,
+          };
+          return reply(401, stub.outcome);
+        }
+        auth = { authorization: `Bearer ${login.body.accessToken}` };
       }
       const done = await complete();
       if (done.status !== 200) {

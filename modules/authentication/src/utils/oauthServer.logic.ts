@@ -184,6 +184,9 @@ function oauthServerFieldsError(
       return 'oauthServer.allowGuests must be a boolean';
     }
   }
+  if (opts.realm && value.rateLimits !== undefined) {
+    return 'oauthServer.rateLimits is only available on the global configuration';
+  }
   if (value.loginUrl !== undefined && typeof value.loginUrl !== 'string') {
     return 'oauthServer.loginUrl must be a string';
   }

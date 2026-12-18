@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
@@ -53,7 +55,7 @@ jobs:
 
       - name: Install e2e dependencies
         working-directory: scripts/oauth-e2e
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Run e2e
         working-directory: scripts/oauth-e2e
