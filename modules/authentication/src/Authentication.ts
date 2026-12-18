@@ -825,6 +825,10 @@ export default class Authentication extends ManagedModule<Config> {
     if (verify && !(verificationConfig.required && verificationConfig.send_email)) {
       return callback(grpcCallbackError(errors.VERIFICATION_DISABLED));
     }
+    // code mode stores the code in the state store: refuse before creating the user
+    if (verify && verificationConfig.method === 'code' && !this.grpcSdk.state) {
+      return callback(grpcCallbackError(errors.VERIFICATION_UNAVAILABLE));
+    }
     if (isNil(password) || password.length === 0) {
       password = AuthUtils.randomToken(8);
     }
@@ -903,17 +907,25 @@ export default class Authentication extends ManagedModule<Config> {
       const sendEmail =
         ConfigController.getInstance().config.local.verification.send_email;
       const emailAvailable = this.grpcSdk.isAvailable('email');
-      // the user exists either way: a failed send is reported after the remaining setup
-      let deliveryError: unknown;
+      // the user exists either way: a failed send is reported in the result, not as an
+      // error, so the caller keeps the password and can resend
+      let verificationEmailSent: boolean | undefined;
       if (verify && sendEmail && emailAvailable) {
-        await sendEmailVerification(
+        verificationEmailSent = await sendEmailVerification(
           this.grpcSdk,
           this.grpcSdk.emailProvider!,
           user,
-        ).catch(e => {
-          deliveryError = e;
-        });
+        ).then(
+          () => true,
+          e => {
+            ConduitGrpcSdk.Logger.error(
+              `Verification email not sent: ${parseErrorPayload(e).message}`,
+            );
+            return false;
+          },
+        );
       } else if (verify) {
+        verificationEmailSent = false;
         ConduitGrpcSdk.Logger.error(
           'Failed to send verification email.' + ' Email service not online!',
         );
@@ -925,13 +937,7 @@ export default class Authentication extends ManagedModule<Config> {
             ConduitGrpcSdk.Logger.error(err);
           });
       }
-      if (deliveryError !== undefined) {
-        throw new ModuleError(
-          errors.AUTH_EMAIL_DELIVERY_FAILED,
-          parseErrorPayload(deliveryError).message,
-        );
-      }
-      return callback(null, { password });
+      return callback(null, { password, verificationEmailSent });
     } catch (e) {
       return callback(grpcCallbackError(e, errors.AUTH_OPERATION_FAILED));
     }

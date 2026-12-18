@@ -15,7 +15,6 @@ import {
   ConduitRouteReturnDefinition,
   Email,
   Indexable,
-  parseErrorPayload,
   ParsedRouterRequest,
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
@@ -79,10 +78,6 @@ import {
   RealmContext,
   uniqueIdentifierQuery,
 } from '../utils/realm.js';
-
-function emailDeliveryFailed(e: unknown): never {
-  throw new ModuleError(errors.AUTH_EMAIL_DELIVERY_FAILED, parseErrorPayload(e).message);
-}
 
 type TeamsConfig = { enabled: boolean; allowRegistrationWithoutInvite: boolean };
 
@@ -820,7 +815,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
         tokenType: TokenType.VERIFICATION_TOKEN,
       });
     }
-    await this.handleEmailVerification(user).catch(emailDeliveryFailed);
+    await this.handleEmailVerification(user);
     return message;
   }
 
