@@ -18,8 +18,9 @@ import { isNil } from 'lodash-es';
 import { ExternalIdentity, OAuthConnection, Token, User } from '../../models/index.js';
 import { errors } from '../../errors.js';
 import { AuthUtils } from '../../utils/index.js';
-import { OAUTH_CALLBACK, OAUTH_INIT, TokenType } from '../../constants/index.js';
+import { TokenType } from '../../constants/index.js';
 import { canonicalHostUrl } from '../../utils/oauthServer.logic.js';
+import { oauthRateLimitsOf } from '../../utils/oauthRateLimits.logic.js';
 import {
   accountLinkOffered,
   connectionStrategyKey,
@@ -110,6 +111,7 @@ export class ConduitOAuthHandlers {
 
   declareRoutes(routingManager: RoutingManager) {
     const config = ConfigController.getInstance().config;
+    const limits = oauthRateLimitsOf(config.oauthServer?.rateLimits);
     const initMiddleware = ['authMiddleware?', 'checkAnonymousMiddleware'];
     const initErrors: ModuleErrorDefinition[] = [
       ...CONNECTION_ROUTE_ERRORS,
@@ -135,7 +137,7 @@ export class ConduitOAuthHandlers {
         },
         middlewares: initMiddleware,
         errors: initErrors,
-        rateLimit: OAUTH_INIT,
+        rateLimit: limits.connectionInit,
       },
       new ConduitRouteReturnDefinition('ConduitOAuthInitResponse', 'String'),
       this.redirect.bind(this),
@@ -159,7 +161,7 @@ export class ConduitOAuthHandlers {
           ...OAUTH_ROUTE_ERRORS,
           errors.OAUTH_PROFILE_INCOMPLETE,
         ],
-        rateLimit: OAUTH_CALLBACK,
+        rateLimit: limits.connectionCallback,
       },
       new ConduitRouteReturnDefinition('ConduitOAuthResponse', {
         accessToken: ConduitString.Optional,

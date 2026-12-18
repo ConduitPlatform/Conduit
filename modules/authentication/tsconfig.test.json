@@ -117,6 +117,7 @@
     "src/utils/tokenExpiry.test.ts",
     "src/utils/createToken.test.ts",
     "src/utils/oauthServer.logic.test.ts",
+    "src/utils/oauthRateLimits.logic.test.ts",
     "src/utils/oidcSigningKeys.logic.test.ts",
     "src/utils/oidcSigningReconciler.test.ts",
     "src/admin/oidcSigningKeys.test.ts",

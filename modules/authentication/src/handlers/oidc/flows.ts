@@ -14,14 +14,7 @@ import {
   ConfigController,
   RoutingManager,
 } from '@conduitplatform/module-tools';
-import {
-  OIDC_AUTHORIZE,
-  OIDC_RESUME,
-  OIDC_REVOKE,
-  OIDC_REQUEST,
-  OIDC_TOKEN,
-  OIDC_USERINFO,
-} from '../../constants/index.js';
+import { oauthRateLimitsOf } from '../../utils/oauthRateLimits.logic.js';
 import { errors } from '../../errors.js';
 import { oidcRouteScopes } from './discovery.js';
 import { OidcAuthorizeHandlers } from './authorize.js';
@@ -119,7 +112,14 @@ export class OidcFlowHandlers {
   private readonly userInfoHandlers = new OidcUserInfoHandlers();
   private readonly revokeHandlers = new OidcRevokeHandlers();
 
+  private rateLimits() {
+    return oauthRateLimitsOf(
+      ConfigController.getInstance().config?.oauthServer?.rateLimits,
+    );
+  }
+
   private endpoints(): EndpointSpec[] {
+    const limits = this.rateLimits();
     return [
       {
         path: 'authorize',
@@ -128,7 +128,7 @@ export class OidcFlowHandlers {
         description:
           'OAuth authorization endpoint: validates the request and redirects the browser to the issuer login page.',
         queryParams: authorizeQuery,
-        rateLimit: OIDC_AUTHORIZE,
+        rateLimit: limits.authorize,
         returnName: 'OidcErrorResponse',
         returnFields: errorFields,
         handler: (call, realm) => this.authorizeHandlers.authorize(call, realm),
@@ -140,7 +140,7 @@ export class OidcFlowHandlers {
         description:
           'Returns the browser to the client with an authorization code after the login completed.',
         queryParams: { request: ConduitString.Optional },
-        rateLimit: OIDC_RESUME,
+        rateLimit: limits.resume,
         returnName: 'OidcErrorResponse',
         returnFields: errorFields,
         handler: (call, realm) => this.authorizeHandlers.resume(call, realm),
@@ -152,7 +152,7 @@ export class OidcFlowHandlers {
         description:
           'OAuth token endpoint: authorization_code and refresh_token grants (form-urlencoded).',
         bodyParams: tokenBody,
-        rateLimit: OIDC_TOKEN,
+        rateLimit: limits.token,
         returnName: 'OidcTokenResponse',
         returnFields: tokenFields,
         handler: (call, realm) => this.tokenHandlers.token(call, realm),
@@ -162,7 +162,7 @@ export class OidcFlowHandlers {
         action: ConduitRouteActions.GET,
         name: 'OidcUserInfoGet',
         description: 'OpenID Connect userinfo endpoint (Bearer access token).',
-        rateLimit: OIDC_USERINFO,
+        rateLimit: limits.userinfo,
         returnName: 'OidcUserInfoResponse',
         returnFields: userInfoFields,
         handler: (call, realm) => this.userInfoHandlers.userinfo(call, realm, false),
@@ -174,7 +174,7 @@ export class OidcFlowHandlers {
         description:
           'OpenID Connect userinfo endpoint (Bearer access token in the header or the access_token form field).',
         bodyParams: { access_token: ConduitString.Optional },
-        rateLimit: OIDC_USERINFO,
+        rateLimit: limits.userinfo,
         returnName: 'OidcUserInfoResponse',
         returnFields: userInfoFields,
         handler: (call, realm) => this.userInfoHandlers.userinfo(call, realm),
@@ -186,7 +186,7 @@ export class OidcFlowHandlers {
         description:
           'RFC 7009 token revocation: a refresh token revokes its grant; access tokens expire on their own.',
         bodyParams: revokeBody,
-        rateLimit: OIDC_REVOKE,
+        rateLimit: limits.revoke,
         returnName: 'OidcErrorResponse',
         returnFields: errorFields,
         handler: (call, realm) => this.revokeHandlers.revoke(call, realm),
@@ -244,6 +244,7 @@ export class OidcFlowHandlers {
   }
 
   private declareRequestRoutes(routingManager: RoutingManager) {
+    const limits = this.rateLimits();
     const middlewares = ['authMiddleware'];
     if (ConfigController.getInstance().config?.anonymousUsers) {
       middlewares.push('denyAnonymousMiddleware');
@@ -261,7 +262,7 @@ export class OidcFlowHandlers {
           'Reads a pending OAuth authorization request for the consent screen of the login app.',
         urlParams: { id: ConduitString.Required },
         middlewares,
-        rateLimit: OIDC_REQUEST,
+        rateLimit: limits.request,
         errors: requestErrors,
         name: 'GetOAuthRequest',
       },
@@ -290,7 +291,7 @@ export class OidcFlowHandlers {
         urlParams: { id: ConduitString.Required },
         bodyParams: { consent: ConduitString.Optional },
         middlewares,
-        rateLimit: OIDC_REQUEST,
+        rateLimit: limits.request,
         errors: [
           ...requestErrors,
           errors.OAUTH_CONSENT_REQUIRED,
