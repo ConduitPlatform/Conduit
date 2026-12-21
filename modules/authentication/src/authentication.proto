@@ -74,6 +74,8 @@ message UserDeleteResponse {
 
 message UserCreateResponse {
   optional string password = 1;
+  // set when verification was requested: false means the user exists but the email failed
+  optional bool verificationEmailSent = 2;
 }
 
 message Team {

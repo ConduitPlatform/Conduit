@@ -322,6 +322,13 @@ export const errors = {
     message: 'Invalid verification code',
     description: 'The submitted verification or authenticator code is incorrect',
   },
+  VERIFICATION_CODE_EXPIRED: {
+    conduitCode: 'VERIFICATION_CODE_EXPIRED',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'Verification code expired. Request a new code.',
+    description:
+      'The verification code expired or ran out of attempts; request a new one',
+  },
   VERIFICATION_DISABLED: {
     conduitCode: 'VERIFICATION_DISABLED',
     grpcCode: status.INVALID_ARGUMENT,

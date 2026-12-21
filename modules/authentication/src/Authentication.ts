@@ -22,11 +22,7 @@ import * as models from './models/index.js';
 import { Token, User } from './models/index.js';
 import { AuthUtils } from './utils/index.js';
 import { purgeExpiredLinkProofs } from './handlers/realmDiscovery.js';
-import {
-  CONNECTION_UPDATE_EVENT,
-  REALM_UPDATE_EVENT,
-  TokenType,
-} from './constants/index.js';
+import { CONNECTION_UPDATE_EVENT, REALM_UPDATE_EVENT } from './constants/index.js';
 import { invalidateConnectionCache } from './handlers/connections/connectionStore.js';
 import { v4 as uuid } from 'uuid';
 import {
@@ -117,6 +113,7 @@ import { User as UserAuthz } from './authz/index.js';
 import { handleAuthentication } from './routes/middleware.js';
 import { fileURLToPath } from 'node:url';
 import { TeamsHandler } from './handlers/team.js';
+import { sendEmailVerification } from './handlers/emailVerification.js';
 import { validateAppleClients } from './handlers/oauth2/utils/validateAppleClients.js';
 import { totpIssuerConfigError } from './handlers/totpIssuer.js';
 import {
@@ -946,6 +943,10 @@ export default class Authentication extends ManagedModule<Config> {
     if (verify && !(verificationConfig.required && verificationConfig.send_email)) {
       return callback(grpcCallbackError(errors.VERIFICATION_DISABLED));
     }
+    // code mode stores the code in the state store: refuse before creating the user
+    if (verify && verificationConfig.method === 'code' && !this.grpcSdk.state) {
+      return callback(grpcCallbackError(errors.VERIFICATION_UNAVAILABLE));
+    }
     if (isNil(password) || password.length === 0) {
       password = AuthUtils.randomToken(8);
     }
@@ -1024,26 +1025,25 @@ export default class Authentication extends ManagedModule<Config> {
       const sendEmail =
         ConfigController.getInstance().config.local.verification.send_email;
       const emailAvailable = this.grpcSdk.isAvailable('email');
+      // the user exists either way: a failed send is reported in the result, not as an
+      // error, so the caller keeps the password and can resend
+      let verificationEmailSent: boolean | undefined;
       if (verify && sendEmail && emailAvailable) {
-        const serverConfig = await this.grpcSdk.config.get('router');
-        const url = serverConfig.hostUrl;
-        const verificationToken: models.Token = await models.Token.getInstance().create({
-          tokenType: TokenType.VERIFICATION_TOKEN,
-          user: user._id,
-          token: uuid(),
-        });
-        const result = { verificationToken, hostUrl: url };
-        const link = `${result.hostUrl}/hook/authentication/verify-email/${result.verificationToken.token}`;
-        const safeUser = { ...user };
-        delete safeUser.hashedPassword;
-        await this.grpcSdk.emailProvider!.sendEmail('EmailVerification', {
-          email: user.email,
-          variables: {
-            link,
-            user: safeUser,
+        verificationEmailSent = await sendEmailVerification(
+          this.grpcSdk,
+          this.grpcSdk.emailProvider!,
+          user,
+        ).then(
+          () => true,
+          e => {
+            ConduitGrpcSdk.Logger.error(
+              `Verification email not sent: ${parseErrorPayload(e).message}`,
+            );
+            return false;
           },
-        });
+        );
       } else if (verify) {
+        verificationEmailSent = false;
         ConduitGrpcSdk.Logger.error(
           'Failed to send verification email.' + ' Email service not online!',
         );
@@ -1055,7 +1055,7 @@ export default class Authentication extends ManagedModule<Config> {
             ConduitGrpcSdk.Logger.error(err);
           });
       }
-      return callback(null, { password });
+      return callback(null, { password, verificationEmailSent });
     } catch (e) {
       return callback(grpcCallbackError(e, errors.AUTH_OPERATION_FAILED));
     }
