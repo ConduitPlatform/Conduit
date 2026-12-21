@@ -1,5 +1,6 @@
 // Two real Conduit stacks (see start.sh): A is the OpenID provider, B logs users in through A.
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import * as oidc from 'openid-client';
 import {
   Browser,
@@ -14,7 +15,7 @@ import {
 
 const RP_CALLBACK = 'http://localhost:5100/cb';
 const PASSWORD = testPassword();
-const run = Math.random().toString(36).slice(2, 8);
+const run = randomBytes(3).toString('hex');
 const allow = { execute: [oidc.allowInsecureRequests] };
 
 let failures = 0;
