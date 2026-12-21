@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [0.17.0-alpha.14](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.13...v0.17.0-alpha.14) (2026-12-21)
+
+
+### Bug Fixes
+
+* **authentication,database,storage,chat,embeddings:** tighten module access checks and input validation ([#1711](https://github.com/ConduitPlatform/Conduit/issues/1711)) ([2ec49c7](https://github.com/ConduitPlatform/Conduit/commit/2ec49c7cf12ac28f5080179c939733869ac96fe9))
+* **authentication,grpc-sdk:** send code emails from gRPC userCreate and report expired codes ([#1718](https://github.com/ConduitPlatform/Conduit/issues/1718)) ([5b01e4d](https://github.com/ConduitPlatform/Conduit/commit/5b01e4da76a18651cc249b51f3d4eecfb4b396c0))
+* **authentication:** let modules set protected user fields through gRPC userCreate ([#1716](https://github.com/ConduitPlatform/Conduit/issues/1716)) ([a1ecb4b](https://github.com/ConduitPlatform/Conduit/commit/a1ecb4b3782835a3ac0d840450bb8ed47a3ad794)), closes [#1711](https://github.com/ConduitPlatform/Conduit/issues/1711)
+* **core,hermes,router,grpc-sdk:** harden admin request authentication and inter-module auth ([#1709](https://github.com/ConduitPlatform/Conduit/issues/1709)) ([b900e95](https://github.com/ConduitPlatform/Conduit/commit/b900e95a9abb4cf4081fdb081b8b6cb53348505d))
+* **core:** retry database model initialization until it succeeds ([#1710](https://github.com/ConduitPlatform/Conduit/issues/1710)) ([5cd31ec](https://github.com/ConduitPlatform/Conduit/commit/5cd31ec1ac4473f8cf8998687e8dce1668fd80b4)), closes [#1715](https://github.com/ConduitPlatform/Conduit/issues/1715)
+* **database:** tolerate config without cms and populate extension fields ([#1717](https://github.com/ConduitPlatform/Conduit/issues/1717)) ([13ec412](https://github.com/ConduitPlatform/Conduit/commit/13ec41207ea26916eb49ed871ddc7a12b92e23cd))
+* **deps:** resolve dependency security advisories ([#1706](https://github.com/ConduitPlatform/Conduit/issues/1706)) ([7c756e7](https://github.com/ConduitPlatform/Conduit/commit/7c756e78c83caeaa6e7bc6a1ebee0e4a1fa95a52))
+
 ## [0.17.0-alpha.13](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.12...v0.17.0-alpha.13) (2026-12-10)
 
 
