@@ -71,6 +71,26 @@ describe(
       assert.equal(await state.getKey(code), null);
       assert.equal(await state.getKey(attempts), null);
       assert.equal(await state.consumeKeyIfMatches(code, attempts, '123456', 5), false);
+      assert.equal(
+        await state.consumeKeyIfMatchesResult(code, attempts, '123456', 5),
+        'missing',
+      );
+    });
+
+    it('reports why a value was not consumed', async () => {
+      await state.setKey(code, '123456', 60_000);
+      assert.equal(
+        await state.consumeKeyIfMatchesResult(code, attempts, '000000', 5),
+        'mismatch',
+      );
+      assert.equal(
+        await state.consumeKeyIfMatchesResult(code, attempts, '123456', 5),
+        'ok',
+      );
+      assert.equal(
+        await state.consumeKeyIfMatchesResult(code, attempts, '123456', 5),
+        'missing',
+      );
     });
 
     it('renews the lease so work can outlive the initial ttl', async () => {

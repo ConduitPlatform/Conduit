@@ -14,8 +14,8 @@ import {
   ConduitRouteActions,
   ConduitRouteReturnDefinition,
   Email,
+  hasConduitCode,
   Indexable,
-  parseErrorPayload,
   ParsedRouterRequest,
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
@@ -43,11 +43,8 @@ import {
   SESSION_AUTH_ERRORS,
 } from './utils.js';
 import { isAccountStateError, issuePasswordReset } from './local.logic.js';
-import {
-  consumeEmailVerificationCode,
-  EMAIL_CODE_TTL_MS,
-  emailCodeKeys,
-} from './verificationCode.logic.js';
+import { consumeEmailVerificationCode } from './verificationCode.logic.js';
+import { sendEmailVerification } from './emailVerification.js';
 import { errors } from '../errors.js';
 import {
   assertAnonymousRealmAllowed,
@@ -82,10 +79,6 @@ import {
   RealmContext,
   uniqueIdentifierQuery,
 } from '../utils/realm.js';
-
-function emailDeliveryFailed(e: unknown): never {
-  throw new ModuleError(errors.AUTH_EMAIL_DELIVERY_FAILED, parseErrorPayload(e).message);
-}
 
 type TeamsConfig = { enabled: boolean; allowRegistrationWithoutInvite: boolean };
 
@@ -266,6 +259,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
             errors.USER_ALREADY_VERIFIED,
             errors.ANONYMOUS_USER_NOT_ELIGIBLE,
             errors.VERIFICATION_RESEND_THROTTLED,
+            errors.VERIFICATION_UNAVAILABLE,
             errors.AUTH_EMAIL_DELIVERY_FAILED,
             ...REALM_RESOLUTION_ERRORS,
           ],
@@ -340,6 +334,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
             errors.ANONYMOUS_USER_NOT_ELIGIBLE,
             errors.VERIFICATION_TOKEN_NOT_FOUND,
             errors.VERIFICATION_CODE_INVALID,
+            errors.VERIFICATION_CODE_EXPIRED,
             ...REALM_RESOLUTION_ERRORS,
           ],
           rateLimit: EMAIL_CODE_VERIFY,
@@ -733,7 +728,11 @@ export class LocalHandlers implements IAuthenticationStrategy {
           { isVerified: true },
           { transaction: db },
         ),
-        Token.getInstance().deleteOne(verificationTokenDoc, { transaction: db }),
+        // every pending verification token of the user is spent once the email is verified
+        Token.getInstance().deleteMany(
+          { user: user._id, tokenType: TokenType.VERIFICATION_TOKEN },
+          { transaction: db },
+        ),
       ]),
     );
     await this.grpcSdk.state!.setKey(
@@ -818,12 +817,19 @@ export class LocalHandlers implements IAuthenticationStrategy {
         if (isAccountStateError(e)) return message;
         throw e;
       }
+      // only tokens as old as the one checked: a concurrent resend may already have
+      // created a newer token whose code is on its way to the user
       await Token.getInstance().deleteMany({
         user: user._id,
         tokenType: TokenType.VERIFICATION_TOKEN,
+        createdAt: { $lte: verificationToken.createdAt },
       });
     }
-    await this.handleEmailVerification(user).catch(emailDeliveryFailed);
+    await this.handleEmailVerification(user).catch(e => {
+      // another send for this address is running: answer like every other resend, or
+      // the error would reveal that the address has an account
+      if (!hasConduitCode(e, errors.VERIFICATION_RESEND_THROTTLED)) throw e;
+    });
     return message;
   }
 
@@ -857,7 +863,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
       throw new ModuleError(errors.VERIFICATION_TOKEN_NOT_FOUND);
     }
     await consumeEmailVerificationCode(
-      (...args) => this.grpcSdk.state!.consumeKeyIfMatches(...args),
+      (...args) => this.grpcSdk.state!.consumeKeyIfMatchesResult(...args),
       email,
       code,
     );
@@ -867,8 +873,9 @@ export class LocalHandlers implements IAuthenticationStrategy {
         { isVerified: true },
         { transaction: db },
       );
-      await Token.getInstance().deleteOne(
-        { _id: verificationTokenDoc._id },
+      // every pending verification token of the user is spent once the email is verified
+      await Token.getInstance().deleteMany(
+        { user: foundUser._id, tokenType: TokenType.VERIFICATION_TOKEN },
         { transaction: db },
       );
     });
@@ -1072,41 +1079,6 @@ export class LocalHandlers implements IAuthenticationStrategy {
   }
 
   private async handleEmailVerification(user: User, redirectUri?: string | undefined) {
-    const config = ConfigController.getInstance().config;
-    const verificationToken: Token = await Token.getInstance().create({
-      tokenType: TokenType.VERIFICATION_TOKEN,
-      user: user._id,
-      token: uuid(),
-      data: {
-        customRedirectUri: AuthUtils.validateRedirectUri(redirectUri),
-      },
-    });
-
-    const safeUser = { ...user };
-    delete safeUser.hashedPassword;
-    if (config.local.verification.method === 'link') {
-      const serverConfig = await this.grpcSdk.config.get('router');
-      const url = serverConfig.hostUrl;
-      const result = { verificationToken, hostUrl: url };
-      const link = `${result.hostUrl}/hook/authentication/verify-email/${result.verificationToken.token}`;
-      await this.emailModule.sendEmail('EmailVerification', {
-        email: user.email,
-        variables: {
-          link,
-          user: safeUser,
-        },
-      });
-    } else {
-      const otp = AuthUtils.generateOtp();
-      const { codeKey } = emailCodeKeys(user.email);
-      await this.emailModule.sendEmail('EmailVerificationWithCode', {
-        email: user.email,
-        variables: {
-          code: otp,
-          user: safeUser,
-        },
-      });
-      await this.grpcSdk.state!.setKey(codeKey, otp, EMAIL_CODE_TTL_MS);
-    }
+    await sendEmailVerification(this.grpcSdk, this.emailModule, user, redirectUri);
   }
 }

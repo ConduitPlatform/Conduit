@@ -2,6 +2,7 @@ import { beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ConduitGrpcSdk,
+  getConduitCode,
   GrpcError,
   ParsedRouterRequest,
 } from '@conduitplatform/grpc-sdk';
@@ -194,6 +195,111 @@ describe('account state answers', () => {
     assert.equal(emails.length, 0);
   });
 
+  it('answers a resend the same while another send for the address is running', async () => {
+    table('User').push({
+      _id: 'u-new',
+      email: 'new@example.com',
+      isVerified: false,
+      active: true,
+    });
+    const config = ConfigController.getInstance().config;
+    config.local.verification.method = 'code';
+    const busySdk = {
+      ...grpcSdk,
+      state: { tryAcquireLock: async () => null },
+    } as unknown as ConduitGrpcSdk;
+    const busyHandlers = new LocalHandlers(busySdk);
+
+    const unknown = await handlers.resendVerificationEmail(
+      call({ email: 'missing@example.com' }),
+    );
+    const busy = await busyHandlers.resendVerificationEmail(
+      call({ email: 'new@example.com' }),
+    );
+    assert.equal(busy, unknown);
+    assert.equal(table('Token').length, 0);
+    assert.equal(emails.length, 0);
+  });
+
+  it('keeps the token of a send that is still running when a second resend is refused', async () => {
+    table('User').push({
+      _id: 'u-new',
+      email: 'new@example.com',
+      isVerified: false,
+      active: true,
+    });
+    const config = ConfigController.getInstance().config;
+    config.local.verification.method = 'code';
+    // the second click read the old token before the first click replaced it
+    table('Token').push(
+      {
+        _id: 'old',
+        user: 'u-new',
+        tokenType: TokenType.VERIFICATION_TOKEN,
+        token: 'old-token',
+        createdAt: new Date(Date.now() - 120_000),
+      },
+      {
+        _id: 'first-click',
+        user: 'u-new',
+        tokenType: TokenType.VERIFICATION_TOKEN,
+        token: 'first-click-token',
+        createdAt: new Date(),
+      },
+    );
+    const busySdk = {
+      ...grpcSdk,
+      state: { tryAcquireLock: async () => null },
+    } as unknown as ConduitGrpcSdk;
+    const busyHandlers = new LocalHandlers(busySdk);
+
+    assert.equal(
+      await busyHandlers.resendVerificationEmail(call({ email: 'new@example.com' })),
+      'Verification code sent',
+    );
+    assert.deepEqual(
+      table('Token').map(t => t._id),
+      ['first-click'],
+    );
+  });
+
+  it('resends right away after a failed send', async () => {
+    table('User').push({
+      _id: 'u-new',
+      email: 'new@example.com',
+      isVerified: false,
+      active: true,
+    });
+    const config = ConfigController.getInstance().config;
+    config.local.verification.method = 'link';
+    let smtpDown = true;
+    const flakySdk = {
+      ...grpcSdk,
+      config: { get: async () => ({ hostUrl: 'https://api.example.com' }) },
+      emailProvider: {
+        sendEmail: async (template: string, params: Doc) => {
+          if (smtpDown) throw new Error('smtp down');
+          emails.push({ template, params });
+        },
+      },
+    } as unknown as ConduitGrpcSdk;
+    const flakyHandlers = new LocalHandlers(flakySdk);
+    // set by module init, which the test does not run
+    Object.assign(flakyHandlers, { emailModule: flakySdk.emailProvider });
+
+    await assert.rejects(
+      () => flakyHandlers.resendVerificationEmail(call({ email: 'new@example.com' })),
+      (err: unknown) =>
+        getConduitCode(err as Error) === errors.AUTH_EMAIL_DELIVERY_FAILED.conduitCode,
+    );
+    assert.equal(table('Token').length, 0);
+
+    smtpDown = false;
+    await flakyHandlers.resendVerificationEmail(call({ email: 'new@example.com' }));
+    assert.equal(emails.length, 1);
+    assert.equal(table('Token').length, 1);
+  });
+
   it('classifies account state errors only', () => {
     assert.equal(
       isAccountStateError(new ModuleError(errors.ANONYMOUS_USER_NOT_ELIGIBLE)),
@@ -380,6 +486,74 @@ describe('authenticateChecks', () => {
     assert.equal(
       await outcome({ active: true, isVerified: true, hashedPassword }, 'right-password'),
       'ok',
+    );
+  });
+});
+
+describe('email verification', () => {
+  const pendingTokens = () => [
+    {
+      _id: 't-old',
+      user: 'u-new',
+      tokenType: TokenType.VERIFICATION_TOKEN,
+      token: 'old',
+    },
+    {
+      _id: 't-new',
+      user: 'u-new',
+      tokenType: TokenType.VERIFICATION_TOKEN,
+      token: 'new',
+    },
+    {
+      _id: 't-other',
+      user: 'u-other',
+      tokenType: TokenType.VERIFICATION_TOKEN,
+      token: 'x',
+    },
+    {
+      _id: 't-reset',
+      user: 'u-new',
+      tokenType: TokenType.PASSWORD_RESET_TOKEN,
+      token: 'r',
+    },
+  ];
+  const verifySdk = {
+    ...grpcSdk,
+    database,
+    state: {
+      setKey: async () => undefined,
+      consumeKeyIfMatchesResult: async () => 'ok' as const,
+    },
+  } as unknown as ConduitGrpcSdk;
+  const verifyHandlers = new LocalHandlers(verifySdk);
+
+  beforeEach(() => {
+    table('User').push(
+      { _id: 'u-new', email: 'new@example.com', isVerified: false, active: true },
+      { _id: 'u-other', email: 'other@example.com', isVerified: false, active: true },
+    );
+    table('Token').push(...pendingTokens());
+  });
+
+  it('removes every verification token of the user when a link is used', async () => {
+    await verifyHandlers.verifyEmail(call({ verificationToken: 'old' }));
+
+    assert.equal(table('User').find(u => u._id === 'u-new')!.isVerified, true);
+    assert.deepEqual(
+      table('Token').map(t => t._id),
+      ['t-other', 't-reset'],
+    );
+  });
+
+  it('removes every verification token of the user when a code is used', async () => {
+    await verifyHandlers.verifyEmailWithCode(
+      call({ email: 'new@example.com', code: '123456' }),
+    );
+
+    assert.equal(table('User').find(u => u._id === 'u-new')!.isVerified, true);
+    assert.deepEqual(
+      table('Token').map(t => t._id),
+      ['t-other', 't-reset'],
     );
   });
 });
