@@ -5,9 +5,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 RUN="${OAUTH_E2E_DIR:-/tmp/oauth-e2e}"
 mkdir -p "$RUN"
-export MASTER_KEY=e2e-master-key-0123456789abcdef0123456789abcdef
-export GRPC_KEY=e2e-grpc-key-0123456789abcdef0123456789abcdef
-export INITIAL_ADMIN_PASSWORD=e2e-admin-password-1234
+# throwaway credentials for the local stacks, generated per run; lib.mjs reads them back
+rand() { node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))'; }
+export MASTER_KEY="$(rand)" GRPC_KEY="$(rand)" INITIAL_ADMIN_PASSWORD="$(rand)"
+printf '{"masterKey":"%s","initialAdminPassword":"%s","adminPassword":"%s"}\n' \
+  "$MASTER_KEY" "$INITIAL_ADMIN_PASSWORD" "$(rand)" > "$RUN/credentials.json"
+chmod 600 "$RUN/credentials.json"
 export CONDUIT_OAUTH_ALLOW_PRIVATE_HOSTS=true
 export NODE_ENV=development
 

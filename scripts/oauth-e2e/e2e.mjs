@@ -9,10 +9,11 @@ import {
   sleep,
   stacks,
   startLoginStub,
+  testPassword,
 } from './lib.mjs';
 
 const RP_CALLBACK = 'http://localhost:5100/cb';
-const PASSWORD = 'Passw0rd!x1';
+const PASSWORD = testPassword();
 const run = Math.random().toString(36).slice(2, 8);
 const allow = { execute: [oidc.allowInsecureRequests] };
 

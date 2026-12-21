@@ -11,6 +11,8 @@ scripts/oauth-e2e/stop.sh
 
 The OAuth login routes are rate limited per IP (60 requests per 15 minutes on the request routes), so restart the stacks (`stop.sh`, `start.sh`) between runs. A stub login app on port 5001 stands in for the operator's login page, and the relying party is `openid-client`.
 
+`start.sh` generates throwaway master key, gRPC key and admin passwords for each run and writes them to `/tmp/oauth-e2e/credentials.json`, where the scripts read them; nothing secret is committed.
+
 ## OpenID conformance suite
 
 `conformance-setup.mjs` prepares stack A for the OpenID Foundation conformance suite (OP tests): it sets the router `hostUrl` to an https address, enables the global OAuth server, creates a test user and three clients (two `client_secret_basic`, one `client_secret_post`) with the suite's callback registered, starts the login stub (it signs the user in again when the request has `prompt=login` or an expired `max_age`) and writes `/tmp/oauth-e2e/conformance-config.json`.

@@ -5,7 +5,14 @@
 //   suiteBase: where the suite is served over https (default https://localhost:8443)
 //   publicBase: https URL that reaches stack A's client port (default https://localhost:3443); the suite rejects http endpoints
 import { writeFileSync } from 'node:fs';
-import { adminLogin, eventually, http, stacks, startLoginStub } from './lib.mjs';
+import {
+  adminLogin,
+  eventually,
+  http,
+  stacks,
+  startLoginStub,
+  testPassword,
+} from './lib.mjs';
 
 const flags = process.argv.slice(2).filter(a => a.startsWith('--'));
 const args = process.argv.slice(2).filter(a => !a.startsWith('--'));
@@ -20,7 +27,7 @@ const globalIssuer = `${publicBase}/hook/authentication/oidc`;
 const issuer = realmSlug ? `${globalIssuer}/${realmSlug}` : globalIssuer;
 const user = {
   email: 'conformance@example.com',
-  password: 'Passw0rd!x1',
+  password: testPassword(),
   ...(realmSlug ? { realm: realmSlug } : {}),
 };
 const redirectUris = [`${suite}/test/a/${alias}/callback`];
@@ -123,7 +130,9 @@ const callback = {
 };
 const config = {
   alias,
-  description: realmSlug ? `Conduit OIDC provider (realm ${realmSlug})` : 'Conduit OIDC provider',
+  description: realmSlug
+    ? `Conduit OIDC provider (realm ${realmSlug})`
+    : 'Conduit OIDC provider',
   server: { discoveryUrl: `${issuer}/.well-known/openid-configuration` },
   client: { client_name: 'conformance client 1', ...clients[0] },
   client2: { client_name: 'conformance client 2', ...clients[1] },

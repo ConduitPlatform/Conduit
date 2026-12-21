@@ -1,6 +1,22 @@
-export const MASTER_KEY = 'e2e-master-key-0123456789abcdef0123456789abcdef';
-const INITIAL_PASSWORD = 'e2e-admin-password-1234';
-const NEW_PASSWORD = 'e2e-admin-password-5678';
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// written by start.sh for this run
+const credentials = JSON.parse(
+  readFileSync(
+    join(process.env.OAUTH_E2E_DIR ?? '/tmp/oauth-e2e', 'credentials.json'),
+    'utf8',
+  ),
+);
+export const MASTER_KEY = credentials.masterKey;
+const INITIAL_PASSWORD = credentials.initialAdminPassword;
+const NEW_PASSWORD = credentials.adminPassword;
+
+/** A random password that meets the default password policy. */
+export function testPassword() {
+  return `Aa1!${randomBytes(9).toString('base64url')}`;
+}
 
 export const stacks = {
   a: { admin: 'http://localhost:3030', client: 'http://localhost:3000' },
