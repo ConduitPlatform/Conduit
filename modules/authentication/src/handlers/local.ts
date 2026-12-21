@@ -728,7 +728,11 @@ export class LocalHandlers implements IAuthenticationStrategy {
           { isVerified: true },
           { transaction: db },
         ),
-        Token.getInstance().deleteOne(verificationTokenDoc, { transaction: db }),
+        // every pending verification token of the user is spent once the email is verified
+        Token.getInstance().deleteMany(
+          { user: user._id, tokenType: TokenType.VERIFICATION_TOKEN },
+          { transaction: db },
+        ),
       ]),
     );
     await this.grpcSdk.state!.setKey(
@@ -869,8 +873,9 @@ export class LocalHandlers implements IAuthenticationStrategy {
         { isVerified: true },
         { transaction: db },
       );
-      await Token.getInstance().deleteOne(
-        { _id: verificationTokenDoc._id },
+      // every pending verification token of the user is spent once the email is verified
+      await Token.getInstance().deleteMany(
+        { user: foundUser._id, tokenType: TokenType.VERIFICATION_TOKEN },
         { transaction: db },
       );
     });

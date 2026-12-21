@@ -489,3 +489,71 @@ describe('authenticateChecks', () => {
     );
   });
 });
+
+describe('email verification', () => {
+  const pendingTokens = () => [
+    {
+      _id: 't-old',
+      user: 'u-new',
+      tokenType: TokenType.VERIFICATION_TOKEN,
+      token: 'old',
+    },
+    {
+      _id: 't-new',
+      user: 'u-new',
+      tokenType: TokenType.VERIFICATION_TOKEN,
+      token: 'new',
+    },
+    {
+      _id: 't-other',
+      user: 'u-other',
+      tokenType: TokenType.VERIFICATION_TOKEN,
+      token: 'x',
+    },
+    {
+      _id: 't-reset',
+      user: 'u-new',
+      tokenType: TokenType.PASSWORD_RESET_TOKEN,
+      token: 'r',
+    },
+  ];
+  const verifySdk = {
+    ...grpcSdk,
+    database,
+    state: {
+      setKey: async () => undefined,
+      consumeKeyIfMatchesResult: async () => 'ok' as const,
+    },
+  } as unknown as ConduitGrpcSdk;
+  const verifyHandlers = new LocalHandlers(verifySdk);
+
+  beforeEach(() => {
+    table('User').push(
+      { _id: 'u-new', email: 'new@example.com', isVerified: false, active: true },
+      { _id: 'u-other', email: 'other@example.com', isVerified: false, active: true },
+    );
+    table('Token').push(...pendingTokens());
+  });
+
+  it('removes every verification token of the user when a link is used', async () => {
+    await verifyHandlers.verifyEmail(call({ verificationToken: 'old' }));
+
+    assert.equal(table('User').find(u => u._id === 'u-new')!.isVerified, true);
+    assert.deepEqual(
+      table('Token').map(t => t._id),
+      ['t-other', 't-reset'],
+    );
+  });
+
+  it('removes every verification token of the user when a code is used', async () => {
+    await verifyHandlers.verifyEmailWithCode(
+      call({ email: 'new@example.com', code: '123456' }),
+    );
+
+    assert.equal(table('User').find(u => u._id === 'u-new')!.isVerified, true);
+    assert.deepEqual(
+      table('Token').map(t => t._id),
+      ['t-other', 't-reset'],
+    );
+  });
+});
