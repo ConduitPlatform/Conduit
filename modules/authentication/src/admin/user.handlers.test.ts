@@ -15,6 +15,9 @@ import { AuthUtils } from '../utils/index.js';
 import { TokenType } from '../constants/index.js';
 import {
   AccessToken,
+  OAuthConsent,
+  OAuthGrant,
+  ExternalIdentity,
   RealmMembership,
   RefreshToken,
   Team,
@@ -32,8 +35,11 @@ AccessToken.getInstance(database);
 RefreshToken.getInstance(database);
 Team.getInstance(database);
 RealmMembership.getInstance(database);
+ExternalIdentity.getInstance(database);
 TwoFactorSecret.getInstance(database);
 TwoFactorBackUpCodes.getInstance(database);
+OAuthGrant.getInstance(database);
+OAuthConsent.getInstance(database);
 
 const flags = { email: true, authorization: true };
 const published: { topic: string; payload: string }[] = [];
@@ -145,9 +151,11 @@ describe('setPassword', () => {
     );
     table('AccessToken').push({ _id: 'at', user: ID, token: 'access' });
     table('RefreshToken').push({ _id: 'rt', user: ID });
+    table('OAuthGrant').push({ _id: 'grant', user: ID, revokedAt: null });
 
     const result = await users.setPassword(call({ id: ID, password: 'correct-horse' }));
     assert.equal(result, 'Password updated');
+    assert.ok(table('OAuthGrant')[0].revokedAt);
     assert.equal(JSON.stringify(result).includes('hashedPassword'), false);
     const stored = table('User')[0];
     assert.equal(
@@ -373,10 +381,12 @@ describe('toggleUsers', () => {
     userRow({ _id: OTHER, active: false });
     table('AccessToken').push({ _id: 'at-a', user: ID }, { _id: 'at-b', user: OTHER });
     table('RefreshToken').push({ _id: 'rt-a', user: ID }, { _id: 'rt-b', user: OTHER });
+    table('OAuthGrant').push({ _id: 'grant', user: ID, revokedAt: null });
     assert.equal(
       await users.toggleUsers(call({ ids: [ID, OTHER], block: true })),
       'Users were blocked',
     );
+    assert.ok(table('OAuthGrant')[0].revokedAt);
     assert.equal(table('User').find(row => row._id === ID)!.active, false);
     assert.equal(table('User').find(row => row._id === OTHER)!.active, false);
     // OTHER was already inactive: its leftover sessions are revoked too

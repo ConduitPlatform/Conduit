@@ -22,7 +22,8 @@ import * as models from './models/index.js';
 import { Token, User } from './models/index.js';
 import { AuthUtils } from './utils/index.js';
 import { purgeExpiredLinkProofs } from './handlers/realmDiscovery.js';
-import { REALM_UPDATE_EVENT } from './constants/index.js';
+import { CONNECTION_UPDATE_EVENT, REALM_UPDATE_EVENT } from './constants/index.js';
+import { invalidateConnectionCache } from './handlers/connections/connectionStore.js';
 import { v4 as uuid } from 'uuid';
 import {
   AnonymousUserCreateRequest,
@@ -88,8 +89,18 @@ import {
 } from './utils/jwtSecret.js';
 import { reconcileSharedAccessTokenJwtSecret } from './utils/jwtSecretReconciler.js';
 import { reconcileSharedSigningKeys } from './utils/signingReconciler.js';
+import { reconcileOidcSigningKeys } from './utils/oidcSigningReconciler.js';
+import {
+  oidcKeysRequired,
+  prepareOAuthServerConfigUpdate,
+} from './utils/oauthServer.logic.js';
 import { configureSessionServicesFromSdk } from './utils/sessionServices.js';
 import { deleteSessionTokens, purgeAllSessionTokens } from './utils/sessionRevocation.js';
+import {
+  deleteUserOAuthData,
+  revokeGlobalGrants,
+  revokeUserGrants,
+} from './utils/oauthGrants.js';
 import { getUserHandler, resolveUserById } from './utils/userResolver.js';
 import { invalidateTeamClaims } from './utils/teamClaims.js';
 import {
@@ -158,6 +169,7 @@ import {
 } from './utils/realmGrpc.logic.js';
 import { buildTeamRealmExports, importTeamRealms } from './utils/realmExport.js';
 import { ImportTally } from './utils/realmExport.logic.js';
+import { deleteUserExternalIdentities } from './handlers/connections/connectionStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -208,6 +220,7 @@ export default class Authentication extends ManagedModule<Config> {
   private userRouter: AuthenticationRoutes;
   private database: DatabaseProvider;
   private refreshAppRoutesTimeout: NodeJS.Timeout | null = null;
+  private pendingAllowedScopes: string[] | undefined;
   private tokenCleanupInterval: ReturnType<typeof setInterval> | null = null;
   private monitorsActive = false;
   private realmBusSubscribed = false;
@@ -374,6 +387,9 @@ export default class Authentication extends ManagedModule<Config> {
 
   private notifyRealmsImported() {
     invalidateRealmCache();
+    this.ensureOidcSigningKeys(true).catch(err =>
+      ConduitGrpcSdk.Logger.error(err as Error),
+    );
     this.grpcSdk.bus?.publish(REALM_UPDATE_EVENT, JSON.stringify({ import: true }));
     if (ConfigController.getInstance().config?.active) this.refreshAppRoutes();
   }
@@ -410,10 +426,28 @@ export default class Authentication extends ManagedModule<Config> {
     const sessionUpdate = incoming
       ? prepareSessionConfigUpdate(currentConfig, incoming)
       : { error: null, incoming };
+    const oauthUpdate = incoming
+      ? prepareOAuthServerConfigUpdate(
+          currentConfig,
+          sessionUpdate.incoming ?? incoming,
+          incoming.oauthServer?.enabled === true
+            ? (await this.grpcSdk.config.get('router'))?.hostUrl
+            : undefined,
+        )
+      : { error: null, incoming };
+    if (oauthUpdate.error !== null && oauthUpdate.hostError) {
+      return callback(
+        grpcCallbackError({
+          ...errors.OAUTH_ISSUER_HOST_INVALID,
+          message: oauthUpdate.error,
+        }),
+      );
+    }
     const configError =
       identityModeConfigError(incomingTeams?.realms?.identityMode) ??
       magicLinkExpiryError(incoming?.magic_link?.expiry_period) ??
       sessionUpdate.error ??
+      oauthUpdate.error ??
       totpIssuerConfigError(incoming?.twoFa);
     if (configError) {
       return callback(
@@ -422,8 +456,9 @@ export default class Authentication extends ManagedModule<Config> {
     }
     // server-managed fields (tokenVersion, signing) and the keypair minted on a switch to
     // jwt mode are applied to the update before it is merged
-    if (incoming && sessionUpdate.incoming !== incoming) {
-      call.request.newConfig = JSON.stringify(sessionUpdate.incoming);
+    const preparedIncoming = oauthUpdate.incoming ?? sessionUpdate.incoming;
+    if (incoming && preparedIncoming !== incoming) {
+      call.request.newConfig = JSON.stringify(preparedIncoming);
     }
     const previousTeams = currentConfig?.teams;
     if (isIdentityModeRevertTransition(previousTeams, incomingTeams)) {
@@ -468,22 +503,55 @@ export default class Authentication extends ManagedModule<Config> {
       }
     }
     const previousMode = currentConfig?.accessTokens?.mode ?? 'session';
+    const globalOAuthDisabled =
+      currentConfig?.oauthServer?.enabled === true &&
+      incoming?.oauthServer?.enabled === false;
     // sessions created from here on belong to the new mode and survive the purge
     const switchAt = new Date();
     let nextMode: string | undefined;
-    await super.setConfig(call, (error, response) => {
-      if (!error) {
-        try {
-          // the config the update resulted in (the applied one may still be queued)
-          nextMode = JSON.parse(response?.updatedConfig ?? '{}')?.accessTokens?.mode;
-        } catch {
-          nextMode = undefined;
+    // lodash merge combines arrays by index, a shorter list would not shrink: preConfig
+    // puts the update's list back. Set right before the (synchronous) merge, never kept.
+    this.pendingAllowedScopes = Array.isArray(incoming?.oauthServer?.allowedScopes)
+      ? [...incoming.oauthServer.allowedScopes]
+      : undefined;
+    try {
+      await super.setConfig(call, (error, response) => {
+        if (!error) {
+          try {
+            // the config the update resulted in (the applied one may still be queued)
+            nextMode = JSON.parse(response?.updatedConfig ?? '{}')?.accessTokens?.mode;
+          } catch {
+            nextMode = undefined;
+          }
         }
-      }
-      return callback(error, response);
-    });
+        return callback(error, response);
+      });
+    } finally {
+      this.pendingAllowedScopes = undefined;
+    }
+    if (
+      incoming?.oauthServer?.enabled === true &&
+      ConfigController.getInstance().config?.oauthServer?.enabled === true
+    ) {
+      // keys are minted only by the locked reconciler, right after the config persisted
+      await this.ensureOidcSigningKeys(true).catch(e =>
+        ConduitGrpcSdk.Logger.error(
+          `Failed to ensure the OIDC signing keys: ${parseErrorPayload(e).message}`,
+        ),
+      );
+    }
     if (nextMode && nextMode !== previousMode) {
       await this.invalidateSessionsOnModeSwitch(previousMode, nextMode, switchAt);
+    }
+    if (
+      globalOAuthDisabled &&
+      ConfigController.getInstance().config?.oauthServer?.enabled === false
+    ) {
+      await revokeGlobalGrants().catch(e =>
+        ConduitGrpcSdk.Logger.error(
+          `Failed to revoke global OAuth grants: ${parseErrorPayload(e).message}`,
+        ),
+      );
     }
   }
 
@@ -512,6 +580,10 @@ export default class Authentication extends ManagedModule<Config> {
   async preConfig(config: Config) {
     if (this.configInitialized) {
       ensureAccessTokenJwtSecret(config);
+    }
+    if (this.pendingAllowedScopes) {
+      config.oauthServer.allowedScopes = this.pendingAllowedScopes;
+      this.pendingAllowedScopes = undefined;
     }
     if (config.captcha?.hasOwnProperty('provider')) {
       delete (config as Config & { captcha: { provider?: string } }).captcha.provider;
@@ -587,6 +659,7 @@ export default class Authentication extends ManagedModule<Config> {
     invalidateRealmCache();
     await this.ensureSharedAccessTokenJwtSecret(config);
     await this.ensureSharedSigningKeys(config);
+    await this.ensureOidcSigningKeys();
     // this module's own verifier (jwt mode middleware, validateAccessToken) follows the
     // applied config: other modules get it through the config bus
     AccessTokenVerifier.getInstance(this.grpcSdk).applyConfig(
@@ -629,6 +702,8 @@ export default class Authentication extends ManagedModule<Config> {
             if (!this.grpcSdk.state) throw new Error('State manager is not initialized');
             return this.grpcSdk.state.withLock(resource, ttl, fn);
           },
+          ensureOidcSigningKeys: () => this.ensureOidcSigningKeys(true),
+          getHostUrl: async () => (await this.grpcSdk.config.get('router'))?.hostUrl,
         },
       );
       this.refreshAppRoutes();
@@ -720,6 +795,44 @@ export default class Authentication extends ManagedModule<Config> {
   }
 
   /**
+   * The OIDC (RS256) keyset exists while the global server or any realm's server is
+   * enabled: same adopt / mint-under-lock / verify pattern as the access token keys.
+   * `runtime` is the path of a realm that was just enabled (always checks the persisted
+   * block and publishes a minted one).
+   */
+  private async ensureOidcSigningKeys(runtime = false) {
+    await reconcileOidcSigningKeys(
+      ConfigController.getInstance().config,
+      {
+        configInitialized: this.configInitialized,
+        keysRequired: async () =>
+          oidcKeysRequired(
+            ConfigController.getInstance().config.oauthServer,
+            await this.anyRealmOAuthServerEnabled(),
+          ),
+        readPersisted: () => this.readPersistedAuthenticationConfig(),
+        syncConfig: next => {
+          if (this.config) this.config.load(next);
+          ConfigController.getInstance().config = next;
+        },
+        persistOverride: next => this.persistConfigOverride(next),
+        withLock: (resource, ttl, fn) => {
+          if (!this.grpcSdk.state) throw new Error('State manager is not initialized');
+          return this.grpcSdk.state.withLock(resource, ttl, fn);
+        },
+        publish: json => this.grpcSdk.bus?.publish('authentication:config:update', json),
+      },
+      runtime,
+    );
+  }
+
+  private async anyRealmOAuthServerEnabled(): Promise<boolean> {
+    if (!realmsEnabled()) return false;
+    const query: Indexable = { 'oauthServer.enabled': true };
+    return (await models.RealmSettings.getInstance().countDocuments(query)) > 0;
+  }
+
+  /**
    * Realm settings live in the database. Every realm write publishes this event (the bus
    * skips the publisher, which refreshes itself): replicas clear their realm cache and
    * re-register routes, since a realm may now enable or disable a provider.
@@ -729,6 +842,11 @@ export default class Authentication extends ManagedModule<Config> {
     this.realmBusSubscribed = true;
     this.grpcSdk.bus.subscribe(REALM_UPDATE_EVENT, () => {
       invalidateRealmCache();
+      if (ConfigController.getInstance().config?.active) this.refreshAppRoutes();
+    });
+    // connections are global: replicas drop their cached copies and re-count the routes
+    this.grpcSdk.bus.subscribe(CONNECTION_UPDATE_EVENT, () => {
+      invalidateConnectionCache();
       if (ConfigController.getInstance().config?.active) this.refreshAppRoutes();
     });
   }
@@ -1090,8 +1208,10 @@ export default class Authentication extends ManagedModule<Config> {
       await this.database.withOptionalTransaction(async db => {
         await models.User.getInstance().deleteOne({ _id: userId }, { transaction: db });
         await deleteUserRealmMemberships(userId, db);
+        await deleteUserExternalIdentities(userId, db);
       });
       await deleteSessionTokens({ user: userId }, 'user deleted');
+      await deleteUserOAuthData(userId);
       await invalidateTeamClaims([userId]);
       return callback(null, {
         message: 'ok',
@@ -1142,6 +1262,7 @@ export default class Authentication extends ManagedModule<Config> {
       await models.User.getInstance().findByIdAndUpdate(user._id, {
         hashedPassword,
       });
+      await revokeUserGrants(String(user._id));
 
       return callback(null, { password });
     } catch (e) {
@@ -1368,6 +1489,7 @@ export default class Authentication extends ManagedModule<Config> {
           user: id,
         });
         TokenProvider.getInstance().trackLoggedOutUserMetric(id);
+        await revokeUserGrants(id);
       } catch (e) {
         ConduitGrpcSdk.Logger.error(
           `Failed to delete tokens of blocked user ${id}: ${parseErrorPayload(e).message}`,

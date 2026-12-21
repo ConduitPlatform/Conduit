@@ -55,3 +55,30 @@ export const TWO_FA_CHALLENGE: RateLimitOptions = {
 };
 
 export const ALT_STRATEGY_AUTH: RateLimitOptions = AUTH_CREDENTIALS;
+
+export const OIDC_AUTHORIZE: RateLimitOptions = {
+  maxRequests: 120,
+  resetInterval: 900,
+};
+
+export const OIDC_RESUME: RateLimitOptions = OIDC_AUTHORIZE;
+
+export const OIDC_TOKEN: RateLimitOptions = {
+  maxRequests: 200,
+  resetInterval: 900,
+};
+
+export const OIDC_USERINFO: RateLimitOptions = {
+  maxRequests: 600,
+  resetInterval: 900,
+};
+
+export const OIDC_REVOKE: RateLimitOptions = {
+  maxRequests: 100,
+  resetInterval: 900,
+};
+
+export const OIDC_REQUEST: RateLimitOptions = {
+  maxRequests: 60,
+  resetInterval: 900,
+};

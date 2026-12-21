@@ -19,6 +19,7 @@ import twitterConfig from './twitter.config.js';
 import teamsConfig from './teams.config.js';
 import metamaskConfig from './metamask.config.js';
 import emailRestrictionsConfig from './emailRestrictions.config.js';
+import oauthServerConfig from './oauthServer.config.js';
 
 const AppConfigSchema = {
   ...DefaultConfig,
@@ -41,6 +42,7 @@ const AppConfigSchema = {
   ...bitbucketConfig,
   ...linkedInConfig,
   ...metamaskConfig,
+  ...oauthServerConfig,
 };
 const config = convict(AppConfigSchema);
 const configProperties = config.getProperties();

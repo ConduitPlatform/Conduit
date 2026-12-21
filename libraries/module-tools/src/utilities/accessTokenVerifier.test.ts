@@ -34,7 +34,7 @@ const token = (key: string, kid: string) =>
     tv: 1,
     exp: Math.floor(Date.now() / 1000) + 60,
     iat: 0,
-    iss: 'x',
+    iss: 'conduit',
   });
 
 function fakeSdk(opts: { getConfig?: () => Promise<any> } = {}) {

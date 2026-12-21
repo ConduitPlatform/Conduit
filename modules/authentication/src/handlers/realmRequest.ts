@@ -34,6 +34,7 @@ import {
 } from './realmRequest.logic.js';
 
 import { anonymousRealmDenial } from './realmRequest.logic.js';
+import { deleteUserExternalIdentities } from './connections/connectionStore.js';
 
 export * from './realmRequest.logic.js';
 
@@ -341,6 +342,7 @@ export async function rollbackRegisteredUser(
   const userId = String(user._id);
   const steps: (() => Promise<unknown>)[] = [
     () => deleteUserRealmMemberships(userId),
+    () => deleteUserExternalIdentities(userId),
     async () => {
       try {
         await grpcSdk.authorization!.deleteAllRelations({ subject: 'User:' + userId });

@@ -37,6 +37,8 @@
     "src/singleFlight.test.ts",
     "src/security/rateLimit.logic.ts",
     "src/security/rateLimit.logic.test.ts",
+    "src/security/oidcCors.logic.ts",
+    "src/security/oidcCors.logic.test.ts",
     "src/event-relays/*.test.ts"
   ]
 }

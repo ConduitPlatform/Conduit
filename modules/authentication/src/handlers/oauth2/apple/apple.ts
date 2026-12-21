@@ -228,6 +228,7 @@ export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
       await Token.getInstance().deleteOne(stateToken);
       return await TokenProvider.getInstance()!.provideUserTokens(
         {
+          authMethod: 'oauth',
           user,
           clientId: conduitClientId,
           config,
@@ -321,6 +322,7 @@ export class AppleHandlers extends OAuth2<AppleUser, AppleOAuth2Settings> {
     const conduitClientId = stateToken.data.clientId;
 
     return TokenProvider.getInstance()!.provideUserTokens({
+      authMethod: 'oauth',
       user,
       clientId: conduitClientId,
       config,

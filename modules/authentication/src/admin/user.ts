@@ -14,10 +14,13 @@ import {
   TwoFactorBackUpCodes,
   TwoFactorSecret,
   User,
+  OAuthClient,
+  OAuthGrant,
 } from '../models/index.js';
 import { toRealmRef } from '../handlers/realm.logic.js';
 import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
+import { deleteUserOAuthData, revokeUserGrants } from '../utils/oauthGrants.js';
 import { TokenProvider } from '../handlers/tokenProvider.js';
 import { issuePasswordReset } from '../handlers/local.logic.js';
 import { TokenType } from '../constants/index.js';
@@ -44,6 +47,7 @@ import {
   resolveRealmById,
   uniqueIdentifierQuery,
 } from '../utils/realm.js';
+import { deleteUserExternalIdentities } from '../handlers/connections/connectionStore.js';
 
 /** The identifier of a validated `{ email }` or `{ username }` query. */
 function identifierOf(query: Record<string, unknown>): IdentifierQuery {
@@ -139,6 +143,60 @@ export class UserAdmin {
       return [{ ...toRealmRef(team), createdAt: membership.createdAt }];
     });
     return { home, guests };
+  }
+
+  /** Live OAuth grants of a user (not revoked, not expired), with their client. */
+  async getUserOAuthGrants(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+    const { id } = call.request.params;
+    const user = await User.getInstance().findOne({ _id: id }, { select: '_id' });
+    if (!user) throw new ModuleError(errors.USER_NOT_FOUND);
+    const grants = await OAuthGrant.getInstance().findMany(
+      {
+        user: String(user._id),
+        revokedAt: null,
+        absoluteExpiresAt: { $gt: new Date() },
+      },
+      { sort: { createdAt: -1 } },
+    );
+    const clientIds = [...new Set(grants.map(grant => String(grant.client)))];
+    const clients = clientIds.length
+      ? await OAuthClient.getInstance().findMany({ _id: { $in: clientIds } })
+      : [];
+    const byId = new Map(clients.map(client => [String(client._id), client]));
+    return {
+      grants: grants.flatMap(grant => {
+        const client = byId.get(String(grant.client));
+        if (!client) return [];
+        return [
+          {
+            _id: String(grant._id),
+            client: {
+              _id: String(client._id),
+              name: client.name,
+              clientId: client.clientId,
+            },
+            realm: grant.realm ? String(grant.realm) : null,
+            scopes: grant.scopes,
+            createdAt: grant.createdAt,
+            lastUsedAt: grant.lastUsedAt ?? null,
+          },
+        ];
+      }),
+    };
+  }
+
+  async revokeUserOAuthGrant(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+    const { id, grantId } = call.request.params;
+    const grant = await OAuthGrant.getInstance().findOne({
+      _id: grantId,
+      user: String(id),
+      revokedAt: null,
+    });
+    if (!grant) throw new ModuleError(errors.OAUTH_GRANT_NOT_FOUND);
+    await OAuthGrant.getInstance().findByIdAndUpdate(grant._id, {
+      revokedAt: new Date(),
+    });
+    return { message: 'OAuth grant revoked' };
   }
 
   /**
@@ -347,6 +405,8 @@ export class UserAdmin {
       user: user._id,
       tokenType: { $in: PASSWORD_RESET_TOKEN_TYPES },
     });
+    // a password change ends the OAuth grants whatever happens to the login sessions
+    await revokeUserGrants(String(user._id));
     if (revokeSessions !== false) {
       await TokenProvider.getInstance().deleteUserTokens({ user: String(user._id) });
       TokenProvider.getInstance().trackLoggedOutUserMetric(String(user._id));
@@ -416,11 +476,13 @@ export class UserAdmin {
         { transaction: db },
       );
       await deleteUserRealmMemberships(String(user._id), db);
+      await deleteUserExternalIdentities(String(user._id), db);
       return deleted;
     });
     // no session may outlive its user: revoke before anything else can fail
     await TokenProvider.getInstance().deleteUserTokens({ user: String(user._id) });
     TokenProvider.getInstance().trackLoggedOutUserMetric(String(user._id));
+    await deleteUserOAuthData(String(user._id));
     await this.deleteUserRelations([String(user._id)]);
     await invalidateTeamClaims([String(user._id)]);
     this.grpcSdk.bus?.publish('authentication:delete:user', JSON.stringify(res));
@@ -446,10 +508,12 @@ export class UserAdmin {
     await this.grpcSdk.database!.withOptionalTransaction(async db => {
       await User.getInstance().deleteMany({ _id: { $in: ids } }, { transaction: db });
       await deleteUserRealmMemberships(deletedIds, db);
+      await deleteUserExternalIdentities(deletedIds, db);
     });
     // no session may outlive its user: revoke before anything else can fail
     await TokenProvider.getInstance().deleteUserTokens({ user: { $in: deletedIds } });
     deletedIds.forEach(id => TokenProvider.getInstance().trackLoggedOutUserMetric(id));
+    await deleteUserOAuthData(deletedIds);
     await this.deleteUserRelations(deletedIds);
     await invalidateTeamClaims(deletedIds);
     this.grpcSdk.bus?.publish('authentication:delete:user', JSON.stringify(users));
@@ -472,6 +536,7 @@ export class UserAdmin {
       user: String(call.request.params.id),
     });
     TokenProvider.getInstance().trackLoggedOutUserMetric(String(call.request.params.id));
+    await revokeUserGrants(String(call.request.params.id));
     this.grpcSdk.bus?.publish('authentication:block:user', JSON.stringify(user));
     return 'User was blocked';
   }
@@ -515,6 +580,7 @@ export class UserAdmin {
         user: { $in: blockedIds },
       });
       blockedIds.forEach(id => TokenProvider.getInstance().trackLoggedOutUserMetric(id));
+      await revokeUserGrants(blockedIds);
       this.grpcSdk.bus?.publish('authentication:block:user', JSON.stringify(changed));
       return 'Users were blocked';
     }

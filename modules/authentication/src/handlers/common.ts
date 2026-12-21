@@ -50,7 +50,10 @@ import {
 import { isSyntheticSid } from './tokenClaims.logic.js';
 import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import { pickUserExtensionData } from '../utils/userData.logic.js';
+import { authFromClaims } from '../utils/sessionAuth.logic.js';
+import { deleteUserOAuthData } from '../utils/oauthGrants.js';
 import getToken = AuthUtils.getToken;
+import { deleteUserExternalIdentities } from './connections/connectionStore.js';
 
 export class CommonHandlers implements IAuthenticationStrategy {
   constructor(private readonly grpcSdk: ConduitGrpcSdk) {}
@@ -299,6 +302,7 @@ export class CommonHandlers implements IAuthenticationStrategy {
             config,
             realm: sessionRealmId(context),
             sessionId: context.sessionId ?? null,
+            auth: authFromClaims(context.jwtPayload),
           }),
       },
       { password, code },
@@ -377,6 +381,7 @@ export class CommonHandlers implements IAuthenticationStrategy {
     await this.grpcSdk.database!.withOptionalTransaction(async db => {
       await User.getInstance().deleteOne({ _id: user._id }, { transaction: db });
       await deleteUserRealmMemberships(String(user._id), db);
+      await deleteUserExternalIdentities(String(user._id), db);
     });
     await this.grpcSdk.authorization!.deleteAllRelations({
       resource: 'User:' + user._id,
@@ -387,6 +392,7 @@ export class CommonHandlers implements IAuthenticationStrategy {
     await invalidateTeamClaims([String(user._id)]);
     // every session of the deleted user ends, not only the current one
     await TokenProvider.getInstance().deleteUserTokens({ user: String(user._id) });
+    await deleteUserOAuthData(String(user._id));
 
     return this.logOut(call);
   }

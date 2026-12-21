@@ -28,12 +28,14 @@ import { Indexable } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { isRecord } from './common.logic.js';
+import { oauthServerSettingsOf } from './oauthServer.logic.js';
 import { buildRealmSettingsWrite, pickSettingsFields } from '../admin/realm.logic.js';
 import type { ImportResultEntry } from '@conduitplatform/module-tools';
 import {
   assertValidSlug,
   defaultRealmSettings,
   maskRealmSettings,
+  connectionEntriesOf,
   normalizeIdList,
   RealmOAuthSecrets,
 } from './realm.logic.js';
@@ -74,6 +76,7 @@ export function exportTeamRealm(team: Indexable): ExportedTeamRealm {
 export function exportRealmSettings(
   stored: Indexable,
   slugById: ReadonlyMap<string, string>,
+  connectionSlugById: ReadonlyMap<string, string> = new Map(),
 ): Indexable {
   const masked = maskRealmSettings({
     ...stored,
@@ -96,14 +99,84 @@ export function exportRealmSettings(
   );
   return {
     active: fields.active,
-    strategies: { ...fields.strategies, oauth },
+    strategies: {
+      ...fields.strategies,
+      oauth,
+      connections: exportConnections(fields.strategies.connections, connectionSlugById),
+    },
     registration: fields.registration,
     policies: {
       ...fields.policies,
       guests: { ...guests, allowedHomeRealmSlugs: slugs },
     },
     linking: fields.linking,
+    // the issuer is not exported: it is frozen from the slug and hostUrl of the target
+    oauthServer: omitIssuer(fields.oauthServer),
   };
+}
+
+/**
+ * Connections are exported by slug (ids differ between environments); an id without a
+ * connection is dropped. Import maps the slugs back (see resolveImportedConnections).
+ */
+function exportConnections(
+  entries: unknown,
+  slugById: ReadonlyMap<string, string>,
+): Indexable[] {
+  return connectionEntriesOf(entries).flatMap(entry => {
+    const slug = slugById.get(entry.connection);
+    if (!slug) return [];
+    return [
+      {
+        connection: slug,
+        ...(typeof entry.accountLinking === 'boolean'
+          ? { accountLinking: entry.accountLinking }
+          : {}),
+      },
+    ];
+  });
+}
+
+/** The connection slugs an imported settings input names. */
+export function importedConnectionSlugs(input: Indexable): string[] {
+  const list = input.strategies?.connections;
+  if (list === undefined) return [];
+  if (!Array.isArray(list))
+    invalid('realmSettings.strategies.connections must be an array');
+  return list.map(entry => {
+    if (!isRecord(entry) || typeof entry.connection !== 'string') {
+      invalid('realmSettings.strategies.connections entries need a connection slug');
+    }
+    return entry.connection;
+  });
+}
+
+/** Replaces the connection slugs of an imported input by ids; an unknown slug fails. */
+export function resolveImportedConnections(
+  input: Indexable,
+  idBySlug: ReadonlyMap<string, string>,
+): Indexable {
+  const slugs = importedConnectionSlugs(input);
+  if (slugs.length === 0) return input;
+  const missing = slugs.filter(slug => !idBySlug.has(slug));
+  if (missing.length > 0) {
+    invalid(`connections not found: ${missing.join(', ')}`);
+  }
+  return {
+    ...input,
+    strategies: {
+      ...input.strategies,
+      connections: (input.strategies.connections as Indexable[]).map(entry => ({
+        ...entry,
+        connection: idBySlug.get(entry.connection)!,
+      })),
+    },
+  };
+}
+
+function omitIssuer(settings: unknown): Indexable {
+  const { issuer: _issuer, ...rest } = (settings ?? {}) as Indexable;
+  return rest;
 }
 
 /** Realm team id -> slug for every enabled realm among the teams. */
@@ -216,6 +289,12 @@ function sanitizeImportedSettings(settings: Indexable): {
     if (!isRecord(settings.linking)) invalid('realmSettings.linking must be an object');
     input.linking = settings.linking;
   }
+  if (settings.oauthServer !== undefined) {
+    if (!isRecord(settings.oauthServer)) {
+      invalid('realmSettings.oauthServer must be an object');
+    }
+    input.oauthServer = omitIssuer(settings.oauthServer);
+  }
   if (settings.policies !== undefined) {
     const { policies, ...trusted } = sanitizeImportedPolicies(settings.policies);
     input.policies = policies;
@@ -253,9 +332,21 @@ export function parseImportedRealm(record: Indexable): ImportedRealm {
 export function buildImportedSettings(params: {
   input: Indexable;
   existingSecrets?: RealmOAuthSecrets | null;
+  /** the stored `oauthServer` of a realm that exists: its frozen issuer is kept */
+  existingOAuthServer?: unknown;
+  /** the slug and router hostUrl the issuer of a newly enabled server is frozen from */
+  oauthServerContext?: { slug: string; hostUrl: unknown };
 }) {
+  const base = defaultRealmSettings();
+  const existing = oauthServerSettingsOf(params.existingOAuthServer);
+  // a file without oauthServer says nothing about it: the stored server stays as it is
+  const oauthServerBase =
+    params.input.oauthServer === undefined && params.existingOAuthServer
+      ? existing
+      : { ...base.oauthServer!, issuer: existing.issuer };
   const { settings, oauthSecrets } = buildRealmSettingsWrite({
-    base: defaultRealmSettings(),
+    base: { ...base, oauthServer: oauthServerBase },
+    oauthServerContext: params.oauthServerContext,
     baseSecrets: params.existingSecrets,
     input: params.input,
     // secrets are never imported: a provider with its own clientId arrives before its

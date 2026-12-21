@@ -66,6 +66,7 @@ import {
   scopedUserQuery,
 } from './realmRequest.js';
 import { anyRealmEnables } from '../utils/strategyRealms.js';
+import { revokeUserGrants } from '../utils/oauthGrants.js';
 import {
   assertDiscoveryAllowed,
   DISCOVERY_RESPONSE_FIELDS,
@@ -493,6 +494,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
     // a failure here must not leave the new anonymous user behind either
     return rollbackUserOnFailure(this.grpcSdk, anonymousUser, () =>
       TokenProvider.getInstance().provideUserTokens({
+        authMethod: 'pwd',
         user: anonymousUser,
         clientId: context.clientId,
         config,
@@ -547,6 +549,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
       loginVerificationOverride(realmCtx, principal, config.local.verification.required),
     );
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'pwd',
       user: principal.user,
       clientId,
       config,
@@ -626,6 +629,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
     await TokenProvider.getInstance().deleteUserTokens({
       user: user._id,
     });
+    await revokeUserGrants(String(user._id));
 
     TokenProvider.getInstance().trackLoggedOutUserMetric(user._id);
 

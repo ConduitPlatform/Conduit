@@ -1,4 +1,5 @@
 import type { AccessTokenClaims } from '@conduitplatform/grpc-sdk';
+import { authClaims, type SessionAuth } from '../utils/sessionAuth.logic.js';
 
 /*
  * Pure assembly of the claims of a jwt-mode access token (no config, database or grpc
@@ -85,6 +86,8 @@ export interface BuildAccessTokenClaimsInput {
   tokenVersion: number;
   /** undefined when the authorization module could not answer: the claim is left out */
   teams?: { teams: TeamClaim[]; truncated: boolean };
+  /** login time (seconds) and methods of the session; omitted claims when absent */
+  auth?: SessionAuth | null;
   /** epoch milliseconds */
   now: number;
   expiryMs: number;
@@ -93,7 +96,7 @@ export interface BuildAccessTokenClaimsInput {
 /**
  * The exact claim set of a jwt access token:
  * sub, sid, cid, rid?, realm?, home?, rtype?, authorized, sudo, tv, teams?,
- * teamsTruncated? (only when true), iat, exp, iss.
+ * teamsTruncated? (only when true), atm?, amr?, iat, exp, iss.
  * Optional claims are omitted, never null.
  */
 export function buildAccessTokenClaims(
@@ -114,6 +117,7 @@ export function buildAccessTokenClaims(
     tv: input.tokenVersion,
     ...(input.teams ? { teams: input.teams.teams } : {}),
     ...(input.teams?.truncated ? { teamsTruncated: true } : {}),
+    ...authClaims(input.auth),
     iat,
     exp: iat + Math.max(1, Math.floor(input.expiryMs / 1000)),
     iss: TOKEN_ISSUER,

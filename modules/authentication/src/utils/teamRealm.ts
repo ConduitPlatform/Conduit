@@ -8,6 +8,7 @@ import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { RealmMembership, RealmSettings, Team, User } from '../models/index.js';
 import { deleteSessionTokens } from './sessionRevocation.js';
+import { revokeUserGlobalGrants } from './oauthGrants.js';
 import { invalidateUsers } from './sessionServices.js';
 import { invalidateTeamClaims } from './teamClaims.js';
 import {
@@ -127,6 +128,8 @@ export async function assertUsersCanJoinTeam(
 export async function revokeRealmlessTokens(userIds: string[]): Promise<void> {
   if (userIds.length === 0) return;
   await deleteSessionTokens(realmlessTokenQuery(userIds), 'moved into a realm');
+  // a user with a home realm no longer belongs to the global issuer
+  await revokeUserGlobalGrants(userIds);
 }
 
 /**

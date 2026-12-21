@@ -12,6 +12,7 @@ import {
   RealmPolicies,
   StoredRealmStrategies,
 } from '../utils/realm.logic.js';
+import type { OAuthServerSettings } from '../utils/oauthServer.logic.js';
 
 const enabledFlag = (def = false) => ({ type: TYPE.Boolean, default: def }) as const;
 
@@ -61,6 +62,9 @@ const schema: ConduitModel = {
     metamask: { enabled: enabledFlag() },
     biometric: { enabled: enabledFlag() },
     oauth: oauthSchema,
+    // [{ connection: <OAuthConnection id>, accountLinking?: boolean }]; JSON because SQL
+    // flattens nested objects
+    connections: { type: TYPE.JSON, default: [] },
   },
   registration: {
     allowWithoutInvite: enabledFlag(),
@@ -94,6 +98,22 @@ const schema: ConduitModel = {
     inbound: enabledFlag(),
     outbound: enabledFlag(true),
   },
+  // OpenID Connect provider settings of the realm. `issuer` is server-set on first enable.
+  oauthServer: {
+    enabled: enabledFlag(),
+    issuer: { type: TYPE.String, default: '' },
+    loginUrl: { type: TYPE.String, default: '' },
+    consentMode: { type: TYPE.String, default: 'once' },
+    // `default: []` for the same SQL reason as allowedClientIds
+    allowedScopes: {
+      type: [TYPE.String],
+      default: ['openid', 'profile', 'email', 'offline_access'],
+    },
+    accessTokenLifetime: { type: TYPE.Number, default: 600 },
+    refreshTokenLifetime: { type: TYPE.Number, default: 2592000 },
+    offlineAccess: enabledFlag(true),
+    allowGuests: enabledFlag(),
+  },
   // OAuth secrets, kept out of `strategies.oauth` because nested `select: false` is not
   // portable (SQL excludes by leaf name against flattened columns). Shape:
   //   { [provider]: { clientSecret?: string; privateKey?: string } }
@@ -125,6 +145,7 @@ export class RealmSettings extends ConduitActiveSchema<RealmSettings> {
   registration: { allowWithoutInvite: boolean };
   policies: RealmPolicies;
   linking: RealmLinking;
+  oauthServer: OAuthServerSettings;
   /** select: false; only present when read with `select: '+oauthSecrets'`. */
   oauthSecrets?: RealmOAuthSecrets | null;
   createdAt: Date;

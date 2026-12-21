@@ -119,6 +119,27 @@ function parseRequestData(data?: string) {
   }
 }
 
+function extractResponseMeta(r: Indexable): {
+  statusCode?: number;
+  headers?: Record<string, string>;
+} {
+  const statusCode =
+    Number.isInteger(r.statusCode) && r.statusCode >= 200 && r.statusCode <= 599
+      ? (r.statusCode as number)
+      : undefined;
+  const entries =
+    r.headers && typeof r.headers === 'object' && !Array.isArray(r.headers)
+      ? Object.entries(r.headers).filter(([, v]) => typeof v === 'string')
+      : [];
+  return {
+    statusCode,
+    headers:
+      entries.length > 0
+        ? (Object.fromEntries(entries) as Record<string, string>)
+        : undefined,
+  };
+}
+
 function parseResponseData(
   r: any,
   routerRequest: boolean,
@@ -141,12 +162,22 @@ function parseResponseData(
     if (typeof r === 'string') {
       callback(null, { result: r });
     } else {
-      let respObject;
+      let respObject: Indexable | undefined;
       if (r.removeCookies || r.setCookies) {
         respObject = {
           removeCookies: r.removeCookies,
           setCookies: r.setCookies,
         };
+      }
+      // status and headers are honored from an explicit envelope only: a flat body is data
+      // (a document with a `statusCode` or `headers` field must not steer the response)
+      const isEnvelope = !!(r.result || r.redirect);
+      const meta = isEnvelope ? extractResponseMeta(r) : {};
+      if (meta.statusCode !== undefined) {
+        respObject = { ...respObject, statusCode: meta.statusCode };
+      }
+      if (meta.headers) {
+        respObject = { ...respObject, headers: JSON.stringify(meta.headers) };
       }
       if (r.result || r.redirect) {
         callback(null, {

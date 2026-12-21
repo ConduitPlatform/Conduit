@@ -16,17 +16,32 @@ import {
 import { UserAdmin } from './user.js';
 import { TeamsAdmin } from './team.js';
 import { RealmsAdmin } from './realm.js';
+import { OAuthClientsAdmin } from './oauthClients.js';
+import { OAuthConnectionsAdmin } from './oauthConnections.js';
 import { SigningKeysAdmin, SigningKeysAdminDeps } from './signingKeys.js';
+import { OidcSigningKeysAdmin } from './oidcSigningKeys.js';
+import { OidcIssuerAdmin } from './oidcIssuer.js';
 import { User } from '../models/index.js';
 import { Config } from '../config/index.js';
 import { errors } from '../errors.js';
+
+export type AdminHandlersDeps = SigningKeysAdminDeps & {
+  /** mints the OIDC keyset when missing (a realm just enabled its OAuth server) */
+  ensureOidcSigningKeys?: () => Promise<void>;
+  /** the router hostUrl, the base of every issuer */
+  getHostUrl?: () => Promise<string | undefined>;
+};
 
 export class AdminHandlers {
   private readonly userAdmin: UserAdmin;
   private registrationGeneration = 0;
   private readonly teamsAdmin: TeamsAdmin;
   private readonly realmsAdmin: RealmsAdmin;
+  private readonly oauthClientsAdmin: OAuthClientsAdmin;
+  private readonly oauthConnectionsAdmin: OAuthConnectionsAdmin;
   private readonly signingKeysAdmin: SigningKeysAdmin;
+  private readonly oidcSigningKeysAdmin: OidcSigningKeysAdmin;
+  private readonly oidcIssuerAdmin: OidcIssuerAdmin;
   private readonly routingManager: RoutingManager;
   private teamsUnavailableWarned = false;
 
@@ -34,12 +49,19 @@ export class AdminHandlers {
     private readonly server: GrpcServer,
     private readonly grpcSdk: ConduitGrpcSdk,
     onRealmChange?: () => void,
-    signingKeysDeps?: SigningKeysAdminDeps,
+    deps?: AdminHandlersDeps,
   ) {
     this.userAdmin = new UserAdmin(this.grpcSdk);
     this.teamsAdmin = new TeamsAdmin(this.grpcSdk);
-    this.realmsAdmin = new RealmsAdmin(this.grpcSdk, onRealmChange);
-    this.signingKeysAdmin = new SigningKeysAdmin(signingKeysDeps);
+    this.realmsAdmin = new RealmsAdmin(this.grpcSdk, onRealmChange, {
+      ensureOidcSigningKeys: deps?.ensureOidcSigningKeys,
+      getHostUrl: deps?.getHostUrl,
+    });
+    this.oauthClientsAdmin = new OAuthClientsAdmin();
+    this.oauthConnectionsAdmin = new OAuthConnectionsAdmin(this.grpcSdk, onRealmChange);
+    this.signingKeysAdmin = new SigningKeysAdmin(deps);
+    this.oidcSigningKeysAdmin = new OidcSigningKeysAdmin(deps);
+    this.oidcIssuerAdmin = new OidcIssuerAdmin(deps);
     this.routingManager = new RoutingManager(this.grpcSdk.admin, this.server);
     this.registerAdminRoutes();
   }
@@ -310,6 +332,48 @@ export class AdminHandlers {
     );
     this.routingManager.route(
       {
+        path: '/users/:id/oauth-grants',
+        action: ConduitRouteActions.GET,
+        description: `Returns the live OAuth grants of a user: the applications that hold refresh tokens or access tokens issued by this Conduit's OAuth server.`,
+        urlParams: { id: { type: TYPE.String, required: true } },
+        errors: [errors.USER_NOT_FOUND],
+      },
+      new ConduitRouteReturnDefinition('UserAdminOAuthGrants', {
+        grants: [
+          {
+            _id: ConduitString.Required,
+            client: {
+              _id: ConduitString.Required,
+              name: ConduitString.Required,
+              clientId: ConduitString.Required,
+            },
+            realm: ConduitString.Optional,
+            scopes: [ConduitString.Required],
+            createdAt: ConduitDate.Required,
+            lastUsedAt: ConduitDate.Optional,
+          },
+        ],
+      }),
+      this.userAdmin.getUserOAuthGrants.bind(this.userAdmin),
+    );
+    this.routingManager.route(
+      {
+        path: '/users/:id/oauth-grants/:grantId',
+        action: ConduitRouteActions.DELETE,
+        description: `Revokes an OAuth grant of a user: its refresh token stops working and its access tokens are rejected at userinfo.`,
+        urlParams: {
+          id: { type: TYPE.String, required: true },
+          grantId: { type: TYPE.String, required: true },
+        },
+        errors: [errors.OAUTH_GRANT_NOT_FOUND],
+      },
+      new ConduitRouteReturnDefinition('RevokeUserOAuthGrant', {
+        message: ConduitString.Required,
+      }),
+      this.userAdmin.revokeUserOAuthGrant.bind(this.userAdmin),
+    );
+    this.routingManager.route(
+      {
         path: '/users/toggle',
         action: ConduitRouteActions.POST,
         description: `Blocks or unblocks queried users. block true sets active to false and signs out every listed user. block false sets active to true and leaves sessions in place.`,
@@ -324,6 +388,10 @@ export class AdminHandlers {
     );
 
     this.signingKeysAdmin.declareRoutes(this.routingManager);
+    this.oidcSigningKeysAdmin.declareRoutes(this.routingManager);
+    this.oidcIssuerAdmin.declareRoutes(this.routingManager);
+    this.oauthClientsAdmin.declareRoutes(this.routingManager, { realms: false });
+    this.oauthConnectionsAdmin.declareRoutes(this.routingManager);
 
     const config: Config = ConfigController.getInstance().config;
     const teamsActivated =
@@ -341,6 +409,7 @@ export class AdminHandlers {
     if (teamsActivated) {
       this.teamsAdmin.declareRoutes(this.routingManager);
       this.realmsAdmin.declareRoutes(this.routingManager);
+      this.oauthClientsAdmin.declareRoutes(this.routingManager, { realms: true });
     }
 
     return this.routingManager

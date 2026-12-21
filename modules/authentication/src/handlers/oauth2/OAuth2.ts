@@ -22,9 +22,7 @@ import {
 import { TokenProvider } from '../tokenProvider.js';
 
 import { v4 as uuid } from 'uuid';
-import { TeamsHandler } from '../team.js';
 import {
-  assertOAuthRegistrationAllowed,
   OAUTH_INIT_ROUTE_ERRORS,
   OAUTH_MODE_PARAM,
   OAUTH_ROUTE_ERRORS,
@@ -42,6 +40,7 @@ import {
   OAUTH_STATE_COOKIE,
   shouldBindState,
   verifyStateNonce,
+  registerOAuthUser,
 } from './utils/index.js';
 import { IAuthenticationStrategy } from '../../interfaces/index.js';
 import { TokenType } from '../../constants/index.js';
@@ -60,26 +59,18 @@ import {
   OAUTH_NATIVE_COMPLETE,
 } from '../../constants/index.js';
 import { AuthUtils } from '../../utils/index.js';
-import { assertEmailAllowed } from '../../utils/emailRestrictions.js';
 import { errors } from '../../errors.js';
 import { CAPTCHA_ERRORS } from '../utils.js';
 import {
-  assertAnonymousUserInRealm,
   assertStrategyEnabledForRealm,
-  grantHomeMembershipForRegistration,
-  homeRealmFields,
-  isInviteRequired,
   realmIdOf,
   realmParam,
-  resolveInvitationRealm,
   resolveRealmFromSlug,
   resolveSignInPrincipal,
-  rollbackUserOnFailure,
 } from '../realmRequest.js';
 import {
   accountLinkOffered,
   assertIdentifierFreeForUser,
-  assertRealmPrincipalFree,
   identifierQuery,
   IdentifierKind,
   IdentifierQuery,
@@ -529,6 +520,7 @@ export abstract class OAuth2<
       );
       return await TokenProvider.getInstance().provideUserTokens(
         {
+          authMethod: 'oauth',
           user,
           clientId,
           config,
@@ -566,6 +558,7 @@ export abstract class OAuth2<
     );
     const config = ConfigController.getInstance().config;
     return TokenProvider.getInstance().provideUserTokens({
+      authMethod: 'oauth',
       user,
       clientId: call.request.context.clientId,
       config,
@@ -693,86 +686,25 @@ export abstract class OAuth2<
       user[this.providerName] = merge(user[this.providerName], payload);
       user = await User.getInstance().findByIdAndUpdate(user._id, user);
     } else {
-      assertOAuthRegistrationAllowed(mode, invitationToken);
-      if (payload.email) {
-        assertEmailAllowed(payload.email);
-      }
-      if (realmCtx) {
-        // a linked guest of the realm holding the email or the provider id is a principal
-        // there too, even when direct sign-in is off. Only identifiers the payload carries.
-        const identifiers: IdentifierQuery[] = [];
-        if (payload.email) identifiers.push(identifierQuery('email', payload.email));
-        if (!isNil(payload.id) && payload.id !== '') {
-          identifiers.push(
-            identifierQuery(
-              `oauth.${this.providerName}` as IdentifierKind,
-              String(payload.id),
-            ),
-          );
-        }
-        await assertRealmPrincipalFree(realmIdOf(realmCtx), identifiers, {
-          conflict: 'USER_EXISTS',
-        });
-      }
-      if (anonymousUser) {
-        assertAnonymousUserInRealm(anonymousUser, realmCtx);
-        return (await User.getInstance().findByIdAndUpdate(anonymousUser._id, {
-          email: payload.email,
-          [this.providerName]: payload,
-          isVerified: hasEmail,
-          isAnonymous: false,
-        })) as User;
-      }
-      const teams = ConfigController.getInstance().config.teams;
-      if (
-        isInviteRequired(realmCtx?.effective.registration, teams) &&
-        isNil(invitationToken)
-      ) {
-        throw new ModuleError(errors.INVITATION_REQUIRED);
-      }
-      if ((teams.enabled || realmCtx) && invitationToken) {
-        const valid = await TeamsHandler.getInstance().inviteValidation(
-          invitationToken,
-          payload.email,
-        );
-        if (!valid) {
-          throw new ModuleError(errors.INVALID_INVITATION);
-        }
-        // an invitation into a realm must agree with the realm being registered at
-        await resolveInvitationRealm(realmCtx, invitationToken);
-      }
-      user = await User.getInstance().create({
-        email: payload.email,
-        [this.providerName]: payload,
-        isVerified: hasEmail,
-        ...homeRealmFields(realmCtx),
-      });
-      if (realmCtx) {
-        // an invitation into the realm creates the team relation itself, otherwise the
-        // user becomes a plain member of the realm team
-        const createdUser = user;
-        await rollbackUserOnFailure(this.grpcSdk, createdUser, () =>
-          grantHomeMembershipForRegistration(
-            this.grpcSdk,
-            createdUser,
-            realmCtx,
-            invitationToken,
+      const extraIdentifiers: IdentifierQuery[] = [];
+      if (!isNil(payload.id) && payload.id !== '') {
+        extraIdentifiers.push(
+          identifierQuery(
+            `oauth.${this.providerName}` as IdentifierKind,
+            String(payload.id),
           ),
         );
       }
-      if (invitationToken) {
-        await TeamsHandler.getInstance()
-          .addUserToTeam(user, invitationToken)
-          .catch(err => {
-            ConduitGrpcSdk.Logger.error(err);
-          });
-      } else if (!realmCtx) {
-        await TeamsHandler.getInstance()
-          .addUserToDefault(user)
-          .catch(err => {
-            ConduitGrpcSdk.Logger.error(err);
-          });
-      }
+      return registerOAuthUser(this.grpcSdk, {
+        mode,
+        invitationToken,
+        anonymousUser,
+        realmCtx,
+        email: payload.email,
+        userFields: { [this.providerName]: payload },
+        isVerified: hasEmail,
+        extraIdentifiers,
+      });
     }
     return user!;
   }

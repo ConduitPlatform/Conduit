@@ -2,6 +2,13 @@ import { Indexable } from '@conduitplatform/grpc-sdk';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import { isRecord } from './common.logic.js';
+import {
+  defaultOAuthServerSettings,
+  isReservedOidcSlug,
+  oauthServerSettingsOf,
+  type OAuthServerPatch,
+  type OAuthServerSettings,
+} from './oauthServer.logic.js';
 
 /*
  * Pure realm logic (no database or grpc access) so it can be unit tested like
@@ -88,6 +95,56 @@ export type RealmOAuthSecrets = Partial<
   Record<RealmOAuthProviderKey, { clientSecret?: string; privateKey?: string }>
 >;
 
+/** A connection a realm allows; presence in the list is the opt-in. */
+export type RealmConnectionEntry = {
+  /** OAuthConnection id */
+  connection: string;
+  /** overrides the connection's own account linking setting for this realm */
+  accountLinking?: boolean | null;
+};
+
+export const CONNECTION_STRATEGY_PREFIX = 'connection:';
+
+/** The strategy key of a connection (see isStrategyEnabled). */
+export function connectionStrategyKey(connectionId: string): string {
+  return `${CONNECTION_STRATEGY_PREFIX}${connectionId}`;
+}
+
+/**
+ * Normalizes the stored `strategies.connections` (JSON: a missing, null or malformed
+ * value reads as none; entries without a connection id are dropped, duplicates collapse).
+ */
+export function connectionEntriesOf(value: unknown): RealmConnectionEntry[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const entries: RealmConnectionEntry[] = [];
+  for (const raw of value) {
+    if (!isRecord(raw)) continue;
+    const id = raw.connection;
+    if (typeof id !== 'string' && typeof id !== 'number') continue;
+    const connection = String(id).trim();
+    if (connection === '' || seen.has(connection)) continue;
+    seen.add(connection);
+    entries.push({
+      connection,
+      ...(typeof raw.accountLinking === 'boolean'
+        ? { accountLinking: raw.accountLinking }
+        : {}),
+    });
+  }
+  return entries;
+}
+
+/** The realm's entry for a connection, or undefined when the realm does not allow it. */
+export function realmConnectionEntry(
+  strategies: { connections?: unknown } | null | undefined,
+  connectionId: string,
+): RealmConnectionEntry | undefined {
+  return connectionEntriesOf(strategies?.connections).find(
+    entry => entry.connection === String(connectionId),
+  );
+}
+
 export type RealmStrategies = {
   local: { enabled: boolean; verificationRequired?: boolean };
   username: { enabled: boolean };
@@ -96,6 +153,8 @@ export type RealmStrategies = {
   metamask: { enabled: boolean };
   biometric: { enabled: boolean };
   oauth: Partial<Record<RealmOAuthProviderKey, RealmOAuthStrategy>>;
+  /** Allowed OAuth connections (JSON; absent on realms created before connections). */
+  connections?: RealmConnectionEntry[];
 };
 
 /** Strategies as stored in RealmSettings: oauth entries carry no secrets. */
@@ -152,6 +211,7 @@ export type RealmSettingsData = {
   registration: { allowWithoutInvite: boolean };
   policies: RealmPolicies;
   linking: RealmLinking;
+  oauthServer?: OAuthServerSettings;
 };
 
 /** Settings as stored: secrets live in `oauthSecrets` (select: false), not in oauth. */
@@ -192,6 +252,7 @@ export type RealmSettingsInput = {
   registration?: Partial<RealmSettingsData['registration']>;
   policies?: PartialRealmPolicies;
   linking?: Partial<RealmLinking>;
+  oauthServer?: OAuthServerPatch;
 };
 
 /** The part of a write body that goes into RealmSettings (no secrets, no read flags). */
@@ -203,6 +264,7 @@ export type RealmSettingsPatch = {
   registration?: Partial<RealmSettingsData['registration']>;
   policies?: PartialRealmPolicies;
   linking?: Partial<RealmLinking>;
+  oauthServer?: OAuthServerPatch;
 };
 
 /** Global module config, as read from ConfigController (loosely typed on purpose). */
@@ -228,12 +290,14 @@ export type EffectiveAuthSettings = {
     metamask: { enabled: boolean };
     biometric: { enabled: boolean };
     oauth: Record<RealmOAuthProviderKey, EffectiveOAuthSettings>;
+    connections: RealmConnectionEntry[];
   };
   registration: { allowWithoutInvite: boolean };
   policies: Omit<RealmPolicies, 'session'> & {
     session: { refreshTokens: EffectiveRefreshPolicy };
   };
   linking: RealmLinking;
+  oauthServer: OAuthServerSettings;
 };
 
 export type RealmAssurance = {
@@ -332,8 +396,12 @@ export function isValidSlug(slug: unknown): slug is string {
   );
 }
 
-/** Normalizes and validates a slug, throwing REALM_SLUG_INVALID when it is malformed. */
-export function assertValidSlug(slug: unknown): string {
+/**
+ * Normalizes and validates a slug, throwing REALM_SLUG_INVALID when it is malformed.
+ * The OIDC endpoint names are only refused with `reserved` (realm create and slug change):
+ * realms that already hold such a slug keep resolving, exporting and importing.
+ */
+export function assertValidSlug(slug: unknown, opts?: { reserved?: boolean }): string {
   // a realm created with 'global' before it was reserved keeps the slug: admin reads and demote
   // address the team by id and never validate the slug, so they still work (no migration)
   const normalized = typeof slug === 'string' ? normalizeSlug(slug) : '';
@@ -347,6 +415,12 @@ export function assertValidSlug(slug: unknown): string {
     throw new ModuleError({
       ...errors.REALM_SLUG_INVALID,
       message: `Realm slug must match ${REALM_SLUG_PATTERN.source}`,
+    });
+  }
+  if (opts?.reserved && isReservedOidcSlug(normalized)) {
+    throw new ModuleError({
+      ...errors.REALM_SLUG_INVALID,
+      message: `Realm slug "${normalized}" is reserved for OpenID Connect endpoints`,
     });
   }
   return normalized;
@@ -742,6 +816,7 @@ export function defaultRealmSettings(): RealmSettingsData {
       metamask: { enabled: false },
       biometric: { enabled: false },
       oauth: {},
+      connections: [],
     },
     registration: { allowWithoutInvite: false },
     policies: {
@@ -752,6 +827,7 @@ export function defaultRealmSettings(): RealmSettingsData {
       session: { refreshTokens: nullRefreshPolicy() },
     },
     linking: { inbound: false, outbound: true },
+    oauthServer: defaultOAuthServerSettings(),
   };
 }
 
@@ -855,6 +931,7 @@ export function toFullLeafStrategies(
     metamask: toggle('metamask'),
     biometric: toggle('biometric'),
     oauth,
+    connections: connectionEntriesOf(strategies.connections),
   };
 }
 
@@ -965,7 +1042,12 @@ export function maskRealmSettings<
   const local = isRecord(rawLocal) ? { local: omitNullKeys(rawLocal) } : {};
   return {
     ...rest,
-    strategies: { ...(strategies as any), ...local, oauth },
+    strategies: {
+      ...(strategies as any),
+      ...local,
+      oauth,
+      connections: connectionEntriesOf((strategies as any)?.connections),
+    },
   } as Omit<T, 'strategies' | 'oauthSecrets'> & { strategies: MaskedRealmStrategies };
 }
 
@@ -987,6 +1069,7 @@ export function splitRealmSettingsInput(input: RealmSettingsInput | null | undef
   if (input.active !== undefined) settings.active = input.active;
   if (input.registration !== undefined) settings.registration = { ...input.registration };
   if (input.linking !== undefined) settings.linking = { ...input.linking };
+  if (input.oauthServer !== undefined) settings.oauthServer = { ...input.oauthServer };
   if (input.policies !== undefined) {
     settings.policies = {
       ...input.policies,
@@ -1140,6 +1223,7 @@ export function withRealmFieldDefaults(settings: Indexable): Indexable {
   return {
     ...settings,
     linking: linkingFlagsOf(settings.linking),
+    oauthServer: oauthServerSettingsOf(settings.oauthServer),
     policies: {
       ...policies,
       guests: { ...policies.guests, directSignIn: directSignInOf(policies.guests) },
@@ -1178,6 +1262,7 @@ function effectiveStrategies(
     metamask: enabledOf(strategies.metamask),
     biometric: enabledOf(strategies.biometric),
     oauth,
+    connections: connectionEntriesOf(strategies.connections),
   };
 }
 
@@ -1227,6 +1312,7 @@ export function buildEffectiveSettings(
     },
     policies: effectivePolicies(policies, defaults.policies, globalConfig),
     linking: linkingFlagsOf(realmSettings.linking),
+    oauthServer: oauthServerSettingsOf(realmSettings.oauthServer),
   };
 }
 

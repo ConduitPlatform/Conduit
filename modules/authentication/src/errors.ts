@@ -584,6 +584,50 @@ export const errors = {
     message: 'The OAuth provider request failed',
     description: 'A request to the identity provider failed; try again later',
   },
+  OAUTH_CONNECTION_NOT_FOUND: {
+    conduitCode: 'OAUTH_CONNECTION_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth connection not found',
+    description: 'No enabled OAuth connection with this id or slug exists',
+  },
+  OAUTH_CONNECTION_INVALID: {
+    conduitCode: 'OAUTH_CONNECTION_INVALID',
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid OAuth connection',
+    description:
+      'The OAuth connection failed validation (the message states which field)',
+  },
+  OAUTH_CONNECTION_SLUG_TAKEN: {
+    conduitCode: 'OAUTH_CONNECTION_SLUG_TAKEN',
+    grpcCode: status.ALREADY_EXISTS,
+    message: 'OAuth connection slug is taken',
+    description: 'Another OAuth connection already uses this slug',
+  },
+  OAUTH_CONNECTION_HAS_LINKED_USERS: {
+    conduitCode: 'OAUTH_CONNECTION_HAS_LINKED_USERS',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'Users are linked to this OAuth connection',
+    description:
+      'The issuer of a connection cannot change while users are linked through it',
+  },
+  OAUTH_DISCOVERY_FAILED: {
+    conduitCode: 'OAUTH_DISCOVERY_FAILED',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'OpenID Connect discovery failed',
+    description: 'The issuer did not return a usable discovery document',
+  },
+  OAUTH_ISSUER_MISMATCH: {
+    conduitCode: 'OAUTH_ISSUER_MISMATCH',
+    grpcCode: status.UNAUTHENTICATED,
+    message: 'The authorization response came from an unexpected issuer',
+    description: 'The iss parameter of the authorization response does not match',
+  },
+  EXTERNAL_IDENTITY_NOT_FOUND: {
+    conduitCode: 'EXTERNAL_IDENTITY_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'External identity not found',
+    description: 'The user has no linked external identity with this id',
+  },
   // was INTERNAL
   OAUTH_NATIVE_NOT_SUPPORTED: {
     conduitCode: 'OAUTH_NATIVE_NOT_SUPPORTED',
@@ -675,6 +719,40 @@ export const errors = {
     message:
       'The previous signing key is still active; wait for it to retire or pass force: true',
     description: 'Rotating again requires the previous key to retire, or force',
+  },
+
+  OIDC_SIGNING_KEYS_UNAVAILABLE: {
+    conduitCode: 'OIDC_SIGNING_KEYS_UNAVAILABLE',
+    grpcCode: status.UNAVAILABLE,
+    message: 'OIDC signing keys are not available',
+    description: 'The OAuth server signing keys are not ready; retry shortly',
+  },
+  OAUTH_SERVER_NOT_ENABLED: {
+    conduitCode: 'OAUTH_SERVER_NOT_ENABLED',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth server is not enabled',
+    description: 'The OAuth server is not enabled for this issuer',
+  },
+  OAUTH_ISSUER_HOST_INVALID: {
+    conduitCode: 'OAUTH_ISSUER_HOST_INVALID',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'The router hostUrl cannot be used as an OAuth issuer',
+    description:
+      'The router hostUrl is missing or, in production, a localhost address (the message states which)',
+  },
+  OAUTH_SERVER_NOT_APPLICABLE: {
+    conduitCode: 'OAUTH_SERVER_NOT_APPLICABLE',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'OAuth server signing keys do not exist yet',
+    description:
+      'Enable the OAuth server (globally or on a realm) before rotating its keys',
+  },
+  REALM_SLUG_LOCKED: {
+    conduitCode: 'REALM_SLUG_LOCKED',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'The realm slug is part of its OAuth issuer and cannot be changed',
+    description:
+      'A realm whose OAuth server was enabled keeps its slug, because the issuer is frozen',
   },
 
   // Teams
@@ -966,5 +1044,48 @@ export const errors = {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'Password must be at least 8 characters',
     description: 'A password set by an administrator must have at least 8 characters',
+  },
+  OAUTH_CLIENT_NOT_FOUND: {
+    conduitCode: 'OAUTH_CLIENT_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth client not found',
+    description: 'No OAuth client with this id exists in this scope',
+  },
+  OAUTH_CLIENT_INVALID: {
+    conduitCode: 'OAUTH_CLIENT_INVALID',
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid OAuth client',
+    description: 'The OAuth client failed validation (the message states which field)',
+  },
+  OAUTH_CLIENT_NOT_CONFIDENTIAL: {
+    conduitCode: 'OAUTH_CLIENT_NOT_CONFIDENTIAL',
+    grpcCode: status.FAILED_PRECONDITION,
+    message: 'Public OAuth clients have no secret',
+    description: 'Only confidential clients have a secret that can be rotated',
+  },
+  OAUTH_REQUEST_NOT_FOUND: {
+    conduitCode: 'OAUTH_REQUEST_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth authorization request not found',
+    description: 'The authorization request does not exist, has expired or was used',
+  },
+  OAUTH_REQUEST_REALM_MISMATCH: {
+    conduitCode: 'OAUTH_REQUEST_REALM_MISMATCH',
+    grpcCode: status.PERMISSION_DENIED,
+    message: 'The session does not belong to the realm of this authorization request',
+    description:
+      'Sign in to the realm that issues the request (or without a realm for the global issuer)',
+  },
+  OAUTH_CONSENT_REQUIRED: {
+    conduitCode: 'OAUTH_CONSENT_REQUIRED',
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'A consent decision is required',
+    description: 'Send consent as granted or denied for this authorization request',
+  },
+  OAUTH_GRANT_NOT_FOUND: {
+    conduitCode: 'OAUTH_GRANT_NOT_FOUND',
+    grpcCode: status.NOT_FOUND,
+    message: 'OAuth grant not found',
+    description: 'No active OAuth grant with this id exists for the user',
   },
 } as const satisfies Record<string, ModuleErrorDefinition>;

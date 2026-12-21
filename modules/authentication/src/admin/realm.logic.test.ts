@@ -393,6 +393,7 @@ describe('buildRealmSettingsWrite', () => {
     assert.deepEqual(Object.keys(picked).sort(), [
       'active',
       'linking',
+      'oauthServer',
       'policies',
       'registration',
       'strategies',
@@ -470,6 +471,7 @@ describe('DEMOTE_STEPS', () => {
     const at = (step: (typeof DEMOTE_STEPS)[number]) => DEMOTE_STEPS.indexOf(step);
     assert.ok(at('deleteMemberships') < at('publish'));
     assert.ok(at('deleteSettings') < at('publish'));
+    assert.ok(at('deleteOAuthClients') < at('publish'));
     assert.ok(at('flipTeam') < at('publish'));
     assert.equal(at('sweepRealmTokens'), DEMOTE_STEPS.length - 1);
     assert.ok(at('blockHomeUsers') < at('flipTeam'));
