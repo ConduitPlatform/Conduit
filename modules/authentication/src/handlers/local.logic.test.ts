@@ -221,6 +221,48 @@ describe('account state answers', () => {
     assert.equal(emails.length, 0);
   });
 
+  it('keeps the token of a send that is still running when a second resend is refused', async () => {
+    table('User').push({
+      _id: 'u-new',
+      email: 'new@example.com',
+      isVerified: false,
+      active: true,
+    });
+    const config = ConfigController.getInstance().config;
+    config.local.verification.method = 'code';
+    // the second click read the old token before the first click replaced it
+    table('Token').push(
+      {
+        _id: 'old',
+        user: 'u-new',
+        tokenType: TokenType.VERIFICATION_TOKEN,
+        token: 'old-token',
+        createdAt: new Date(Date.now() - 120_000),
+      },
+      {
+        _id: 'first-click',
+        user: 'u-new',
+        tokenType: TokenType.VERIFICATION_TOKEN,
+        token: 'first-click-token',
+        createdAt: new Date(),
+      },
+    );
+    const busySdk = {
+      ...grpcSdk,
+      state: { tryAcquireLock: async () => null },
+    } as unknown as ConduitGrpcSdk;
+    const busyHandlers = new LocalHandlers(busySdk);
+
+    assert.equal(
+      await busyHandlers.resendVerificationEmail(call({ email: 'new@example.com' })),
+      'Verification code sent',
+    );
+    assert.deepEqual(
+      table('Token').map(t => t._id),
+      ['first-click'],
+    );
+  });
+
   it('resends right away after a failed send', async () => {
     table('User').push({
       _id: 'u-new',
