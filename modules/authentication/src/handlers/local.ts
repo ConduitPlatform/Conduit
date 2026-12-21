@@ -813,9 +813,12 @@ export class LocalHandlers implements IAuthenticationStrategy {
         if (isAccountStateError(e)) return message;
         throw e;
       }
+      // only tokens as old as the one checked: a concurrent resend may already have
+      // created a newer token whose code is on its way to the user
       await Token.getInstance().deleteMany({
         user: user._id,
         tokenType: TokenType.VERIFICATION_TOKEN,
+        createdAt: { $lte: verificationToken.createdAt },
       });
     }
     await this.handleEmailVerification(user).catch(e => {
