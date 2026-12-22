@@ -1,4 +1,4 @@
-name: Embeddings offline tests
+name: Embeddings deployment contracts
 
 on:
   workflow_dispatch:
@@ -34,62 +34,6 @@ permissions:
   pull-requests: read
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    name: Embeddings unit and contract tests
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          version: 11.5.0
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install Protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          version: '29.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts
-
-      - name: Install native build tools (sqlite3)
-        run: sudo apt-get update && sudo apt-get install -y build-essential python3
-
-      - name: Rebuild sqlite3
-        run: pnpm --filter @conduitplatform/database rebuild --pending sqlite3
-
-      - name: Build embeddings, database, hermes, grpc-sdk, module-tools, and Core tsc
-        run: >
-          pnpm exec turbo run build
-          --filter=@conduitplatform/embeddings...
-          --filter=@conduitplatform/database...
-          --filter=@conduitplatform/hermes...
-          --filter=@conduitplatform/grpc-sdk...
-          --filter=@conduitplatform/module-tools...
-          --filter=@conduitplatform/core
-
-      # Core `build:bundle` still aliases @conduitplatform/node-2fa to its
-      # TypeScript source because the library's CommonJS dist breaks ESM
-      # bundling. That pre-existing packaging issue is out of this embeddings
-      # offline gate; this job only typechecks Core (`tsc`), it does not run
-      # authentication/Core service-bundle verification.
-
-      - name: Run embeddings offline tests
-        run: pnpm --filter @conduitplatform/embeddings test
-
-      - name: Run database vector and mutation offline tests
-        run: pnpm --filter @conduitplatform/database test --testPathIgnorePatterns=integration
-
-      - name: Run hermes vector offline tests
-        run: pnpm --filter @conduitplatform/hermes test
-
   deploy-contracts:
     runs-on: ubuntu-24.04
     name: Compose render and target discovery

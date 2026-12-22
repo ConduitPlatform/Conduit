@@ -41,14 +41,11 @@ describe('SqlChangeStream WAL contract', () => {
 const logicalUri = process.env.SQL_LOGICAL_URI;
 const describeLivePgoutput = logicalUri ? describe : describe.skip;
 
-describeLivePgoutput(
-  'SqlChangeStream live pgoutput (set SQL_LOGICAL_URI; skipped in CI)',
-  () => {
-    it('requires a Postgres URI with wal_level=logical', () => {
-      expect(logicalUri).toMatch(/^postgres/);
-    });
-  },
-);
+describeLivePgoutput('SqlChangeStream live pgoutput (set SQL_LOGICAL_URI)', () => {
+  it('requires a Postgres URI with wal_level=logical', () => {
+    expect(logicalUri).toMatch(/^postgres/);
+  });
+});
 
 function row(tag: 'insert' | 'update', id: string, secret: string): ReplicationChange {
   const seq = tag === 'insert' ? '1' : '2';
