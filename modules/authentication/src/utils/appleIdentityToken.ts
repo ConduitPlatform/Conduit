@@ -9,7 +9,9 @@ export function verifyAppleIdentityToken(
 ): JwtPayload {
   try {
     return jwt.verify(id_token, applePublicKey, {
-      algorithms: ['ES256'],
+      // Apple signs ID tokens with RS256. ES256 is only for the client secret we
+      // sign and send to Apple; don't confuse the two.
+      algorithms: ['RS256'],
       issuer: 'https://appleid.apple.com',
       audience: expectedAudience,
     }) as JwtPayload;
