@@ -15,7 +15,12 @@ describeIntegration('MongoDB change stream contract', () => {
     const db = client.db(dbName);
     try {
       const collection = db.collection('orders');
-      const stream = db.watch(buildWatchPipeline(['orders']));
+      // The driver opens the stream lazily, so the insert can win the race and its
+      // event would be missed. Starting from a known time makes the order irrelevant.
+      const { operationTime } = await db.command({ ping: 1 });
+      const stream = db.watch(buildWatchPipeline(['orders']), {
+        startAtOperationTime: operationTime,
+      });
       const change = await new Promise<RawChangeEvent>((resolve, reject) => {
         const timer = setTimeout(
           () => reject(new Error('timed out waiting for change')),

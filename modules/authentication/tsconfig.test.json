@@ -94,6 +94,7 @@
     "src/handlers/tokenClaims.logic.test.ts",
     "src/handlers/tokenProvider.sessions.test.ts",
     "src/routes/jwtAuthentication.test.ts",
+    "src/routes/middleware.test.ts",
     "src/utils/teamClaims.test.ts",
     "src/utils/userResolver.logic.test.ts",
     "src/utils/sessionRevocation.test.ts",

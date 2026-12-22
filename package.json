@@ -13,6 +13,7 @@
     "lint": "eslint .",
     "build": "turbo run build",
     "check:errors": "node scripts/check-error-codes.mjs",
+    "check:tests": "node scripts/check-test-lists.mjs",
     "prepare": "husky",
     "release": "standard-version"
   },

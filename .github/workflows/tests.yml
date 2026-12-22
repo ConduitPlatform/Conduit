@@ -1,0 +1,152 @@
+name: Tests
+
+# No path filters: every pull request runs every suite, so the jobs can be made
+# required status checks.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    name: All package tests
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 11.5.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Check that every test file is run
+        run: node scripts/check-test-lists.mjs
+
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          version: '29.x'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install native build tools (sqlite3)
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Rebuild sqlite3
+        run: pnpm --filter @conduitplatform/database rebuild --pending sqlite3
+
+      - name: Build all packages
+        run: pnpm exec turbo run build
+
+      - name: Run all package tests
+        run: pnpm -r --no-bail --workspace-concurrency=2 --aggregate-output test
+
+  database-integration:
+    runs-on: ubuntu-24.04
+    name: Database integration (${{ matrix.engine }})
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [mongodb, postgres, mariadb]
+    env:
+      XR_DB_TYPE: ${{ matrix.engine }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Not `services:` because those cannot pass the server flags that replica sets
+      # and logical replication need.
+      - name: Start MongoDB replica set and Redis
+        if: matrix.engine == 'mongodb'
+        run: |
+          docker run -d --name redis -p 6379:6379 \
+            docker.io/library/redis:8.12.2@sha256:ff2d5c1a874e9405c678240a9ba675906e78947d50cd564d34bcf6ba4c6125da
+          docker run -d --name mongo -p 27017:27017 \
+            docker.io/library/mongo:8.0.40@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6 \
+            --replSet rs0 --bind_ip_all
+          timeout 60 bash -c 'until docker exec redis redis-cli ping; do sleep 1; done'
+          timeout 60 bash -c 'until docker exec mongo mongosh --quiet --eval "db.hello().ok"; do sleep 1; done'
+          docker exec mongo mongosh --quiet --eval \
+            'rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "127.0.0.1:27017" }] })'
+          timeout 60 bash -c 'until docker exec mongo mongosh --quiet --eval "db.hello().isWritablePrimary" | grep -qx true; do sleep 1; done'
+          {
+            echo 'DB_CONN_URI=mongodb://127.0.0.1:27017/?replicaSet=rs0'
+            echo 'XR_DB_URI=mongodb://127.0.0.1:27017/conduit?replicaSet=rs0'
+            echo 'REDIS_HOST=127.0.0.1'
+            echo 'REDIS_PORT=6379'
+          } >> "$GITHUB_ENV"
+
+      - name: Start PostgreSQL
+        if: matrix.engine == 'postgres'
+        run: |
+          docker run -d --name postgres -p 5432:5432 \
+            -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=conduit \
+            docker.io/library/postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 \
+            -c wal_level=logical
+          # Over TCP: the temporary server of the init phase listens on the socket only.
+          timeout 60 bash -c 'until docker exec postgres pg_isready -h 127.0.0.1 -d conduit; do sleep 1; done'
+          {
+            echo 'XR_DB_URI=postgres://postgres@127.0.0.1:5432/conduit'
+            echo 'SQL_LOGICAL_URI=postgres://postgres@127.0.0.1:5432/conduit'
+          } >> "$GITHUB_ENV"
+
+      - name: Start MariaDB
+        if: matrix.engine == 'mariadb'
+        run: |
+          docker run -d --name mariadb -p 3306:3306 \
+            -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 -e MARIADB_DATABASE=conduit \
+            docker.io/library/mariadb:11.8@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
+          timeout 60 bash -c 'until docker exec mariadb healthcheck.sh --connect --innodb_initialized; do sleep 1; done'
+          echo 'XR_DB_URI=mariadb://root@127.0.0.1:3306/conduit' >> "$GITHUB_ENV"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 11.5.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          version: '29.x'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install native build tools (sqlite3)
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Rebuild sqlite3
+        run: pnpm --filter @conduitplatform/database rebuild --pending sqlite3
+
+      - name: Build database and its dependencies
+        run: pnpm exec turbo run build --filter=@conduitplatform/database...
+
+      - name: Run database integration tests
+        run: pnpm --filter @conduitplatform/database test --testPathPatterns=integration

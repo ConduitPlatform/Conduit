@@ -19,6 +19,8 @@
     "src/modules/config/config.test.ts",
     "src/utilities/backoff.ts",
     "src/utilities/backoff.test.ts",
+    "src/utilities/coreInstanceTokens.ts",
+    "src/utilities/coreInstanceTokens.test.ts",
     "src/utilities/singleFlight.ts",
     "src/utilities/singleFlight.test.ts",
     "src/utilities/peerAvailability.ts",
