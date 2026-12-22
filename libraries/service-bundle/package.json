@@ -30,8 +30,8 @@
     "tsup": "^8.5.1"
   },
   "devDependencies": {
-    "@types/node": "24.13.6",
-    "rimraf": "^6.1.4",
+    "@types/node": "24.19.5",
+    "rimraf": "^6.1.5",
     "typescript": "~6.0.3"
   }
 }
