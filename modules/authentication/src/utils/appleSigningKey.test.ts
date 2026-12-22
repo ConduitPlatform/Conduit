@@ -9,8 +9,8 @@ import { errors } from '../errors.js';
 import { mapJwksSigningKeyError, resolveAppleSigningKey } from './appleSigningKey.js';
 
 function appleToken(kid?: string) {
-  const { privateKey } = crypto.generateKeyPairSync('ec', {
-    namedCurve: 'P-256',
+  const { privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
     publicKeyEncoding: { type: 'spki', format: 'pem' },
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
   });
@@ -23,7 +23,7 @@ function appleToken(kid?: string) {
     },
     privateKey,
     {
-      algorithm: 'ES256',
+      algorithm: 'RS256',
       ...(kid ? { keyid: kid } : {}),
     },
   );
