@@ -39,6 +39,9 @@ jobs:
       - name: Check that every test file is run
         run: node scripts/check-test-lists.mjs
 
+      - name: Check the documented Docker setup
+        run: node --test scripts/docker-setup.test.mjs
+
       - name: Install Protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
@@ -67,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [mongodb, postgres, mariadb]
+        engine: [mongodb, postgres, mariadb, mysql]
     env:
       XR_DB_TYPE: ${{ matrix.engine }}
     steps:
@@ -121,6 +124,16 @@ jobs:
           timeout 60 bash -c 'until docker exec mariadb healthcheck.sh --connect --innodb_initialized; do sleep 1; done'
           echo 'XR_DB_URI=mariadb://root@127.0.0.1:3306/conduit' >> "$GITHUB_ENV"
 
+      - name: Start MySQL
+        if: matrix.engine == 'mysql'
+        run: |
+          docker run -d --name mysql -p 3306:3306 \
+            -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_DATABASE=conduit \
+            docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+          # Over TCP: the temporary server of the init phase listens on the socket only.
+          timeout 90 bash -c 'until docker exec mysql mysql -h127.0.0.1 -uroot -e "SELECT 1" conduit; do sleep 1; done'
+          echo 'XR_DB_URI=mysql://root@127.0.0.1:3306/conduit' >> "$GITHUB_ENV"
+
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 11.5.0
@@ -145,8 +158,8 @@ jobs:
       - name: Rebuild sqlite3
         run: pnpm --filter @conduitplatform/database rebuild --pending sqlite3
 
-      - name: Build database and its dependencies
-        run: pnpm exec turbo run build --filter=@conduitplatform/database...
+      - name: Build database, its dependencies and the router its tests use
+        run: pnpm exec turbo run build --filter=@conduitplatform/database... --filter=@conduitplatform/hermes...
 
       - name: Run database integration tests
         run: pnpm --filter @conduitplatform/database test --testPathPatterns=integration

@@ -1,0 +1,66 @@
+name: Upgrade e2e
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 3 * * *'
+  pull_request:
+    paths:
+      # migrations, and the models: on SQL a new field changes the tables too
+      - '**/migrations/**'
+      - '**/src/**/models/**'
+      # what 0.17 makes of the tables, settings and files of 0.16
+      - 'modules/database/src/adapters/**'
+      - 'packages/core/src/storage/**'
+      - 'modules/communications/src/config/**'
+      - 'docker/**'
+      - 'scripts/upgrade-e2e/**'
+      - '.github/workflows/upgrade-e2e.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    name: 0.16 to 0.17 on ${{ matrix.database }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [mongodb, postgres]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch the compose files of 0.16
+        run: git fetch --depth 1 origin tag v0.16.35
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Build images
+        timeout-minutes: 15
+        run: docker buildx bake -f docker-bake.hcl -f scripts/upgrade-e2e/bake.hcl upgrade-e2e
+
+      - name: Upgrade and compare
+        timeout-minutes: 12
+        run: ./scripts/upgrade-e2e/run.sh ${{ matrix.database }}
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: upgrade-e2e-logs-${{ matrix.database }}
+          path: |
+            /tmp/upgrade-e2e/*.log
+            /tmp/upgrade-e2e/before.json
+            /tmp/upgrade-e2e/after-*.json
+          if-no-files-found: ignore

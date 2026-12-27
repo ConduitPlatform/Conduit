@@ -5,7 +5,23 @@
         "^build"
       ],
       "outputs": [
-        "dist/**"
+        "dist/**",
+        "src/protoTypes/**"
+      ]
+    },
+    "@conduitplatform/grpc-sdk#build": {
+      "dependsOn": [
+        "^build"
+      ],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/libraries/*/src/*.proto",
+        "$TURBO_ROOT$/modules/*/src/*.proto",
+        "$TURBO_ROOT$/packages/*/src/*.proto"
+      ],
+      "outputs": [
+        "dist/**",
+        "src/protoUtils/**"
       ]
     },
     "build:docker": {
