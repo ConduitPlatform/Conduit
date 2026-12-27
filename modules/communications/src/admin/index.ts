@@ -1036,7 +1036,7 @@ export class AdminHandlers {
         },
       },
       new ConduitRouteReturnDefinition('GetExternalTemplates', {
-        templateDocuments: ['TemplateDocument'],
+        templateDocuments: ['EmailTemplate'],
         count: ConduitNumber.Required,
       }),
       this.getExternalTemplates.bind(this),

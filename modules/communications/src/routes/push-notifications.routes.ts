@@ -30,10 +30,19 @@ export class PushNotificationsRoutes {
     this._routingManager = new RoutingManager(this.grpcSdk.router!, server);
   }
 
+  /** Also under the paths of the push-notifications module of 0.16, which older apps call. */
+  private route(...[input, ...rest]: Parameters<RoutingManager['route']>) {
+    this._routingManager.route(input, ...rest);
+    this._routingManager.route(
+      { ...input, path: `/pushNotifications${input.path}` },
+      ...rest,
+    );
+  }
+
   async registerRoutes() {
     this._routingManager.clear();
 
-    this._routingManager.route(
+    this.route(
       {
         bodyParams: {
           token: ConduitString.Required,
@@ -56,7 +65,7 @@ export class PushNotificationsRoutes {
       this.handlers.setNotificationToken.bind(this.handlers),
     );
 
-    this._routingManager.route(
+    this.route(
       {
         queryParams: {
           platform: ConduitString.Optional,
@@ -71,7 +80,7 @@ export class PushNotificationsRoutes {
       this.handlers.clearNotificationTokens.bind(this.handlers),
     );
 
-    this._routingManager.route(
+    this.route(
       {
         queryParams: {
           read: ConduitBoolean.Optional,
@@ -93,7 +102,7 @@ export class PushNotificationsRoutes {
       this.handlers.getUserNotifications.bind(this.handlers),
     );
 
-    this._routingManager.route(
+    this.route(
       {
         bodyParams: {
           before: ConduitDate.Optional,

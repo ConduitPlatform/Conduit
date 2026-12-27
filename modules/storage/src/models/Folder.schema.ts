@@ -1,4 +1,9 @@
-import { ConduitModel, DatabaseProvider, TYPE } from '@conduitplatform/grpc-sdk';
+import {
+  ConduitModel,
+  DatabaseProvider,
+  SQLDataType,
+  TYPE,
+} from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
 
 const schema: ConduitModel = {
@@ -15,7 +20,7 @@ const schema: ConduitModel = {
     type: TYPE.Boolean,
     default: false,
   },
-  url: TYPE.String,
+  url: { type: TYPE.String, sqlType: SQLDataType.TEXT },
   createdAt: TYPE.Date,
   updatedAt: TYPE.Date,
 };

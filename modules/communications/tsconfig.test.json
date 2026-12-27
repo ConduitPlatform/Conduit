@@ -14,6 +14,8 @@
     "src/providers/push/utils/normalizePrivateKey.ts",
     "src/providers/push/utils/normalizePrivateKey.test.ts",
     "src/services/email.service.test.ts",
+    "src/routes/push-notifications.routes.ts",
+    "src/routes/push-notifications.routes.test.ts",
     "src/types/*.d.ts"
   ],
   "exclude": []

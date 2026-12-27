@@ -278,11 +278,11 @@ export default class Storage extends ManagedModule<Config> {
         this._storageAuthzResourceDispose = this.grpcSdk.oncePeerUp(
           'authorization',
           async () => {
-            this._storageAuthzResourceDispose = null;
             await this.grpcSdk.authorization!.defineResource(ContainerResource);
             await this.grpcSdk.authorization!.defineResource(FolderResource);
             await this.grpcSdk.authorization!.defineResource(FileResource);
           },
+          { retry: true },
         );
       } else {
         this._storageAuthzResourceDispose?.();

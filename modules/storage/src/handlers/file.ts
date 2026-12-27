@@ -304,10 +304,12 @@ export class FileHandlers {
       if (!success) {
         throw new ModuleError(errors.FILE_DELETE_FAILED);
       }
+      // In this order a deletion that failed can be repeated: the file is still found, and
+      // its owner keeps the access to it as long as the provider can fail.
+      await deleteAllRelationsSafe(this.grpcSdk, { resource: `File:${id}` });
       await File.getInstance().deleteOne({ _id: id });
       ConduitGrpcSdk.Metrics?.decrement('files_total');
       ConduitGrpcSdk.Metrics?.decrement('storage_size_bytes_total', found.size);
-      await deleteAllRelationsSafe(this.grpcSdk, { resource: `File:${id}` });
       return { success: true };
     } catch (e) {
       rethrowGrpcOrInternal(e);

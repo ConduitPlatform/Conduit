@@ -54,9 +54,12 @@ describe('LocalStorage path containment', () => {
     assert.equal((await s.get('docs/a.txt')).toString(), 'hello');
     assert.equal(await s.delete('docs/a.txt'), true);
     assert.equal(await s.exists('docs/a.txt'), false);
+    assert.equal(await s.delete('docs/a.txt'), true);
+    assert.equal(await s.deleteFolder('docs/'), true);
     assert.equal(await s.deleteFolder('docs/'), true);
     assert.equal(await s.folderExists('docs/'), false);
     assert.equal(await s.folderExists('box'), true);
+    assert.equal(await storage.deleteContainer('box'), true);
     assert.equal(await storage.deleteContainer('box'), true);
     assert.equal(existsSync(join(root, 'box')), false);
     assert.equal(existsSync(root), true);

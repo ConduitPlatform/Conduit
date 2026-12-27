@@ -16,9 +16,10 @@ import {
   ModuleError,
   RoutingManager,
 } from '@conduitplatform/module-tools';
-import { isEmpty, isNil } from 'lodash-es';
+import { isEmpty, isEqual, isNil } from 'lodash-es';
 import { errors } from '../errors.js';
 import { FunctionExecutions, Functions } from '../models/index.js';
+import { assertKnownTypes } from '../controllers/definition.utils.js';
 import { FunctionController } from '../controllers/function.controller.js';
 import { CronQueueController } from '../controllers/cronQueue.controller.js';
 import { compileUserFunctionScript } from '../sandbox/functionSandbox.js';
@@ -54,6 +55,7 @@ export class AdminHandlers {
     } catch (e) {
       throw ModuleError.from(e, errors.FUNCTION_CODE_INVALID);
     }
+    await this.assertKnownTypes(functionType, { inputs, returns });
     let normalizedInputs = inputs;
     if (functionType === 'cron') {
       normalizedInputs = normalizeCronInputs(inputs);
@@ -139,6 +141,11 @@ export class AdminHandlers {
     if (isNil(func)) {
       throw new ModuleError(errors.FUNCTION_NOT_FOUND);
     }
+    // what is stored already can still be saved with other changes
+    await this.assertKnownTypes(func.functionType, {
+      inputs: isEqual(inputs, func.inputs) ? undefined : inputs,
+      returns: isEqual(returns, func.returns) ? undefined : returns,
+    });
     const query = {
       name: name ?? func.name,
       functionCode: functionCode ?? func.functionCode,
@@ -234,6 +241,17 @@ export class AdminHandlers {
     return { functionExecutions, count };
   }
 
+  /** Only requests and webhooks have a route that needs the types. */
+  private async assertKnownTypes(
+    functionType: string,
+    definition: Pick<Partial<Functions>, 'inputs' | 'returns'>,
+  ) {
+    if (functionType !== 'request' && functionType !== 'webhook') return;
+    await assertKnownTypes(definition, async () =>
+      (await this.grpcSdk.database!.getSchemas()).map(schema => schema.name),
+    );
+  }
+
   private registerAdminRoutes() {
     this.routingManager.clear();
     this.routingManager.route(
@@ -244,6 +262,7 @@ export class AdminHandlers {
         errors: [
           errors.FUNCTION_ALREADY_EXISTS,
           errors.FUNCTION_CODE_INVALID,
+          errors.FUNCTION_TYPE_UNKNOWN,
           errors.CRON_PATTERN_REQUIRED,
           errors.CRON_PATTERN_INVALID,
           errors.CRON_TIMEZONE_INVALID,
@@ -384,6 +403,7 @@ export class AdminHandlers {
         errors: [
           errors.FUNCTION_NOT_FOUND,
           errors.FUNCTION_CODE_INVALID,
+          errors.FUNCTION_TYPE_UNKNOWN,
           errors.CRON_PATTERN_REQUIRED,
           errors.CRON_PATTERN_INVALID,
           errors.CRON_TIMEZONE_INVALID,

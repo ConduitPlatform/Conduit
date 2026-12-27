@@ -192,10 +192,11 @@ export class AdminFileHandlers {
       if (!success) {
         throw new ModuleError(errors.FILE_DELETE_FAILED);
       }
+      await deleteAllRelationsSafe(this.grpcSdk, { resource: `File:${id}` });
+      // Last, so that a deletion that failed can be repeated: until then the file is found.
       await File.getInstance().deleteOne({ _id: id });
       ConduitGrpcSdk.Metrics?.decrement('files_total');
       ConduitGrpcSdk.Metrics?.decrement('storage_size_bytes_total', found.size);
-      await deleteAllRelationsSafe(this.grpcSdk, { resource: `File:${id}` });
       return { success: true };
     } catch (e) {
       rethrowGrpcOrInternal(e);

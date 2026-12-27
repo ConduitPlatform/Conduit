@@ -2,6 +2,7 @@ import {
   CompatibleIndexType,
   ConduitModel,
   DatabaseProvider,
+  SQLDataType,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
@@ -39,9 +40,10 @@ const schema: ConduitModel = {
       type: CompatibleIndexType.Ascending,
     },
   },
-  url: TYPE.String,
-  uri: TYPE.String,
-  sourceUrl: TYPE.String,
+  // signed URLs, and paths that are escaped, get long
+  url: { type: TYPE.String, sqlType: SQLDataType.TEXT },
+  uri: { type: TYPE.String, sqlType: SQLDataType.TEXT },
+  sourceUrl: { type: TYPE.String, sqlType: SQLDataType.TEXT },
   mimeType: TYPE.String,
   createdAt: TYPE.Date,
   updatedAt: TYPE.Date,

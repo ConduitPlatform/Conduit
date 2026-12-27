@@ -16,5 +16,6 @@ describe('storage config defaults', () => {
     assert.equal(config.legacyUnownedFileAccess, 'authenticated');
     assert.equal(config.maxFileSize, 50 * 1024 * 1024);
     assert.equal(config.privateFileReadAccess, 'authenticated');
+    assert.deepEqual(config.uploadRateLimit, { maxRequests: 60, resetInterval: 3600 });
   });
 });
