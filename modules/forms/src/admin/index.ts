@@ -69,7 +69,7 @@ export class AdminHandlers {
     if (formExists) {
       throw new GrpcError(status.ALREADY_EXISTS, 'Form name already taken');
     }
-    Forms.getInstance()
+    await Forms.getInstance()
       .create({
         name: call.request.params.name,
         fields: call.request.params.fields,
@@ -88,7 +88,7 @@ export class AdminHandlers {
 
   async updateForm(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     this.formFieldsChecks(call);
-    Forms.getInstance()
+    await Forms.getInstance()
       .findByIdAndUpdate(call.request.params.formId, {
         name: call.request.params.name,
         fields: call.request.params.fields,

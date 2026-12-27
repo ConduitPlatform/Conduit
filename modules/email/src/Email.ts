@@ -95,7 +95,7 @@ export default class Email extends ManagedModule<Config> {
         );
       }
       if (!this.isRunning) {
-        await this.initEmailProvider();
+        await this.initEmailProvider(config);
         this.emailService = new EmailService(this.grpcSdk, this.emailProvider);
         this.adminRouter = new AdminHandlers(this.grpcServer, this.grpcSdk);
         this.adminRouter.setEmailService(this.emailService);
@@ -114,7 +114,7 @@ export default class Email extends ManagedModule<Config> {
         }
         this.isRunning = true;
       } else {
-        await this.initEmailProvider(ConfigController.getInstance().config);
+        await this.initEmailProvider(config);
         this.emailService.updateProvider(this.emailProvider);
       }
       this.updateHealth(HealthCheckStatus.SERVING);
@@ -242,13 +242,8 @@ export default class Email extends ManagedModule<Config> {
     return Promise.all(promises);
   }
 
-  private async initEmailProvider(newConfig?: Config) {
-    const emailConfig = !isNil(newConfig)
-      ? newConfig
-      : await this.grpcSdk.config.get('email');
-
-    const { transport, transportSettings } = emailConfig;
-
+  private async initEmailProvider(config: Config) {
+    const { transport, transportSettings } = config;
     this.emailProvider = new EmailProvider(transport, transportSettings);
   }
 }

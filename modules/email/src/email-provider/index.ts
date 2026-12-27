@@ -1,7 +1,7 @@
 import Mail from 'nodemailer/lib/mailer';
 import { SentMessageInfo } from 'nodemailer';
 import { MailgunConfig } from './transports/mailgun/mailgun.config.js';
-import { isEmpty } from 'lodash-es';
+import { cloneDeep, isEmpty, isNil } from 'lodash-es';
 import { MandrillConfig } from './transports/mandrill/mandrill.config.js';
 import { EmailBuilderClass } from './models/EmailBuilderClass.js';
 import { SendGridConfig } from './transports/sendgrid/sendgrid.config.js';
@@ -43,9 +43,10 @@ export class EmailProvider {
     } else if (transport === 'smtp') {
       this._transportName = 'smtp';
 
-      const { smtp } = transportSettings;
+      // the settings are shared with the configuration of the module
+      const smtp = cloneDeep(transportSettings.smtp);
       const { port, host } = smtp;
-      if (isEmpty(port) || isEmpty(host)) {
+      if (isNil(port) || port <= 0 || isEmpty(host)) {
         throw new Error('Smtp transport settings are missing');
       }
       smtp.auth.user = smtp.auth.username;
@@ -65,7 +66,7 @@ export class EmailProvider {
       });
     } else if (transport === 'mandrill') {
       this._transportName = 'mandrill';
-      const { apiKey } = transportSettings.mandrill.apiKey;
+      const { apiKey } = transportSettings.mandrill;
       if (isEmpty(apiKey)) {
         throw new Error('Mandrill transport settings are missing');
       }

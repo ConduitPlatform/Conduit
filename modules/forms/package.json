@@ -14,6 +14,7 @@
     "prepare": "npm run build",
     "build": "rimraf dist && tsc",
     "postbuild": "copyfiles -u 1 src/**/*.proto src/*.proto src/**/*.json ./dist/",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/admin/forms.test.js",
     "build:docker": "docker build -t ghcr.io/conduitplatform/forms:latest -f ./Dockerfile ../../ && docker push ghcr.io/conduitplatform/forms:latest"
   },
   "license": "ISC",

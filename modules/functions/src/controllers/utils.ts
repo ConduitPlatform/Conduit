@@ -237,13 +237,17 @@ async function addFunctionExecutions(
   logs?: string[],
 ) {
   const query = {
-    function: functionId,
+    serverlessFunction: functionId,
     duration,
     success,
     error,
     logs,
   };
-  await FunctionExecutions.getInstance().create(query);
+  await FunctionExecutions.getInstance()
+    .create(query)
+    .catch((err: Error) =>
+      ConduitGrpcSdk.Logger.error(`Could not store a function execution: ${err.message}`),
+    );
 }
 
 export function compileFunctionCode(functionCode: string) {
