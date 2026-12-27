@@ -12,6 +12,8 @@
     "src/handlers/oauth2/utils/oauthMode.ts",
     "src/handlers/oauth2/utils/oauthMode.test.ts",
     "src/errors.ts",
+    "src/authzDefinition.test.ts",
+    "src/teamRelations.test.ts",
     "src/data/disposable-email-domains.json"
   ],
   "exclude": []

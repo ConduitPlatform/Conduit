@@ -122,9 +122,13 @@ export default class Storage extends ManagedModule<Config> {
       const { provider, local, google, azure, aws, aliyun, authorization } =
         ConfigController.getInstance().config;
       if (authorization.enabled) {
-        this.grpcSdk.onceModuleUp('authorization', () => {
-          this.grpcSdk.authorization!.defineResource(FileResource);
-        });
+        this.grpcSdk.onceModuleUp(
+          'authorization',
+          async () => {
+            await this.grpcSdk.authorization!.defineResource(FileResource);
+          },
+          { retry: true },
+        );
       }
       this.storageProvider = createStorageProvider(provider, {
         local,

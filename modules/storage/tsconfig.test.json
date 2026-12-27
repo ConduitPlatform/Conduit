@@ -12,7 +12,9 @@
     "src/migrations/cdnConfigMigration.ts",
     "src/migrations/cdnConfigMigration.test.ts",
     "src/migrations/cdnConfigSync.ts",
-    "src/migrations/cdnConfigSync.test.ts"
+    "src/migrations/cdnConfigSync.test.ts",
+    "src/monitorAuthentication.test.ts",
+    "src/authzDefinition.test.ts"
   ],
   "exclude": []
 }

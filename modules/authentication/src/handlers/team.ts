@@ -310,13 +310,15 @@ export class TeamsHandler implements IAuthenticationStrategy {
         'User does not have permission to delete this team',
       );
     }
-    await Team.getInstance().deleteOne({ _id: teamId });
-    await this.grpcSdk.authorization!.deleteAllRelations({
-      resource: 'Team:' + teamId,
-    });
+    // The relations go first: when that fails the team is still there and can be deleted
+    // again.
     await this.grpcSdk.authorization!.deleteAllRelations({
       subject: 'Team:' + teamId,
     });
+    await this.grpcSdk.authorization!.deleteAllRelations({
+      resource: 'Team:' + teamId,
+    });
+    await Team.getInstance().deleteOne({ _id: teamId });
     return 'Deleted';
   }
 
