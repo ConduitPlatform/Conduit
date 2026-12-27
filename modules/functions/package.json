@@ -35,7 +35,7 @@
     "src"
   ],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@conduitplatform/grpc-sdk": "workspace:*",
     "@conduitplatform/module-tools": "workspace:*",

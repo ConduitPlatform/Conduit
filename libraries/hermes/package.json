@@ -15,7 +15,7 @@
     "publish": "npm publish",
     "postbuild": "copyfiles -u 1 src/*.proto src/**/*.json ./dist/"
   },
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@apollo/cache-control-types": "^1.0.3",
     "@apollo/server": "^5.5.1",

@@ -43,7 +43,7 @@
   "publishConfig": {
     "registry": "https://npm.pkg.github.com/"
   },
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@aws-sdk/client-iam": "^3.1075.0",
     "@aws-sdk/client-s3": "^3.1075.0",

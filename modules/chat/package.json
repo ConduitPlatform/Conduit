@@ -38,7 +38,7 @@
     "src"
   ],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@bufbuild/protobuf": "^2.12.0",
     "@conduitplatform/grpc-sdk": "workspace:*",

@@ -27,7 +27,7 @@
     "generateTypes": "sh build.sh",
     "test": "NODE_OPTIONS=--experimental-vm-modules jest"
   },
-  "license": "ISC",
+  "license": "MIT",
   "directories": {
     "lib": "src"
   },
