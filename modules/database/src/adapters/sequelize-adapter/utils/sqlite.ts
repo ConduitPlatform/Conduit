@@ -1,4 +1,5 @@
 import { Options, Sequelize, Transaction } from 'sequelize';
+import { configureMariadb } from './mariadb.js';
 
 /**
  * How long a SQLite connection waits for another connection's lock before failing
@@ -100,9 +101,12 @@ export function sqlPoolMax(value: string | undefined = process.env.SQL_POOL_MAX)
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_SQL_POOL_MAX;
 }
 
-/** Constructs Sequelize from a connection uri, with SQLite tuned for concurrent writers. */
+/**
+ * Constructs Sequelize from a connection uri, with SQLite tuned for concurrent writers and
+ * MariaDB made to work with its driver.
+ */
 export function createSequelize(connectionUri: string, options: Options = {}) {
-  return configureSqlite(
+  const sequelize = configureSqlite(
     new Sequelize(connectionUri, {
       logging: false,
       // SQLite keeps its own connections (one per transaction) and ignores the pool.
@@ -110,4 +114,5 @@ export function createSequelize(connectionUri: string, options: Options = {}) {
       ...options,
     }),
   );
+  return configureMariadb(sequelize);
 }

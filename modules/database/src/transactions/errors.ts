@@ -5,6 +5,8 @@ const RETRYABLE_SQL_CODES = new Set<string | number>([
   'ER_LOCK_WAIT_TIMEOUT',
   1213, // MySQL/MariaDB deadlock
   1205, // MySQL/MariaDB lock wait timeout
+  'ER_CHECKREAD',
+  1020, // MariaDB (innodb_snapshot_isolation): the row was changed since it was read
   'SQLITE_BUSY',
 ]);
 

@@ -1,4 +1,4 @@
-import { Sequelize } from 'sequelize';
+import { QueryTypes, Sequelize } from 'sequelize';
 
 async function postgresTableFetch(sequelize: Sequelize, sqlSchemaName: string) {
   return sequelize
@@ -9,13 +9,12 @@ async function postgresTableFetch(sequelize: Sequelize, sqlSchemaName: string) {
 }
 
 async function mysqlTableFetch(sequelize: Sequelize, sqlSchemaName: string) {
-  return sequelize
-    .query(
-      `select table_name from information_schema.tables where table_type = 'BASE TABLE';`,
-    )
-    .then(r => {
-      return r[0].map((t: any) => t.table_name);
-    });
+  const tables = await sequelize.query<{ table_name: string }>(
+    // MySQL 8 returns the columns of information_schema in upper case, hence the alias
+    `select table_name as table_name from information_schema.tables where table_type = 'BASE TABLE' and table_schema = database();`,
+    { type: QueryTypes.SELECT },
+  );
+  return tables.map(t => t.table_name);
 }
 
 async function sqliteTableFetch(sequelize: Sequelize, sqlSchemaName: string) {

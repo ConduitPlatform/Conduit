@@ -48,6 +48,33 @@ describe('toDatabaseError', () => {
     expect(err.message).toContain('Path `email` is required.');
   });
 
+  it('maps a text that does not fit to DOCUMENT_VALIDATION_FAILED without the query', () => {
+    for (const [original, message] of [
+      [
+        named('error', 'value too long for type character varying(255)', {
+          code: '22001',
+        }),
+        'A text is too long, at most 255 characters fit',
+      ],
+      [
+        named(
+          'SqlError',
+          "(conn:5, no: 1406, SQLState: 22001) Data too long for column 'title' at row 1\nsql: INSERT INTO `cnd_Post` ... - parameters:['secret']",
+          { errno: 1406, code: 'ER_DATA_TOO_LONG' },
+        ),
+        "The text for 'title' is too long",
+      ],
+    ] as const) {
+      const cause = named('SequelizeDatabaseError', original.message, { original });
+      const err = toDatabaseError(cause) as ModuleError;
+      expect(err.conduitCode).toBe('DOCUMENT_VALIDATION_FAILED');
+      expect(err.code).toBe(status.INVALID_ARGUMENT);
+      expect(err.message).toContain(message);
+      expect(err.message).not.toContain('secret');
+      expect(err.debugLogInfo).toBe(original.message);
+    }
+  });
+
   it('passes typed and gRPC errors through untouched', () => {
     const typed = new ModuleError(errors.DOCUMENT_NOT_FOUND);
     expect(toDatabaseError(typed)).toBe(typed);

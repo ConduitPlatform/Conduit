@@ -4,10 +4,10 @@ import { SequelizeSchema } from './sequelize-adapter/SequelizeSchema.js';
 import { DatabaseAdapter } from './DatabaseAdapter.js';
 import { isEmpty, isNil } from 'lodash-es';
 import { createHash } from 'crypto';
-import { Op } from 'sequelize';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import type { DatabaseTransaction } from '../transactions/DatabaseTransaction.js';
+import type { ResponseCollector } from './utils/responseSize.js';
 
 export type SingleDocQuery = string | Indexable;
 export type MultiDocQuery = string | Indexable[];
@@ -43,6 +43,8 @@ export abstract class SchemaAdapter<T> {
 
   /** Warn when row-level auth is enabled but no subject was provided (intentional for internal calls). */
   protected warnAuthzWithoutContext(operation: string): void {
+    // a view only has what its subject can access
+    if (this.isView) return;
     ConduitGrpcSdk.Logger.warn(
       `Database schema "${this.originalSchema.name}": authorization enabled but ${operation} was invoked without userId or scope; row-level authorization is skipped.`,
     );
@@ -210,11 +212,7 @@ export abstract class SchemaAdapter<T> {
       if (isEmpty(docs)) {
         return null;
       }
-      if (this.adapter.getDatabaseType() === 'MongoDB') {
-        return { _id: { $in: docs.map((doc: any) => doc._id) } };
-      } else {
-        return { _id: { [Op.in]: docs.map((doc: any) => doc._id) } };
-      }
+      return { _id: { $in: docs.map((doc: any) => doc._id) } };
     } else {
       const doc = await this.runAuthorizedViewQuery(operation, userId, scope, view, v =>
         v.findOne(query, {
@@ -242,10 +240,7 @@ export abstract class SchemaAdapter<T> {
     if (!userId && !scope) return [];
     const view = await this.permissionCheck(operation, userId, scope);
     if (!view) return [];
-    const query =
-      this.adapter.getDatabaseType() === 'MongoDB'
-        ? { _id: { $in: ids } }
-        : { _id: { [Op.in]: ids } };
+    const query = { _id: { $in: ids } };
     const docs = await this.runAuthorizedViewQuery(operation, userId, scope, view, v =>
       v.findMany(query, {
         select: '_id',
@@ -265,6 +260,7 @@ export abstract class SchemaAdapter<T> {
     limit?: number,
     sort?: Indexable,
     transaction?: DatabaseTransaction,
+    response?: ResponseCollector,
   ) {
     if (!this.authzEnabled || (isNil(userId) && isNil(scope))) {
       if (this.authzEnabled && isNil(userId) && isNil(scope)) {
@@ -283,6 +279,7 @@ export abstract class SchemaAdapter<T> {
         userId: undefined,
         scope: undefined,
         transaction,
+        response: response?.forIds(),
       }),
     );
     if (!docs?.length) {
@@ -371,7 +368,8 @@ export abstract class SchemaAdapter<T> {
   /**
    * Should find Many
    * @param query
-   * @param options
+   * @param options `response` limits the size of the result. If it keeps text only, the
+   * documents are not returned.
    */
   abstract findMany(
     query: Query,
@@ -385,6 +383,7 @@ export abstract class SchemaAdapter<T> {
       userId?: string;
       scope?: string;
       readPreference?: string;
+      response?: ResponseCollector;
     },
   ): Promise<any>;
 
@@ -437,6 +436,8 @@ export abstract class SchemaAdapter<T> {
       userId?: string;
       scope?: string;
       populate?: string[];
+      /** Keeps hidden values that the query does not name, for callers that do not see them. */
+      keepHidden?: boolean;
     },
   ): Promise<any>;
 
@@ -448,6 +449,8 @@ export abstract class SchemaAdapter<T> {
       userId?: string;
       scope?: string;
       populate?: string[];
+      /** Keeps hidden values that the query does not name, for callers that do not see them. */
+      keepHidden?: boolean;
     },
   ): Promise<any>;
 

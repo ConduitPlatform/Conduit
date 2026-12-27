@@ -82,7 +82,9 @@ function convert(value: any, key: any, parentValue: any) {
       _id: false,
       timestamps: false,
     });
-    parentValue[key] = schemaConverter(typeSchema).fields;
+    const type = schemaConverter(typeSchema).fields;
+    parentValue[key] =
+      isArray(type) && parentValue[key].select === false ? { type, select: false } : type;
     return true;
   }
 

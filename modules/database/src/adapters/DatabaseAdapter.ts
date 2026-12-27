@@ -23,6 +23,7 @@ import {
   Schema,
 } from '../interfaces/index.js';
 import { stitchSchema, validateExtensionFields } from './utils/extensions.js';
+import type { ResponseCollector } from './utils/responseSize.js';
 import {
   indexNameCollection,
   keepDeclaredIndexExtras,
@@ -42,12 +43,16 @@ import {
 } from '../utils/schemaPublishing.js';
 import { mayStoreOverDeclaredSchema } from '../utils/schemaOwnership.js';
 import { KeyedMutex } from '../utils/keyedMutex.js';
-import { isUniqueViolationError } from '../utils/concurrentDdl.js';
+import { isDeadlockError, isUniqueViolationError } from '../utils/concurrentDdl.js';
 import { AuthorizationDefinitionSync } from '../utils/authorizationDefinitionSync.js';
 import { errors } from '../errors.js';
 
 // a create or delete queued behind another for one schema name this long is worth a line
 const SCHEMA_LOCK_SLOW_WAIT_MS = 30000;
+
+/** Changes whenever the row of a schema is written. */
+const declaredVersion = (row: _ConduitSchema) =>
+  new Date((row as unknown as { updatedAt: Date | string }).updatedAt).getTime();
 
 export abstract class DatabaseAdapter<T extends Schema> {
   registeredSchemas: Map<string, ConduitDatabaseSchema>;
@@ -71,6 +76,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
   // schemas whose row had to be written again because a peer deleted it mid-save
   private _resurrectedSchemas?: Set<string>;
   private declaredLookupWarned = false;
+  /** name -> version of the declared schemas this instance started with */
+  private recoveredSchemas = new Map<string, number>();
   private viewAccessTimestamps: Map<string, number> = new Map();
   // A model is compiled at one point and only recorded in registeredSchemas after several
   // awaits, so two concurrent calls for one name would both compile it (mongoose throws
@@ -148,6 +155,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
    * @param {boolean} gRPC Merge existing extensions before stitching schema from gRPC
    * @param {boolean} instanceSync Do not republish schema changes for multi-instance sync calls
    * @param {boolean} publish Set to false to save and sync the schema without notifying peers
+   * @param beforeStore Runs when the schema is accepted, before it is stored
    */
   createSchemaFromAdapter(
     schema: ConduitSchema,
@@ -155,11 +163,12 @@ export abstract class DatabaseAdapter<T extends Schema> {
     gRPC = false,
     instanceSync = false,
     publish = true,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<Schema> {
     // not async, so a missing schema has to reject explicitly
     if (!schema) return Promise.reject(new TypeError('schema is required'));
     return this.schemaLocks.runExclusive(schema.name, () =>
-      this.createSchemaLocked(schema, imported, gRPC, instanceSync, publish),
+      this.createSchemaLocked(schema, imported, gRPC, instanceSync, publish, beforeStore),
     );
   }
 
@@ -209,6 +218,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
     gRPC: boolean,
     instanceSync: boolean,
     publish: boolean,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<Schema> {
     this.resurrected.delete(schema.name);
     this.models = this.models || {};
@@ -224,6 +234,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
         schema,
         !instanceSync,
         instanceSync,
+        beforeStore,
       );
     } catch (e) {
       await this.restoreDeclaredModel(schema, e);
@@ -290,6 +301,15 @@ export abstract class DatabaseAdapter<T extends Schema> {
   }
 
   abstract getCollectionName(schema: ConduitSchema): string;
+
+  /**
+   * The related schemas that do not exist and that registering a schema with these fields
+   * would wait for, without a limit.
+   */
+  abstract missingRelatedSchemas(
+    schemaName: string,
+    fields: ConduitModel,
+  ): Promise<string[]>;
 
   /**
    * Given a schema name, returns the schema adapter assigned
@@ -451,6 +471,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
   abstract execRawQuery(
     schemaName: string,
     rawQuery: RawMongoQuery | RawSQLQuery,
+    response?: ResponseCollector,
   ): Promise<any>;
 
   getVectorCapabilities(schemaName?: string): Promise<VectorCapabilities> {
@@ -647,8 +668,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
     return this.authorizationSync?.isRegistered ?? false;
   }
 
-  async recoverSchemasFromDatabase() {
-    let models = await this.models!['_DeclaredSchema'].findMany(
+  private async declaredSchemas(): Promise<_ConduitSchema[]> {
+    const rows = await this.models!['_DeclaredSchema'].findMany(
       {
         $or: [
           {
@@ -662,9 +683,41 @@ export abstract class DatabaseAdapter<T extends Schema> {
       },
       { readPreference: 'primary' },
     );
-    models = models
-      // do not recover system schemas; they are already registered
-      .filter((model: _ConduitSchema) => !DATABASE_SYSTEM_SCHEMA_NAME_SET.has(model.name))
+    // system schemas are registered by every instance itself
+    return rows.filter(
+      (row: _ConduitSchema) => !DATABASE_SYSTEM_SCHEMA_NAME_SET.has(row.name),
+    );
+  }
+
+  /**
+   * Applies what peers stored or deleted between recoverSchemasFromDatabase() and the
+   * subscription to their announcements. Without it this instance would keep the older
+   * definition and drop the fields it does not know from every write.
+   */
+  async applyMissedSchemas(): Promise<void> {
+    const rows = await this.declaredSchemas();
+    const declared = new Set(rows.map(row => row.name));
+    for (const name of this.recoveredSchemas.keys()) {
+      if (declared.has(name) || !this.models[name]) continue;
+      await this.deleteSchema(name, false, 'database', true);
+    }
+    for (const row of rows) {
+      if (this.recoveredSchemas.get(row.name) === declaredVersion(row)) continue;
+      try {
+        await this.applyPeerSchema(row as unknown as ConduitSchema); // @dirty-type-cast
+      } catch (e) {
+        ConduitGrpcSdk.Logger.error(
+          `Failed to synchronize schema ${row.name}: ${(e as Error).message}`,
+        );
+      }
+    }
+    this.recoveredSchemas.clear();
+  }
+
+  async recoverSchemasFromDatabase() {
+    const rows = await this.declaredSchemas();
+    this.recoveredSchemas = new Map(rows.map(row => [row.name, declaredVersion(row)]));
+    const models = rows
       .map((model: _ConduitSchema) => {
         const schema = new ConduitSchema(
           model.name,
@@ -689,9 +742,22 @@ export abstract class DatabaseAdapter<T extends Schema> {
     await Promise.all(models);
   }
 
+  /** They read the table of the schema, and mean nothing without it. */
+  protected async deleteViewsOf(schemaName: string): Promise<void> {
+    for (const [key, value] of Object.entries(this.views)) {
+      if (value.originalSchema.name === schemaName) {
+        await this.deleteView(key);
+      }
+    }
+  }
+
   async recoverViewsFromDatabase() {
     let views = await this.models!['Views'].findMany({}, { readPreference: 'primary' });
     views = views.map((view: IView) => {
+      if (!this.models[view.originalSchema]) {
+        // left behind by a schema that was deleted
+        return this.deleteView(view.name, true);
+      }
       return this.createView(
         view.originalSchema,
         view.name,
@@ -812,6 +878,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
     schema: ConduitSchema,
     saveToDb: boolean,
     instanceSync: boolean,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<Schema>;
 
   protected snapshotRegisteredSchema(schema: ConduitSchema) {
@@ -882,6 +949,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
         try {
           updated = await declared.findByIdAndUpdate(model._id, fields);
         } catch (e) {
+          // a peer updated the row at the same time; nothing of ours was written
+          if (!last && isDeadlockError(e)) continue;
           // a failure is only "the peer deleted it" if the row is gone now
           if (last || (await this.declaredSchemaRow(schema.name))) throw e;
         }

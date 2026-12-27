@@ -113,7 +113,8 @@ export const errors = defineErrors({
   EXTENSION_FIELD_DUPLICATE: {
     grpcCode: status.ALREADY_EXISTS,
     message: 'Schema extension contains duplicate fields',
-    description: 'The extension re-declares a field that already exists on the schema.',
+    description:
+      'The schema and one of its extensions, or two extensions, declare the same field.',
   },
   EXTENSION_SCHEMA_MISSING: {
     grpcCode: status.FAILED_PRECONDITION,
@@ -122,6 +123,12 @@ export const errors = defineErrors({
       'The schema that the extension targets does not exist. Import or create it first.',
   },
   // Documents
+  RESPONSE_TOO_LARGE: {
+    grpcCode: status.OUT_OF_RANGE,
+    message: 'The result is too large for one database response',
+    description:
+      'The documents exceed the size limit of one response (`reads.maxResponseBytes`). Request fewer documents, select fewer fields or narrow the filter.',
+  },
   DOCUMENT_NOT_FOUND: {
     grpcCode: status.NOT_FOUND,
     message: 'Document not found',
@@ -147,6 +154,12 @@ export const errors = defineErrors({
     grpcCode: status.INVALID_ARGUMENT,
     message: 'Invalid sort field value, should be -1 or 1',
     description: 'Sort values must be 1 (ascending) or -1 (descending).',
+  },
+  LIST_FILTER_INVALID: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Invalid filter',
+    description:
+      'A filter of the request is not allowed, or its value does not fit the field. The message names the filter.',
   },
   LIKE_PATTERN_INVALID: {
     grpcCode: status.INVALID_ARGUMENT,

@@ -35,8 +35,16 @@ const matchesCode = (part: ErrorPart, codes: ReadonlySet<string>) =>
 
 // Mongo 11000/11001, Postgres 23505, MySQL/MariaDB 1062 (ER_DUP_ENTRY).
 const UNIQUE_CODES = new Set(['11000', '11001', '23505', '1062', 'ER_DUP_ENTRY']);
-// Postgres 40P01 deadlock_detected, 40001 serialization_failure; MySQL 1213 (ER_LOCK_DEADLOCK).
-const DEADLOCK_CODES = new Set(['40P01', '40001', '1213', 'ER_LOCK_DEADLOCK']);
+// Postgres 40P01 deadlock_detected, 40001 serialization_failure; MySQL 1213 (ER_LOCK_DEADLOCK);
+// MariaDB 1020 (ER_CHECKREAD), a row changed since the transaction read it.
+const DEADLOCK_CODES = new Set([
+  '40P01',
+  '40001',
+  '1213',
+  'ER_LOCK_DEADLOCK',
+  '1020',
+  'ER_CHECKREAD',
+]);
 // Something a concurrent peer created first. Postgres 42P07 duplicate_table (tables and
 // indexes), 42710 duplicate_object (types, constraints), 42701 duplicate_column,
 // 42P06 duplicate_schema; MySQL 1050 table exists, 1060 duplicate column, 1061 duplicate

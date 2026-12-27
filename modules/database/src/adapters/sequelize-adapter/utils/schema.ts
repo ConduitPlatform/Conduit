@@ -1,19 +1,54 @@
+import { createHash } from 'node:crypto';
 import { DataTypes, ModelStatic, Sequelize, Transaction } from 'sequelize';
 import { ConduitGrpcSdk, Indexable, UntypedArray } from '@conduitplatform/grpc-sdk';
 import { SequelizeSchema } from '../SequelizeSchema.js';
 import { ConduitDatabaseSchema, ParsedQuery } from '../../../interfaces/index.js';
 import { isNil } from 'lodash-es';
 import { validateFieldChanges, validateFieldConstraints } from '../../utils/index.js';
+import { isHidden } from '../../../handlers/utils.js';
 
 import * as deepdash from 'deepdash-es/standalone';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../../errors.js';
+
+/** MySQL has 64 characters, also for the names it gives to the foreign keys of the table. */
+const SELF_JOIN_TABLE_LENGTH = 56;
+const SELF_JOIN_TABLE_PREFIX = SELF_JOIN_TABLE_LENGTH - 9;
+
+/** What the tables behind lists of a schema that relate to itself begin with. */
+export const selfJoinTablePrefix = (collectionName: string, schemaName: string) =>
+  `${collectionName}_${schemaName}_`.slice(0, SELF_JOIN_TABLE_PREFIX);
+
+function selfJoinTable(collectionName: string, schemaName: string, relation: string) {
+  const name = `${collectionName}_${schemaName}_${relation}`;
+  if (name.length <= SELF_JOIN_TABLE_LENGTH) return name;
+  const hash = createHash('sha1').update(name).digest('hex').slice(0, 8);
+  return `${name.slice(0, SELF_JOIN_TABLE_PREFIX)}_${hash}`;
+}
+
+/** The table behind an array relation, and its column with the ids of the related schema. */
+export function joinTable(
+  collectionName: string,
+  schemaName: string,
+  relation: string,
+  relatedName: string,
+) {
+  // Older versions gave a relation of a schema to itself a table with one column for both
+  // ids, which cannot tell what is related to what. It has a table of its own instead.
+  return relatedName === schemaName
+    ? {
+        table: selfJoinTable(collectionName, schemaName, relation),
+        relatedKey: `related_${relatedName}`,
+      }
+    : { table: `${collectionName}_${relatedName}`, relatedKey: relatedName };
+}
 
 export const extractRelations = (
   name: string,
   originalSchema: ConduitDatabaseSchema,
   model: ModelStatic<any>,
   relations: { [key: string]: SequelizeSchema | SequelizeSchema[] },
+  isView = false,
 ) => {
   for (const relation in relations) {
     if (relations.hasOwnProperty(relation)) {
@@ -21,20 +56,37 @@ export const extractRelations = (
       // many-to-many relations cannot be null
       if (Array.isArray(value)) {
         const item = value[0];
-        if (
-          item.model.associations[model.name + '_' + relation] &&
-          item.model.associations[model.name + '_' + relation].foreignKey ===
-            item.originalSchema.name
-        ) {
+        // Without otherKey, Sequelize takes it from the opposite association, which it does
+        // not find once a schema was registered again.
+        const { table: through, relatedKey: otherKey } = joinTable(
+          isView ? originalSchema.collectionName : model.name,
+          name,
+          relation,
+          item.originalSchema.name,
+        );
+        if (isView) {
+          // A view reads the join table of its schema. No constraints: they would end up
+          // on that table and point to the view.
           model.belongsToMany(item.model, {
             foreignKey: name,
+            otherKey,
             as: relation,
-            through: model.name + '_' + item.originalSchema.name,
+            through,
+            constraints: false,
           });
         } else if (
           item.model.associations[model.name + '_' + relation] &&
-          item.model.associations[model.name + '_' + relation].foreignKey !==
-            item.originalSchema.name
+          item.model.associations[model.name + '_' + relation].foreignKey === otherKey
+        ) {
+          model.belongsToMany(item.model, {
+            foreignKey: name,
+            otherKey,
+            as: relation,
+            through,
+          });
+        } else if (
+          item.model.associations[model.name + '_' + relation] &&
+          item.model.associations[model.name + '_' + relation].foreignKey !== otherKey
         ) {
           throw new ModuleError({
             ...errors.SCHEMA_FIELDS_INVALID,
@@ -43,15 +95,16 @@ export const extractRelations = (
         } else {
           model.belongsToMany(item.model, {
             foreignKey: name,
+            otherKey,
             as: relation,
-            through: model.name + '_' + item.originalSchema.name,
+            through,
           });
           item.model.belongsToMany(model, {
-            foreignKey: item.originalSchema.name,
+            foreignKey: otherKey,
+            otherKey: name,
             as: model.name + '_' + relation,
-            through: model.name + '_' + item.originalSchema.name,
+            through,
           });
-          item.sync();
         }
       } else {
         const relationsField = findOriginalSchemaField(originalSchema, relation);
@@ -97,6 +150,8 @@ export const sqlTypesProcess = (
 ) => {
   let primaryKeyExists = false;
   let idField: string | null = null;
+  // hidden lists, whose `type` and items are visited too but are not fields
+  const hiddenLists = new Set<unknown>();
 
   deepdash.eachDeep(
     originalSchema.fields,
@@ -110,10 +165,11 @@ export const sqlTypesProcess = (
         return true;
       }
 
-      if (parentValue[key].hasOwnProperty('select')) {
-        if (!parentValue[key].select) {
-          excludedFields.push(key);
-        }
+      const field = parentValue[key];
+      if (!hiddenLists.has(parentValue) && isHidden(field)) {
+        excludedFields.push(key);
+        const items = Array.isArray(field) ? field : field.type;
+        if (Array.isArray(items)) hiddenLists.add(field).add(items);
       }
 
       if (parentValue[key].hasOwnProperty('primaryKey') && parentValue[key].primaryKey) {

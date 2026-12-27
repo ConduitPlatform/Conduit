@@ -1,5 +1,5 @@
 import { ConduitModel, Indexable } from '@conduitplatform/grpc-sdk';
-import { isArray, isObject } from 'lodash-es';
+import { cloneDeep, isArray, isObject, pickBy } from 'lodash-es';
 
 export interface RelationType {
   type: 'Relation';
@@ -106,4 +106,14 @@ function extractObjectType(objectField: Indexable): Indexable {
   } else {
     return objectField;
   }
+}
+
+/** The schemas that the relations of the fields point to, nested ones included. */
+export function relatedSchemaNames(fields: ConduitModel): string[] {
+  const all = cloneDeep(fields);
+  convertObjectToDotNotation(fields, all);
+  // the fields can be invalid still, for example null
+  const flat = pickBy(all, isObject);
+  const relations = Object.values(extractRelations(cloneDeep(flat), flat)).flat();
+  return [...new Set(relations.map(relation => relation.model))];
 }
