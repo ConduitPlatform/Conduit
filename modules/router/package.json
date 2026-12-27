@@ -13,6 +13,7 @@
     "postbuild": "copyfiles -u 1 src/**/*.proto src/*.proto src/**/*.json ./dist/",
     "prebuild": "npm run generateTypes",
     "build": "rimraf dist && tsc",
+    "test": "rimraf dist-test && tsc -p tsconfig.test.json && node --test --test-force-exit dist-test/security/clientValidator.test.js dist-test/security/handlers.test.js dist-test/Router.test.js",
     "prepare": "npm run build",
     "generateTypes": "sh build.sh",
     "build:docker": "docker build -t ghcr.io/conduitplatform/router:latest -f ./Dockerfile ../../ && docker push ghcr.io/conduitplatform/router:latest"

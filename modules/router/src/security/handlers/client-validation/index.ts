@@ -8,7 +8,11 @@ import {
 import { ConfigController } from '@conduitplatform/module-tools';
 import { Client } from '../../../models/index.js';
 import { validateClient } from '../../utils/index.js';
-import { ValidationInterface } from '../../interfaces/ValidationInterface.js';
+import {
+  clientCacheKey,
+  normalizeClientId,
+  sha256Hex,
+} from '../../clientValidation.logic.js';
 import { ConduitRequest } from '@conduitplatform/hermes';
 
 export class ClientValidator {
@@ -30,11 +34,23 @@ export class ClientValidator {
   }
 
   async middleware(req: ConduitRequest, res: Response, next: NextFunction) {
+    let failure: ConduitError | undefined;
+    try {
+      failure = await this.checkClient(req);
+    } catch {
+      failure = ConduitError.unauthorized();
+    }
+    // outside the try: an error thrown further down the chain must not call next again
+    return failure ? next(failure) : next();
+  }
+
+  /** Returns the error to refuse the request with, or nothing to let it through. */
+  private async checkClient(req: ConduitRequest): Promise<ConduitError | undefined> {
     if (isNil(req.conduit)) req.conduit = {};
     const { clientid, clientsecret } = req.headers;
     // Exclude webhooks, admin calls and http pings
     if (req.path.indexOf('/hook') === 0 || ['/', '/ready'].includes(req.path)) {
-      return next();
+      return;
     }
 
     // check gql explorer and swagger access
@@ -46,8 +62,8 @@ export class ClientValidator {
     ) {
       // disabled swagger and gql explorer access on production
       const isProd = await this.isProd();
-      if (isProd) return next(ConduitError.unauthorized());
-      return next();
+      if (isProd) return ConduitError.unauthorized();
+      return;
     }
 
     const securityConfig = ConfigController.getInstance().config.security;
@@ -55,14 +71,16 @@ export class ClientValidator {
       req.conduit!.clientId = 'anonymous-client';
       delete req.headers.clientsecret;
       delete req.headers.clientid;
-      return next();
+      return;
     }
 
-    if (isNil(clientid)) {
-      return next(ConduitError.unauthorized());
+    const validClientId = normalizeClientId(clientid);
+    if (!validClientId) {
+      return ConduitError.unauthorized();
     }
+    const cacheKey = clientCacheKey(validClientId);
 
-    const key = await this.grpcSdk.state!.getKey(clientid as string);
+    const key = await this.grpcSdk.state!.getKey(cacheKey);
     if (key) {
       const [_clientsecret, _platform, _domain] = key.split(',');
       const validPlatform = await validateClient(
@@ -75,41 +93,31 @@ export class ClientValidator {
         true,
       );
       if (validPlatform) {
-        req.conduit!.clientId = clientid;
-        return next();
+        delete req.headers.clientsecret;
+        req.conduit!.clientId = validClientId;
+        return;
       }
       // if not valid allow the execution to continue,
       // for the possibility of a secret refresh
     }
-    Client.getInstance()
-      .findOne({ clientId: clientid as string }, 'clientSecret platform domain')
-      .then(async client => {
-        if (isNil(client)) {
-          return {
-            validated: false,
-          };
-        }
-        return {
-          validated: await validateClient(req, client, false),
-          client: client,
-        };
-      })
-      .then((valid: ValidationInterface) => {
-        if (!valid.validated) {
-          throw ConduitError.unauthorized();
-        }
-        delete req.headers.clientsecret;
-        req.conduit!.clientId = clientid;
-        // expiry to force key refresh in redis so that keys can be revoked without redis restart
-        this.grpcSdk.state!.setKey(
-          `${clientid}`,
-          `${clientsecret},${valid.client!.platform},${valid.client!.domain}`,
-          100000,
-        );
-        next();
-      })
-      .catch(() => {
-        next(ConduitError.unauthorized());
-      });
+    const client = await Client.getInstance().findOne(
+      { clientId: validClientId },
+      'clientSecret platform domain',
+    );
+    if (isNil(client) || !(await validateClient(req, client, false))) {
+      return ConduitError.unauthorized();
+    }
+    delete req.headers.clientsecret;
+    req.conduit!.clientId = validClientId;
+    // expiry to force key refresh in redis so that keys can be revoked without redis restart
+    // web clients may send no secret: an empty digest never matches one
+    const digest = typeof clientsecret === 'string' ? sha256Hex(clientsecret) : '';
+    this.grpcSdk
+      .state!.setKey(
+        cacheKey,
+        `${digest},${client.platform},${client.domain ?? ''}`,
+        100000,
+      )
+      .catch(() => {}); // a missing cache entry only costs a validation next time
   }
 }

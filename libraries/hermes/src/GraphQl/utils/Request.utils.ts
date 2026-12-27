@@ -1,6 +1,7 @@
 import { ConduitGrpcSdk, ConduitError } from '@conduitplatform/grpc-sdk';
 import { GraphQLError } from 'graphql';
 import { mapGrpcErrorToHttp } from '../../Rest/util.js';
+import { clientMessage } from '../../utils/errors.js';
 
 export const errorHandler = (err: Error | ConduitError | any) => {
   if (err.hasOwnProperty('status')) {
@@ -30,7 +31,7 @@ export const errorHandler = (err: Error | ConduitError | any) => {
       });
     } else {
       ConduitGrpcSdk.Logger.error(err);
-      throw new GraphQLError(err.details, {
+      throw new GraphQLError(clientMessage(err), {
         extensions: { code: status },
         originalError: err,
       });

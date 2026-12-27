@@ -10,7 +10,7 @@
     "node": ">=14"
   },
   "scripts": {
-    "test": "jest --coverage --forceExit",
+    "test": "rimraf dist-test && tsc -p tsconfig.test.json && node --test --test-force-exit dist-test/index.test.js dist-test/routes/ChangePassword.route.test.js",
     "prepublish": "npm run build",
     "build": "rimraf dist && tsc",
     "prepare": "npm run build"

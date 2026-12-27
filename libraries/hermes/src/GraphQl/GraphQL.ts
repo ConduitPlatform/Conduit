@@ -2,7 +2,7 @@ import express, { NextFunction, Request, Response } from 'express';
 import { GraphQlParser, ParseResult } from './GraphQlParser.js';
 import { findPopulation } from './utils/TypeUtils.js';
 import { GraphQLJSONObject } from 'graphql-type-json';
-import { GraphQLScalarType, Kind } from 'graphql';
+import { GraphQLScalarType, Kind, parse } from 'graphql';
 import { createHashKey, extractCachingGql } from '../cache.utils.js';
 import moment from 'moment';
 import { processParams } from './utils/SimpleTypeParamUtils.js';
@@ -21,7 +21,7 @@ import {
 import { ConduitRoute, TypeRegistry } from '../classes/index.js';
 import { ApolloServer } from '@apollo/server';
 import { expressMiddleware } from '@apollo/server/express4';
-import { isArray } from 'lodash-es';
+import { isArray, isEmpty } from 'lodash-es';
 
 import { parseResolveInfo } from 'graphql-parse-resolve-info';
 
@@ -63,6 +63,8 @@ export class GraphQLController extends ConduitRouter {
     const server = new ApolloServer({
       typeDefs: this.typeDefs,
       resolvers: this.resolvers,
+      // on by default outside production, and starts with the original error's text
+      includeStacktraceInErrorResponses: false,
       //todo look into
       // @ts-ignore
       plugins: [cookiePlugin],
@@ -154,10 +156,10 @@ export class GraphQLController extends ConduitRouter {
 
     let params = '';
     if (input.bodyParams || input.queryParams || input.urlParams) {
-      if (input.bodyParams) {
+      if (!isEmpty(input.bodyParams)) {
         const parseResult: ParseResult = this._parser.extractTypes(
           name + 'Request',
-          input.bodyParams,
+          input.bodyParams!,
           true,
         );
         this.types += parseResult.typeString;
@@ -172,7 +174,7 @@ export class GraphQLController extends ConduitRouter {
       if (input.urlParams) {
         params = processParams(input.urlParams, params);
       }
-      params = '(' + params + ')';
+      if (params) params = '(' + params + ')';
     }
 
     let description = '';
@@ -231,8 +233,12 @@ export class GraphQLController extends ConduitRouter {
   }
 
   registerConduitRoute(route: ConduitRoute) {
-    if (!this.routeChanged(route)) return;
     const key = `${route.input.action}-${route.input.path}`;
+    if (!this.routeChanged(route)) {
+      // It may come from another address of its module, which the hashes do not show.
+      this._registeredRoutes.get(key)!.useHandlerOf(route);
+      return;
+    }
     const registered = this._registeredRoutes.has(key);
     this._registeredRoutes.set(key, route);
     if (!registered) {
@@ -341,6 +347,14 @@ export class GraphQLController extends ConduitRouter {
     }
   }
 
+  /**
+   * The operations of a request share one context and run at the same time. Each needs its
+   * own path and what its own middlewares add, or it gets the answer of another one.
+   */
+  private operationContext(shared: any, route: ConduitRoute) {
+    return { ...shared, context: { ...shared.context }, path: route.input.path };
+  }
+
   private constructQuery(actionName: string, route: ConduitRoute) {
     if (!this.resolvers['Query']) {
       this.resolvers['Query'] = {};
@@ -349,9 +363,10 @@ export class GraphQLController extends ConduitRouter {
     this.resolvers['Query'][actionName] = (
       parent: Indexable,
       args: Indexable,
-      context: any,
+      shared: any,
       info: GraphQLResolveInfo,
     ) => {
+      const context = this.operationContext(shared, route);
       const { caching, cacheAge, scope } = extractCachingGql(
         route,
         context.headers['Cache-Control'] ?? context.headers['cache-control'],
@@ -361,10 +376,9 @@ export class GraphQLController extends ConduitRouter {
         info.cacheControl.setCacheHint({ maxAge: cacheAge, scope });
       }
       args = self.shouldPopulate(args, info);
-      context.path = route.input.path;
       let hashKey: string;
       return self
-        .checkMiddlewares(context, route.input.middlewares)
+        .checkMiddlewares(context, self.currentMiddlewares(route))
         .then(r => {
           Object.assign(context.context, r);
           const { urlParams, queryParams, bodyParams } =
@@ -444,13 +458,13 @@ export class GraphQLController extends ConduitRouter {
     this.resolvers['Mutation'][actionName] = (
       parent: Indexable,
       args: Indexable,
-      context: any,
+      shared: any,
       info: GraphQLResolveInfo,
     ) => {
+      const context = this.operationContext(shared, route);
       args = self.shouldPopulate(args, info);
-      context.path = route.input.path;
       return self
-        .checkMiddlewares(context, route.input.middlewares)
+        .checkMiddlewares(context, self.currentMiddlewares(route))
         .then(r => {
           Object.assign(context.context, r);
           const { urlParams, queryParams, bodyParams } =
@@ -469,10 +483,10 @@ export class GraphQLController extends ConduitRouter {
         .then(r => {
           let result = r.result ? r.result : r;
           if (r.setCookies) {
-            context.setCookie = r.setCookies;
+            shared.setCookie = r.setCookies;
           }
           if (r.removeCookies) {
-            context.removeCookie = r.removeCookies;
+            shared.removeCookie = r.removeCookies;
           }
 
           try {
@@ -493,9 +507,36 @@ export class GraphQLController extends ConduitRouter {
     };
   }
 
+  /** Parses what was added to the given types, queries and mutations. */
+  private assertValidSyntax(types: string, queries: string, mutations: string) {
+    const added = (now: string, before: string) => now.slice(before.length).trim();
+    const fields = added(this.queries, queries) + ' ' + added(this.mutations, mutations);
+    const source =
+      added(this.types, types) + (fields.trim() ? ` type Query { ${fields} }` : '');
+    if (source.trim()) parse(source, { noLocation: true });
+  }
+
   private addConduitRoute(route: ConduitRoute) {
-    this.generateType(route.returnTypeName, route.returnTypeFields);
-    const actionName = this.generateAction(route.input, route.returnTypeName);
+    const { types, queries, mutations } = this;
+    const resolvers = new Set(Object.keys(this.resolvers));
+    let actionName: string;
+    try {
+      this.generateType(route.returnTypeName, route.returnTypeFields);
+      actionName = this.generateAction(route.input, route.returnTypeName);
+      this.assertValidSyntax(types, queries, mutations);
+    } catch (err) {
+      // one route that GraphQL cannot express would fail the schema of all the others
+      ConduitGrpcSdk.Logger.warn(
+        `${route.input.action} ${route.input.path} is not available in GraphQL: ${
+          (err as Error).message
+        }`,
+      );
+      Object.assign(this, { types, queries, mutations });
+      for (const name of Object.keys(this.resolvers)) {
+        if (!resolvers.has(name)) delete this.resolvers[name];
+      }
+      return;
+    }
     this.generateSchema();
 
     if (route.input.action === ConduitRouteActions.GET) {

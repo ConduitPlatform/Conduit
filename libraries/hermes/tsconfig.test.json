@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist-test",
+    "rootDir": "./src",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": [
+    "src/Socket/Socket.test.ts",
+    "src/Socket/routeCache.test.ts",
+    "src/routingController.test.ts",
+    "src/Router.test.ts",
+    "src/GraphQl/invalidRoutes.test.ts",
+    "src/Rest/fieldNames.test.ts",
+    "src/requests.test.ts"
+  ],
+  "exclude": []
+}

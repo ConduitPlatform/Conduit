@@ -8,6 +8,7 @@ import {
 } from 'express';
 import { SwaggerGenerator } from './Swagger.js';
 import { extractRequestData, mapGrpcErrorToHttp, validateParams } from './util.js';
+import { clientMessage } from '../utils/errors.js';
 import { createHashKey, extractCaching } from '../cache.utils.js';
 import { ConduitRouter } from '../Router.js';
 import {
@@ -76,8 +77,12 @@ export class RestController extends ConduitRouter {
   }
 
   registerConduitRoute(route: ConduitRoute) {
-    if (!this.routeChanged(route)) return;
     const key = `${route.input.action}-${route.input.path}`;
+    if (!this.routeChanged(route)) {
+      // It may come from another address of its module, which the hashes do not show.
+      this._registeredRoutes.get(key)!.useHandlerOf(route);
+      return;
+    }
     const registered = this._registeredRoutes.has(key);
     this._registeredRoutes.set(key, route);
     if (!registered) {
@@ -160,7 +165,7 @@ export class RestController extends ConduitRouter {
         ...context.urlParams,
       };
       self
-        .checkMiddlewares(context, route.input.middlewares)
+        .checkMiddlewares(context, self.currentMiddlewares(route))
         .then(() => {
           if (route.input.action !== ConduitRouteActions.GET) {
             return route.executeRequest(context);
@@ -271,7 +276,7 @@ export class RestController extends ConduitRouter {
           return res.status(status).json({
             name,
             status,
-            message: err.details,
+            message: clientMessage(err),
           });
         }
       }

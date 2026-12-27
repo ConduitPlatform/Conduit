@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist-test",
+    "rootDir": "./src",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": [
+    "src/security/clientValidation.logic.ts",
+    "src/security/utils/index.ts",
+    "src/security/handlers/client-validation/index.ts",
+    "src/security/clientValidator.test.ts",
+    "src/security/handlers.test.ts",
+    "src/Router.test.ts"
+  ],
+  "exclude": []
+}

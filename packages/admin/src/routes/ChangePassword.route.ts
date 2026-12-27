@@ -27,7 +27,7 @@ export function changePasswordRoute() {
     async (req: ConduitRouteParameters) => {
       const { oldPassword, newPassword } = req.params!;
       const admin = await Admin.getInstance().findOne(
-        { _id: req.context!.admin },
+        { _id: req.context!.admin._id },
         '+password',
       );
       if (!admin) {

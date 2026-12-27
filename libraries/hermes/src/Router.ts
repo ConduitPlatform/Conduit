@@ -70,7 +70,14 @@ export abstract class ConduitRouter {
 
   // age is in seconds
   protected storeInCache(hashKey: string, data: Indexable, age: number) {
-    this.grpcSdk.state!.setKey('hash-' + hashKey, JSON.stringify(data), age * 1000);
+    // best effort: cache writes may fail
+    this.grpcSdk
+      .state!.setKey('hash-' + hashKey, JSON.stringify(data), age * 1000)
+      .catch((err: Error) =>
+        ConduitGrpcSdk.Logger.warn(
+          `Could not store response cache entry: ${err.message}`,
+        ),
+      );
   }
 
   registerMiddleware(middleware: ConduitMiddleware, moduleUrl: string) {
@@ -81,12 +88,31 @@ export abstract class ConduitRouter {
     this._middlewareOwners.set(middleware.name, moduleUrl);
   }
 
+  hasMiddleware(name: string) {
+    return this._middlewares?.hasOwnProperty(name) ?? false;
+  }
+
+  /**
+   * The middlewares of a route as registered last. A router built before that holds the
+   * route it replaced until its refresh, which patches do not reach.
+   */
+  protected currentMiddlewares(route: ConduitRoute) {
+    const registered = this._registeredRoutes.get(
+      `${route.input.action}-${route.input.path}`,
+    );
+    return (registered ?? route).input.middlewares;
+  }
+
   async checkMiddlewares(params: ConduitRouteParameters, middlewares?: string[]) {
     let primaryPromise = Promise.resolve();
     middlewares?.forEach(m => {
       const middleware = m.split('?')[0];
       if (!this._middlewares?.hasOwnProperty(middleware)) {
-        primaryPromise = Promise.reject('Middleware does not exist');
+        // Chained: replacing the promise would leave an earlier rejection unhandled, which
+        // stops the process.
+        primaryPromise = primaryPromise.then(() =>
+          Promise.reject('Middleware does not exist'),
+        );
       } else {
         primaryPromise = primaryPromise.then(() => {
           return this._middlewares![middleware].executeRequest.bind(

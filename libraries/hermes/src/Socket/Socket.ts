@@ -23,6 +23,7 @@ import {
   SocketEventRateLimit,
 } from './socketLimits.js';
 import { socketDataUserId, userRoom } from './socketUserRooms.js';
+import { clientError } from '../utils/errors.js';
 
 export class SocketController extends ConduitRouter {
   private readonly httpServer: httpServer;
@@ -65,6 +66,8 @@ export class SocketController extends ConduitRouter {
       },
     };
     this.io = new IOServer(this.httpServer, this.options);
+    // Upgraded sockets need an error listener.
+    this.httpServer.on('upgrade', (_req, socket) => socket.on('error', () => {}));
     this.redisClient = grpcSdk.redisManager.getClient();
     this.io.adapter(
       createAdapter(this.redisClient, {
@@ -94,15 +97,35 @@ export class SocketController extends ConduitRouter {
     this.io.engine.use((req: any, res: any, next: NextFunction) => {
       req.path = resolveEngineNamespacePath(req);
       let index = 0;
+      let settled = false;
+      const settle: NextFunction = err => {
+        if (settled) return;
+        settled = true;
+        next(err);
+      };
+      // a global middleware error refuses the handshake
+      const refuse = (err: unknown) => {
+        ConduitGrpcSdk.Logger.error(
+          `Socket middleware failed: ${(err as Error)?.message ?? err}`,
+        );
+        // always pass an error on
+        settle((err as Error) || new Error('Socket middleware failed'));
+      };
       const run: NextFunction = err => {
+        if (settled) return;
         if (err) {
-          return next(err);
+          return settle(err);
         }
         const middleware = this.globalMiddlewares[index++];
         if (!middleware) {
-          return next();
+          return settle();
         }
-        middleware(req, res, run);
+        try {
+          const result: unknown = middleware(req, res, run);
+          Promise.resolve(result).catch(refuse);
+        } catch (e) {
+          refuse(e);
+        }
       };
       run();
     });
@@ -136,16 +159,18 @@ export class SocketController extends ConduitRouter {
 
     const self = this;
     this.io.of(namespace).use((socket, next) => {
-      const context = buildSocketMiddlewareParams(socket);
-      self
-        .checkMiddlewares(context, conduitSocket.input.middlewares)
-        .then(r => {
-          Object.assign(context.context, r);
-          socket.data = context.context;
-          next();
-        })
+      const readContext = async () => {
+        const context = buildSocketMiddlewareParams(socket);
+        const r = await self.checkMiddlewares(context, conduitSocket.input.middlewares);
+        Object.assign(context.context, r);
+        socket.data = context.context;
+      };
+      readContext()
+        .then(() => next())
         .catch((err: Error | ConduitError) => {
-          next(err);
+          const refusal = clientError(err);
+          if (refusal !== err) ConduitGrpcSdk.Logger.error(err);
+          next(refusal);
         });
     });
 
@@ -176,7 +201,7 @@ export class SocketController extends ConduitRouter {
           .then(res => this.handleResponse(res, socket, namespace))
           .catch(e => {
             ConduitGrpcSdk.Logger.error(e);
-            socket.emit('conduit_error', e);
+            socket.emit('conduit_error', clientError(e));
           });
       }
 
@@ -202,7 +227,7 @@ export class SocketController extends ConduitRouter {
           .then(res => this.handleResponse(res, socket, namespace))
           .catch(e => {
             ConduitGrpcSdk.Logger.error(e);
-            socket.emit('conduit_error', e);
+            socket.emit('conduit_error', clientError(e));
           });
       });
 
@@ -219,7 +244,7 @@ export class SocketController extends ConduitRouter {
           .then(res => this.handleResponse(res, socket, namespace))
           .catch(e => {
             ConduitGrpcSdk.Logger.error(e);
-            socket.emit('conduit_error', e);
+            socket.emit('conduit_error', clientError(e));
           });
       });
     });

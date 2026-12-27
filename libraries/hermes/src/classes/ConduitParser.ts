@@ -46,7 +46,8 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
     value: any,
     isRequired: boolean,
     isArray: boolean,
-    parentField: string,
+    /** the string stands for everything that is parsed, not for one of its fields */
+    isWhole: boolean,
     description?: string,
   ): void;
 
@@ -91,7 +92,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
         fields,
         false,
         false,
-        name,
+        !baseTypes.includes(fields),
       );
     } else {
       for (const field in fields) {
@@ -104,7 +105,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
             fields[field],
             false,
             false,
-            name,
+            false,
             (fields[field] as ConduitModelField).description!,
           );
         }
@@ -138,7 +139,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
                   (fields[field] as ConduitModelField).type,
                   (fields[field] as ConduitModelField).required!,
                   false,
-                  name,
+                  false,
                   (fields[field] as ConduitModelField).description!,
                 );
               }
@@ -187,7 +188,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
     const processingObject: ProcessingObject = this.getProcessingObject(name, true);
     // if array contains simply a type
     if (typeof value[0] === 'string') {
-      this.getResultFromString(processingObject, field, value[0], false, true, name);
+      this.getResultFromString(processingObject, field, value[0], false, true, false);
     } else if (value[0].type) {
       // if array contains a model
       if (value[0].type === 'Relation') {
@@ -206,7 +207,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
           value[0].type,
           value[0].required,
           true,
-          name,
+          false,
         );
       } else if (Array.isArray(value[0].type)) {
         this.getResultFromArray(

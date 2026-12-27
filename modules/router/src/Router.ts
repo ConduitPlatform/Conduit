@@ -67,9 +67,17 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private _grpcRoutes: {
     [field: string]: RouteT[] | ProxyRouteT[];
   } = {};
+  // What each module registered last, by url.
+  private readonly _registeredRoutes = new Map<
+    string,
+    RegisterConduitRouteRequest_PathDefinition[]
+  >();
   private _sdkRoutes: { path: string; action: string }[] = [];
   private database: DatabaseProvider;
   private hasAppliedMiddleware: string[] = [];
+  // Copy of the middlewares patched into routes, for routes that register again.
+  private _storedMiddleware: AppMiddleware[] = [];
+  private _storedMiddlewareReads = 0;
   private _refreshTimeout: NodeJS.Timeout | null = null;
 
   constructor() {
@@ -156,6 +164,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   async highAvailability() {
+    await this.readStoredMiddleware();
     await this.recoverFromState();
     this.grpcSdk.bus!.subscribe('router', (message: string) => {
       const messageParsed = JSON.parse(message);
@@ -173,24 +182,16 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   updateState(routes: RegisterConduitRouteRequest_PathDefinition[], url: string) {
+    this._registeredRoutes.set(url, routes);
     this.grpcSdk
       .state!.modifyState(async (existingState: Indexable) => {
         const state = existingState ?? {};
         if (!state.routes) state.routes = [];
-        let index;
-        (state.routes as UntypedArray).forEach((val, i) => {
-          if (val.url === url) {
-            index = i;
-          }
-        });
-        if (index) {
-          state.routes[index] = { routes, url };
-        } else {
-          state.routes.push({
-            routes,
-            url,
-          });
-        }
+        // The writes wait for a lock that does not keep their order.
+        routes = this._registeredRoutes.get(url)!;
+        // One entry per url: an older one could bring a removed middleware back.
+        state.routes = (state.routes as UntypedArray).filter(val => val.url !== url);
+        state.routes.push({ routes, url });
         return state;
       })
       .then(() => {
@@ -298,7 +299,13 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         moduleName === 'core' ? undefined : moduleName,
         this.grpcSdk.grpcToken,
       );
+      // The routes come without the middlewares patched into the ones they replace.
+      for (const { options } of regularRoutes) {
+        if (!options?.action) continue;
+        options.middlewares = this.withStoredMiddleware(options);
+      }
       this._grpcRoutes[url] = routes;
+      this.hasAppliedMiddleware = this.hasAppliedMiddleware.filter(key => key !== url);
     }
     this._internalRouter.registerRoutes(processedRoutes, url);
     this.cleanupRoutes();
@@ -439,7 +446,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     const moduleUrl = await this.grpcSdk.config.getModuleUrlByName(
       call.metadata!.get('module-name')![0] as string,
     );
-    if (!moduleUrl) {
+    // Without an address, `_patchRouteMiddlewares` would take the module for an admin.
+    if (!moduleUrl?.url) {
       return callback({
         code: status.INTERNAL,
         message: 'Something went wrong',
@@ -463,6 +471,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   ) {
     let injected: string[] = [];
     let removed: string[] = [];
+    const byAdmin = !moduleUrl;
     /* When moduleUrl is missing, the function is triggered by the router's patchRouteMiddlewares endpoint handler
      moduleUrl is used for permission checks when removing a middleware that belongs to another module from a route */
     if (!moduleUrl) {
@@ -470,11 +479,27 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
     const { url, routeIndex } = this.findGrpcRoute(path, action);
     const route = this.getGrpcRoute(url, routeIndex);
+    // An admin may remove a stored middleware that an admin added, or that is not registered:
+    // its module may be gone for good, and the route answers 500 until then.
+    const current: string[] = route.options!.middlewares;
+    const removable = current.filter(
+      name =>
+        byAdmin &&
+        !middlewares.includes(name) &&
+        this._storedMiddleware.some(
+          m =>
+            m.path === path &&
+            m.action === action &&
+            m.middleware === name &&
+            (m.owner === moduleUrl || !this._internalRouter.hasMiddleware(name)),
+        ),
+    );
     [injected, removed] = this._internalRouter.filterMiddlewaresPatch(
-      route.options!.middlewares,
+      current.filter(name => !removable.includes(name)),
       middlewares,
       moduleUrl!,
     )!;
+    removed.push(...removable);
     this.setGrpcRouteMiddleware(url, routeIndex, middlewares);
     this._internalRouter.patchRouteMiddlewares({
       path: path,
@@ -504,6 +529,33 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         owner: moduleUrl,
       });
     }
+    await this.readStoredMiddleware();
+  }
+
+  private async readStoredMiddleware() {
+    const read = ++this._storedMiddlewareReads;
+    try {
+      const stored = await AppMiddleware.getInstance().findMany({});
+      // A read that started later knows more.
+      if (read === this._storedMiddlewareReads) this._storedMiddleware = stored;
+      return true;
+    } catch (err) {
+      ConduitGrpcSdk.Logger.error(err as Error);
+      return false;
+    }
+  }
+
+  /** The middlewares of a route with the stored ones it lacks at their positions. */
+  private withStoredMiddleware(options: RouteT['options']): string[] {
+    const middlewares = [...(options.middlewares ?? [])];
+    const stored = this._storedMiddleware
+      .filter(m => m.path === options.path && m.action === options.action)
+      .sort((a, b) => a.position - b.position);
+    for (const { middleware, position } of stored) {
+      if (middlewares.includes(middleware)) continue;
+      middlewares.splice(Math.max(position, 0), 0, middleware);
+    }
+    return middlewares;
   }
 
   scheduleMiddlewareApply() {
@@ -533,30 +585,26 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       );
       return;
     }
+    if (!(await this.readStoredMiddleware())) return;
     for (const key of Object.keys(this._grpcRoutes)) {
       if (this.hasAppliedMiddleware.includes(key)) {
         continue;
       }
       for (const r of this._grpcRoutes[key]) {
-        const { path, action, middlewares } = r.options!;
-        const storedMiddleware = await AppMiddleware.getInstance().findMany({
-          path,
-          action,
-        });
-        if (storedMiddleware.length === 0) {
+        const { path, action } = r.options!;
+        if (!this._storedMiddleware.some(m => m.path === path && m.action === action)) {
           continue;
         }
-        for (const m of storedMiddleware) {
-          if (m.position !== middlewares.indexOf(m.middleware)) {
-            middlewares.splice(m.position, 0, m.middleware);
-          }
-        }
+        this.hasAppliedMiddleware.push(key);
+        const middlewares = this.withStoredMiddleware(r.options);
+        if (middlewares.length === r.options!.middlewares?.length) continue;
+        // Set first: the rows are there, so this must not count as an injection.
+        r.options!.middlewares = middlewares;
         await this._patchRouteMiddlewares(
           r.options!.path,
           r.options!.action as ConduitRouteActions,
           middlewares,
         ).catch(() => {});
-        this.hasAppliedMiddleware.push(key);
       }
     }
   }
@@ -575,17 +623,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           routes: RegisterConduitRouteRequest_PathDefinition[];
           url: string;
         }[];
-        let index = 0;
-        outer: for (const obj of stateRoutes) {
-          for (const r of obj.routes) {
-            if (r.options?.path !== path || r.options.action !== action) {
-              continue;
-            }
-            r.options.middlewares = middleware;
-            stateRoutes[index] = obj;
-            break outer;
-          }
-          index++;
+        // Every entry: one per address that the module has registered from.
+        for (const r of stateRoutes.flatMap(obj => obj.routes)) {
+          if (r.options?.path !== path || r.options.action !== action) continue;
+          r.options.middlewares = middleware;
         }
         state.routes = stateRoutes;
         return state;

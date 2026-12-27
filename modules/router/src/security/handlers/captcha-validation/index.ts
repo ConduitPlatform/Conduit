@@ -75,7 +75,10 @@ export class CaptchaValidator {
       req.conduit!.captcha = 'missing';
       return next();
     }
-    const success = await this.verifyCaptcha(secretKey, provider, captchaToken);
+    // a token that could not be verified fails the check
+    const success = await this.verifyCaptcha(secretKey, provider, captchaToken).catch(
+      () => false,
+    );
     if (!success) {
       req.conduit!.captcha = 'failed';
       return next();

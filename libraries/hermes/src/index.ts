@@ -39,6 +39,10 @@ export class ConduitRoutingController {
   private readonly _cleanupTimeoutMs: number;
   private _cleanupTimeout: NodeJS.Timeout | null = null;
   private readonly routeTrie: RouteTrie = new RouteTrie();
+  /** Global middlewares for sockets, replayed on every initSockets. */
+  private readonly _socketMiddlewares: Array<
+    (req: ConduitRequest, res: Response, next: NextFunction) => void
+  > = [];
   readonly expressApp: Express = express();
   readonly server = http.createServer(this.expressApp);
 
@@ -131,6 +135,9 @@ export class ConduitRoutingController {
       this.expressApp,
       this.metrics,
     );
+    for (const middleware of this._socketMiddlewares) {
+      this._socketRouter.registerGlobalMiddleware(middleware);
+    }
   }
 
   initProxy() {
@@ -168,6 +175,7 @@ export class ConduitRoutingController {
   ) {
     this._middlewareRouter.use(middleware);
     if (socketMiddleware) {
+      this._socketMiddlewares.push(middleware);
       this._socketRouter?.registerGlobalMiddleware(middleware);
     }
   }
@@ -182,6 +190,10 @@ export class ConduitRoutingController {
   patchRouteMiddlewares(patch: MiddlewarePatch) {
     this._restRouter?.patchRouteMiddlewares(patch);
     this._graphQLRouter?.patchRouteMiddlewares(patch);
+  }
+
+  hasMiddleware(name: string) {
+    return (this._restRouter ?? this._graphQLRouter)?.hasMiddleware(name) ?? false;
   }
 
   filterMiddlewaresPatch(

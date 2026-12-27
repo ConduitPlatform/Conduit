@@ -20,7 +20,7 @@ export class RateLimiter {
         req.headers['x-real-ip'] ||
         req.headers['x-original-forwarded-for'] ||
         req.ip) as string;
-      if (req.method === 'OPTIONS') next();
+      if (req.method === 'OPTIONS') return next();
       self.redisClient.incr(`${prefix}:${ip}`, (err, requests) => {
         if (err || isNil(requests) || !requests) {
           ConduitGrpcSdk.Logger.error(
@@ -28,7 +28,9 @@ export class RateLimiter {
           );
         }
         if (requests === 1) {
-          self.redisClient.expire(`${prefix}:${ip}`, config.resetInterval);
+          self.redisClient
+            .expire(`${prefix}:${ip}`, config.resetInterval)
+            .catch(err => ConduitGrpcSdk.Logger.error(err as Error));
         }
         if (requests! > config.maxRequests) {
           ConduitGrpcSdk.Logger.info(

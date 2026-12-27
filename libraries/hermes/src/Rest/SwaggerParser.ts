@@ -112,10 +112,10 @@ export class SwaggerParser extends ConduitParser<ParseResult, ProcessingObject> 
     value: any,
     isRequired: boolean = false,
     isArray: boolean,
-    parentField: string,
+    isWhole: boolean,
     description?: string,
   ): void {
-    if (!isArray && (name === value || name === parentField)) {
+    if (isWhole) {
       Object.keys(processingObject).forEach(field => {
         // @ts-ignore
         delete processingObject[field];

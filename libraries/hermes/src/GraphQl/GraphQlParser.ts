@@ -86,10 +86,10 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
     value: string,
     isRequired: boolean,
     isArray: boolean,
-    parentField: string,
+    isWhole: boolean,
     description?: string,
   ): void {
-    if (!isArray && name === parentField) {
+    if (isWhole) {
       const typeFields = TypeRegistry.getInstance().getType(value);
       if (typeFields) {
         processingObject.typeString = this.extractTypes(
