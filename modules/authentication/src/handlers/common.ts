@@ -30,6 +30,7 @@ import * as node2fa from '@conduitplatform/node-2fa';
 import { AuthUtils } from '../utils/index.js';
 import {
   deleteUserRealmMemberships,
+  deleteUserRelations,
   resolveRefreshPolicyForRealm,
 } from '../utils/realm.js';
 import {
@@ -378,16 +379,12 @@ export class CommonHandlers implements IAuthenticationStrategy {
     if (!jwtPayload.sudo) {
       throw new ModuleError(errors.SUDO_REQUIRED);
     }
+    // before the user goes, so that a failure leaves a user who can try again
+    await deleteUserRelations(this.grpcSdk, String(user._id));
     await this.grpcSdk.database!.withOptionalTransaction(async db => {
       await User.getInstance().deleteOne({ _id: user._id }, { transaction: db });
       await deleteUserRealmMemberships(String(user._id), db);
       await deleteUserExternalIdentities(String(user._id), db);
-    });
-    await this.grpcSdk.authorization!.deleteAllRelations({
-      resource: 'User:' + user._id,
-    });
-    await this.grpcSdk.authorization!.deleteAllRelations({
-      subject: 'User:' + user._id,
     });
     await invalidateTeamClaims([String(user._id)]);
     // every session of the deleted user ends, not only the current one

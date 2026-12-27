@@ -1,12 +1,21 @@
-import { beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ConduitGrpcSdk, getConduitCode, GrpcError } from '@conduitplatform/grpc-sdk';
 import { errors } from '../errors.js';
 import { ConfigController } from '@conduitplatform/module-tools';
 import { status } from '@grpc/grpc-js';
 import { CommonHandlers } from './common.js';
+import Authentication from '../Authentication.js';
 import { TokenProvider } from './tokenProvider.js';
-import { AccessToken, RefreshToken, User } from '../models/index.js';
+import {
+  AccessToken,
+  ExternalIdentity,
+  OAuthConsent,
+  OAuthGrant,
+  RealmMembership,
+  RefreshToken,
+  User,
+} from '../models/index.js';
 import { hashRefreshToken } from '../utils/refreshToken.logic.js';
 import { createFakeDatabase } from '../utils/fakeDatabase.testutil.js';
 import { createFakeRegistry } from '../utils/fakeSession.testutil.js';
@@ -16,8 +25,13 @@ const { table, tables, database } = createFakeDatabase();
 AccessToken.getInstance(database);
 RefreshToken.getInstance(database);
 User.getInstance(database);
+RealmMembership.getInstance(database);
+ExternalIdentity.getInstance(database);
+OAuthConsent.getInstance(database);
+OAuthGrant.getInstance(database);
 
-const grpcSdk = { database } as unknown as ConduitGrpcSdk;
+const sdk: { database: unknown; authorization?: unknown } = { database };
+const grpcSdk = sdk as unknown as ConduitGrpcSdk;
 TokenProvider.getInstance(grpcSdk);
 const handlers = new CommonHandlers(grpcSdk);
 
@@ -338,5 +352,80 @@ describe('mint links', () => {
     assert.equal(table('RefreshToken').length, 0);
     assert.equal(table('AccessToken')[0].session, 'rt9');
     void GrpcError;
+  });
+});
+
+describe('deleteUser', () => {
+  const deleteCall = () => {
+    const c = call({ user: { _id: 'u1' }, jwtPayload: { sudo: true } });
+    c.request.headers.authorization = 'Bearer old.jwt';
+    return c;
+  };
+  const useAuthorization = (
+    deleteAllRelations: (sides: Record<string, string>) => Promise<void>,
+  ) => {
+    sdk.authorization = { deleteAllRelations };
+  };
+  afterEach(() => {
+    delete sdk.authorization;
+  });
+
+  it('removes the relations of the user on both sides', async () => {
+    seedSession();
+    const removed: Record<string, string>[] = [];
+    useAuthorization(async sides => {
+      removed.push(sides);
+    });
+    await handlers.deleteUser(deleteCall());
+    assert.deepEqual(removed, [{ resource: 'User:u1' }, { subject: 'User:u1' }]);
+    assert.equal(table('User').length, 0);
+  });
+
+  it('keeps the user when the relations cannot be removed', async () => {
+    seedSession();
+    useAuthorization(async () => {
+      throw new Error('authorization failed');
+    });
+    await assert.rejects(handlers.deleteUser(deleteCall()), /authorization failed/);
+    assert.equal(table('User').length, 1);
+    assert.equal(table('RefreshToken').length, 1);
+  });
+
+  describe('through the SDK', () => {
+    const userDelete = () =>
+      new Promise<Error | null>(resolve =>
+        Authentication.prototype.userDelete.call(
+          { grpcSdk, database } as unknown as Authentication,
+          { request: { userId: 'u1' } } as any,
+          error => resolve(error as Error | null),
+        ),
+      );
+
+    it('removes the relations of the user on both sides', async () => {
+      seedSession();
+      const removed: Record<string, string>[] = [];
+      useAuthorization(async sides => {
+        removed.push(sides);
+      });
+      assert.equal(await userDelete(), null);
+      assert.deepEqual(removed, [{ resource: 'User:u1' }, { subject: 'User:u1' }]);
+      assert.equal(table('User').length, 0);
+      assert.equal(table('RefreshToken').length, 0);
+    });
+
+    it('keeps the user when the relations cannot be removed', async () => {
+      seedSession();
+      useAuthorization(async () => {
+        throw new Error('authorization failed');
+      });
+      assert.match(String((await userDelete())?.message), /AUTH_OPERATION_FAILED/);
+      assert.equal(table('User').length, 1);
+    });
+  });
+
+  it('deletes the user when there is no authorization module', async () => {
+    seedSession();
+    await handlers.deleteUser(deleteCall());
+    assert.equal(table('User').length, 0);
   });
 });

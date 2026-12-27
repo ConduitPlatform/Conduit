@@ -597,23 +597,58 @@ export async function revokeRealmMembership(
     throw new ModuleError(errors.HOME_USER_REMOVAL);
   }
   await RealmMembership.getInstance().deleteMany({ user: userId, realm: realmTeamId });
+  await endRealmSessions(userId, realmTeamId);
+  if (params.removeRelations) {
+    await deleteUserTeamRelations(grpcSdk, userId, [realmTeamId]);
+  }
+}
+
+/** Ends the sessions and OAuth grants that a user has in a realm. */
+export async function endRealmSessions(userId: string, realmTeamId: string) {
   await revokeUserRealmGrants(userId, realmTeamId);
   await deleteSessionTokens(
     { user: userId, realm: realmTeamId },
     'realm membership revoked',
   );
-  if (params.removeRelations) {
+  await invalidateUsers([userId]);
+}
+
+/**
+ * Deletes the relations of a user on the given teams. A team the user has no relation on
+ * is fine; a failure is thrown once every team was tried, so the caller can try again.
+ */
+export async function deleteUserTeamRelations(
+  grpcSdk: ConduitGrpcSdk,
+  userId: string,
+  teamIds: string[],
+): Promise<void> {
+  const failures: unknown[] = [];
+  for (const teamId of teamIds) {
     try {
       await requireAuthorization(grpcSdk).deleteAllRelations({
         subject: 'User:' + userId,
-        resource: 'Team:' + realmTeamId,
+        resource: 'Team:' + teamId,
       });
-    } catch {
-      // authorization throws when no relation exists (or is not available): best effort
+    } catch (e) {
+      failures.push(e);
     }
-    await invalidateTeamClaims([userId]);
   }
-  await invalidateUsers([userId]);
+  await invalidateTeamClaims([userId]);
+  if (failures.length > 0) throw failures[0];
+}
+
+/**
+ * Deletes the relations held by or on a user. Call it before the user is deleted: when it
+ * fails, the user is still there and can be deleted again.
+ */
+export async function deleteUserRelations(
+  grpcSdk: ConduitGrpcSdk,
+  userId: string,
+): Promise<void> {
+  const { authorization } = grpcSdk;
+  if (!authorization) return;
+  await authorization.deleteAllRelations({ resource: 'User:' + userId });
+  await authorization.deleteAllRelations({ subject: 'User:' + userId });
 }
 
 /**

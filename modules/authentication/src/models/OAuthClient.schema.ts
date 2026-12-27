@@ -2,6 +2,7 @@ import {
   CompatibleIndexType,
   ConduitModel,
   DatabaseProvider,
+  SQLDataType,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
@@ -14,7 +15,7 @@ const schema: ConduitModel = {
   clientId: { type: TYPE.String, required: true },
   clientSecretHash: { type: TYPE.String, select: false },
   name: { type: TYPE.String, required: true },
-  logo: { type: TYPE.String, required: false },
+  logo: { type: TYPE.String, sqlType: SQLDataType.TEXT, required: false },
   // stored as `clientType`: a model field named `type` collides with the type key
   clientType: { type: TYPE.String, enum: ['confidential', 'public'], required: true },
   redirectUris: { type: TYPE.JSON, required: true },

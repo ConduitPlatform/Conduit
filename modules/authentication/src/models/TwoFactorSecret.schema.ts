@@ -1,4 +1,9 @@
-import { ConduitModel, DatabaseProvider, TYPE } from '@conduitplatform/grpc-sdk';
+import {
+  ConduitModel,
+  DatabaseProvider,
+  SQLDataType,
+  TYPE,
+} from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
 import { User } from './index.js';
 
@@ -15,10 +20,12 @@ const schema: ConduitModel = {
   },
   uri: {
     type: TYPE.String,
+    sqlType: SQLDataType.TEXT,
     required: true,
   },
   qr: {
     type: TYPE.String,
+    sqlType: SQLDataType.TEXT,
     required: true,
   },
   createdAt: TYPE.Date,

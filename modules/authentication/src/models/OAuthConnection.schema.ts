@@ -2,6 +2,7 @@ import {
   CompatibleIndexType,
   ConduitModel,
   DatabaseProvider,
+  SQLDataType,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
@@ -15,11 +16,11 @@ const schema: ConduitModel = {
   _id: TYPE.ObjectId,
   slug: { type: TYPE.String, required: true },
   displayName: { type: TYPE.String, required: true },
-  icon: { type: TYPE.String, required: false },
+  icon: { type: TYPE.String, sqlType: SQLDataType.TEXT, required: false },
   connectionType: { type: TYPE.String, enum: ['conduit', 'oidc'], required: true },
-  issuerUrl: { type: TYPE.String, required: true },
-  clientId: { type: TYPE.String, required: true },
-  clientSecret: { type: TYPE.String, select: false },
+  issuerUrl: { type: TYPE.String, sqlType: SQLDataType.TEXT, required: true },
+  clientId: { type: TYPE.String, sqlType: SQLDataType.TEXT, required: true },
+  clientSecret: { type: TYPE.String, sqlType: SQLDataType.TEXT, select: false },
   scopes: { type: TYPE.JSON, required: true },
   trustEmail: { type: TYPE.Boolean, default: false },
   accountLinking: { type: TYPE.Boolean, default: false },
