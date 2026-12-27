@@ -85,13 +85,14 @@ export class AdminHandlers {
           errors.SCHEMA_SYSTEM_PROTECTED,
           errors.SCHEMA_NOT_OWNED,
           errors.SCHEMA_FIELDS_INVALID,
+          errors.SCHEMA_OPTIONS_INVALID,
           errors.SCHEMA_FIELD_CHANGE_FORBIDDEN,
           errors.VECTOR_FIELD_INVALID,
           errors.VECTOR_DIMENSIONS_INVALID,
           errors.VECTOR_SIMILARITY_INVALID,
           errors.SCHEMA_OPERATION_FAILED,
         ],
-        description: `Imports CMS schemas and extensions. Doesn't drop non-specified extensions.`,
+        description: `Imports CMS schemas and extensions. Doesn't drop non-specified extensions, and keeps the options of existing schemas.`,
         mcp: false,
         bodyParams: {
           schemas: { type: [TYPE.JSON], required: true },
@@ -218,13 +219,14 @@ export class AdminHandlers {
           errors.SCHEMA_SYSTEM_PROTECTED,
           errors.SCHEMA_NOT_OWNED,
           errors.SCHEMA_FIELDS_INVALID,
+          errors.EXTENSION_FIELD_DUPLICATE,
           errors.SCHEMA_FIELD_CHANGE_FORBIDDEN,
           errors.VECTOR_FIELD_INVALID,
           errors.VECTOR_DIMENSIONS_INVALID,
           errors.VECTOR_SIMILARITY_INVALID,
           errors.SCHEMA_OPERATION_FAILED,
         ],
-        description: `Replaces the entire schema fields map. Call GET /database/schemas/:id first and send the complete merged fields object. Optionally update conduitOptions.`,
+        description: `Replaces the entire schema fields map. Call GET /database/schemas/:id first and send the complete merged fields object. Optionally update conduitOptions. Turning conduitOptions.authorization.enabled on deletes all documents of the schema.`,
         urlParams: {
           id: { type: TYPE.String, required: true },
         },
@@ -248,17 +250,19 @@ export class AdminHandlers {
           errors.SCHEMA_SYSTEM_PROTECTED,
           errors.SCHEMA_NOT_OWNED,
           errors.SCHEMA_FIELDS_INVALID,
+          errors.EXTENSION_FIELD_DUPLICATE,
           errors.SCHEMA_FIELD_CHANGE_FORBIDDEN,
           errors.VECTOR_FIELD_INVALID,
           errors.VECTOR_DIMENSIONS_INVALID,
           errors.VECTOR_SIMILARITY_INVALID,
           errors.SCHEMA_OPERATION_FAILED,
         ],
-        description: `Updates schema settings (conduitOptions) only. Does not modify fields. Use PUT /database/schemas/:id for field updates.`,
+        description: `Updates schema settings (conduitOptions). Use PUT /database/schemas/:id for fields: sending them here is deprecated and replaces the entire fields map as well. Turning conduitOptions.authorization.enabled on deletes all documents of the schema.`,
         urlParams: {
           id: { type: TYPE.String, required: true },
         },
         bodyParams: {
+          fields: ConduitJson.Optional,
           conduitOptions: ConduitOptions,
         },
       },
@@ -354,6 +358,7 @@ export class AdminHandlers {
           errors.SCHEMA_NOT_EXTENDABLE,
           errors.EXTENSION_FIELD_CONSTRAINT_INVALID,
           errors.EXTENSION_FIELD_DUPLICATE,
+          errors.SCHEMA_FIELDS_INVALID,
           errors.SCHEMA_OPERATION_FAILED,
         ],
         description: `Sets a database-owned extension for target schema, expanding it 
@@ -501,7 +506,11 @@ export class AdminHandlers {
       {
         path: '/schemas/:schemaName/query',
         action: ConduitRouteActions.POST,
-        errors: [errors.SCHEMA_NOT_FOUND, errors.POPULATE_INVALID],
+        errors: [
+          errors.SCHEMA_NOT_FOUND,
+          errors.POPULATE_INVALID,
+          errors.RESPONSE_TOO_LARGE,
+        ],
         description: `Returns queried documents.`,
         urlParams: {
           schemaName: { type: TYPE.String, required: true },
@@ -525,7 +534,12 @@ export class AdminHandlers {
       {
         path: '/schemas/:schemaName/docs',
         action: ConduitRouteActions.POST,
-        errors: [errors.SCHEMA_DOCUMENTS_NOT_MODIFIABLE, errors.SCHEMA_NOT_FOUND],
+        errors: [
+          errors.SCHEMA_DOCUMENTS_NOT_MODIFIABLE,
+          errors.SCHEMA_NOT_FOUND,
+          errors.DOCUMENT_UNIQUE_CONFLICT,
+          errors.DOCUMENT_VALIDATION_FAILED,
+        ],
         description: `Creates a new document.`,
         urlParams: {
           schemaName: { type: TYPE.String, required: true },
@@ -541,7 +555,12 @@ export class AdminHandlers {
       {
         path: '/schemas/:schemaName/docs/many',
         action: ConduitRouteActions.POST,
-        errors: [errors.SCHEMA_DOCUMENTS_NOT_MODIFIABLE, errors.SCHEMA_NOT_FOUND],
+        errors: [
+          errors.SCHEMA_DOCUMENTS_NOT_MODIFIABLE,
+          errors.SCHEMA_NOT_FOUND,
+          errors.DOCUMENT_UNIQUE_CONFLICT,
+          errors.DOCUMENT_VALIDATION_FAILED,
+        ],
         description: `Creates multiple documents.`,
         urlParams: {
           schemaName: { type: TYPE.String, required: true },
@@ -564,6 +583,8 @@ export class AdminHandlers {
           errors.SCHEMA_NOT_FOUND,
           errors.DOCUMENT_NOT_FOUND,
           errors.DOCUMENT_UPDATE_INVALID,
+          errors.DOCUMENT_UNIQUE_CONFLICT,
+          errors.DOCUMENT_VALIDATION_FAILED,
         ],
         description: `Updates multiple documents.`,
         urlParams: {
@@ -588,6 +609,8 @@ export class AdminHandlers {
           errors.DOCUMENT_FIELDS_INVALID,
           errors.DOCUMENT_NOT_FOUND,
           errors.DOCUMENT_UPDATE_INVALID,
+          errors.DOCUMENT_UNIQUE_CONFLICT,
+          errors.DOCUMENT_VALIDATION_FAILED,
         ],
         description: `Updates a document.`,
         urlParams: {

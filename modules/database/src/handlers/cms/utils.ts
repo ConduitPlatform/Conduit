@@ -1,9 +1,13 @@
 import { Indexable } from '@conduitplatform/grpc-sdk';
+import { ModuleError } from '@conduitplatform/module-tools';
+import { isNil } from 'lodash-es';
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
 import { SequelizeSchema } from '../../adapters/sequelize-adapter/SequelizeSchema.js';
 import { Doc, Schema } from '../../interfaces/index.js';
+import { errors } from '../../errors.js';
 import { rethrowDatabaseError } from '../../utils/databaseErrors.js';
+import { omitHiddenFields } from '../../utils/hiddenFields.js';
 import { assertPopulateAllowed, PopulateSchemaInfo } from './populatePolicy.js';
 
 export function findSchema(
@@ -44,6 +48,15 @@ export function getSortableFields(model: Schema): Record<string, unknown> {
   return original.compiledFields ?? original.fields;
 }
 
+/** A document for a client, without the fields that are hidden from clients. */
+export function withoutHiddenFields(model: Schema, document: Doc): Doc {
+  const plain = typeof document?.toObject === 'function' ? document.toObject() : document;
+  return omitHiddenFields(plain, getSortableFields(model), name => {
+    const related = model.adapter.models[name] as Schema | undefined;
+    return related && getSortableFields(related);
+  });
+}
+
 export async function getUpdatedDocument(
   model: Schema,
   id: string,
@@ -61,6 +74,7 @@ export async function getUpdatedDocument(
       .findByIdAndReplace(id, data, {
         userId: options.userId,
         scope: options.scope,
+        keepHidden: true,
       })
       .catch(rethrowDatabaseError());
   } else {
@@ -68,8 +82,12 @@ export async function getUpdatedDocument(
       .findByIdAndUpdate(id, data, {
         userId: options.userId,
         scope: options.scope,
+        keepHidden: true,
       })
       .catch(rethrowDatabaseError());
+  }
+  if (isNil(updatedDocument)) {
+    throw new ModuleError(errors.DOCUMENT_NOT_FOUND);
   }
   updatedDocument = await model
     .findOne(
@@ -83,5 +101,5 @@ export async function getUpdatedDocument(
     )
     .catch(rethrowDatabaseError());
 
-  return updatedDocument;
+  return withoutHiddenFields(model, updatedDocument);
 }

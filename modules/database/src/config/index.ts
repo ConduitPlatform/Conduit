@@ -61,6 +61,13 @@ const AppConfigSchema = {
       default: 100,
     },
   },
+  reads: {
+    maxResponseBytes: {
+      doc: 'Largest result of one read in bytes, measured as JSON. Larger reads fail. At most 104857600, which is the most that gRPC sends, and at least 1048576. 0 turns the check off',
+      format: 'Number',
+      default: 100 * 1024 * 1024,
+    },
+  },
   transactions: {
     maxDurationMs: {
       doc: 'Maximum lifetime in milliseconds of a transaction opened by a module. A transaction still open after this is rolled back',

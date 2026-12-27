@@ -12,12 +12,15 @@ import {
   findSchema,
   getSortableFields,
   getUpdatedDocument,
+  withoutHiddenFields,
 } from './utils.js';
 import { assertSortableFields, constructSortObj } from '../utils.js';
+import { buildFilter } from './listFilters.js';
 import { clampClientPage } from './pagination.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { rethrowDatabaseError } from '../../utils/databaseErrors.js';
-import { errors } from '../../errors.js';
+import { DOCUMENT_NOT_MODIFIABLE, errors } from '../../errors.js';
+import { ResponseCollector } from '../../adapters/utils/responseSize.js';
 
 export class CmsHandlers {
   constructor(
@@ -40,25 +43,41 @@ export class CmsHandlers {
       assertSortableFields(parsedSort, getSortableFields(model));
     }
     assertClientPopulate(this.database, schemaName, populate);
+    // a new object for each call, since the SQL adapters change the one they get
+    const filter = () =>
+      buildFilter(
+        model.originalSchema,
+        this.database.getDatabaseType(),
+        call.request.queryParams,
+      );
     const documentsPromise = model
-      .findMany(
-        {},
-        {
-          skip: skipNumber,
-          limit: limitNumber,
-          sort: parsedSort,
-          populate,
-          userId: call.request.context.user?._id,
-          scope,
-        },
-      )
+      .findMany(filter(), {
+        skip: skipNumber,
+        limit: limitNumber,
+        sort: parsedSort,
+        populate,
+        userId: call.request.context.user?._id,
+        scope,
+        response: new ResponseCollector(
+          {
+            operation: 'findMany',
+            schema: schemaName,
+            caller: 'cms',
+            limit: limitNumber,
+          },
+          'documents',
+        ),
+      })
       .catch(rethrowDatabaseError());
     const countPromise = model
-      .countDocuments({}, { userId: call.request.context.user?._id, scope })
+      .countDocuments(filter(), { userId: call.request.context.user?._id, scope })
       .catch(rethrowDatabaseError());
     const [documents, count] = await Promise.all([documentsPromise, countPromise]);
 
-    return { documents, count };
+    return {
+      documents: documents.map((doc: Doc) => withoutHiddenFields(model, doc)),
+      count,
+    };
   }
 
   async getDocumentById(
@@ -81,7 +100,7 @@ export class CmsHandlers {
     if (!document) {
       throw new ModuleError(errors.DOCUMENT_NOT_FOUND);
     }
-    return document;
+    return withoutHiddenFields(model, document);
   }
 
   async createDocument(
@@ -90,12 +109,13 @@ export class CmsHandlers {
   ): Promise<UnparsedRouterResponse> {
     const { scope } = call.request.queryParams;
     const model = findSchema(schemaName, this.database);
-    return model
+    const document = await model
       .create(call.request.bodyParams, {
         userId: call.request.context.user?._id,
         scope,
       })
       .catch(rethrowDatabaseError());
+    return withoutHiddenFields(model, document);
   }
 
   async createManyDocuments(
@@ -112,7 +132,7 @@ export class CmsHandlers {
         scope,
       })
       .catch(rethrowDatabaseError());
-    return { docs: newDocuments };
+    return { docs: newDocuments.map((doc: Doc) => withoutHiddenFields(model, doc)) };
   }
 
   async updateDocument(
@@ -145,9 +165,10 @@ export class CmsHandlers {
         .findByIdAndReplace(doc._id, doc, {
           userId: call.request.context.user?._id,
           scope,
+          keepHidden: true,
         })
         .catch(rethrowDatabaseError());
-      updatedDocuments.push(updatedDocument);
+      updatedDocuments.push(withoutHiddenFields(model, updatedDocument));
     }
     return { docs: updatedDocuments };
   }
@@ -182,9 +203,10 @@ export class CmsHandlers {
         .findByIdAndUpdate(doc._id, doc, {
           userId: call.request.context.user?._id,
           scope,
+          keepHidden: true,
         })
         .catch(rethrowDatabaseError());
-      updatedDocuments.push(updatedDocument);
+      updatedDocuments.push(withoutHiddenFields(model, updatedDocument));
     }
     return { docs: updatedDocuments };
   }
@@ -196,7 +218,7 @@ export class CmsHandlers {
     const { scope } = call.request.queryParams;
     const { id } = call.request.urlParams;
     const model = findSchema(schemaName, this.database);
-    await model
+    const { deletedCount } = await model
       .deleteOne(
         { _id: id },
         {
@@ -205,7 +227,9 @@ export class CmsHandlers {
         },
       )
       .catch(rethrowDatabaseError());
-
+    if (deletedCount === 0) {
+      throw new ModuleError(DOCUMENT_NOT_MODIFIABLE);
+    }
     return 'Ok';
   }
 }

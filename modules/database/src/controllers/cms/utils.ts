@@ -11,6 +11,8 @@ import {
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { CmsHandlers } from '../../handlers/cms/crud.handler.js';
+import { isHidden } from '../../handlers/utils.js';
+import { filterParams, getFilterableFields } from '../../handlers/cms/listFilters.js';
 import { ConduitBuiltRoute } from '../../interfaces/index.js';
 import { RouteBuilder } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
@@ -76,10 +78,6 @@ function isVectorField(field: unknown): boolean {
   return isVectorField(field.type);
 }
 
-function isHiddenSelectField(field: unknown): boolean {
-  return isPlainObject(field) && field.select === false;
-}
-
 function isManagedHashField(name: string): boolean {
   return name.endsWith('SourceHash');
 }
@@ -87,7 +85,7 @@ function isManagedHashField(name: string): boolean {
 export function isCmsWriteOmittedField(name: string, field: unknown): boolean {
   if (name === '_id' || name === 'createdAt' || name === 'updatedAt') return true;
   if (isManagedHashField(name)) return true;
-  if (isHiddenSelectField(field)) return true;
+  if (isHidden(field)) return true;
   return isVectorField(field);
 }
 
@@ -114,7 +112,7 @@ const FIELD_DESCRIPTOR_KEYS = new Set([
 
 function isNestedConduitModel(field: unknown): field is ConduitModel {
   if (!isPlainObject(field)) return false;
-  if (isVectorField(field) || isHiddenSelectField(field)) return false;
+  if (isVectorField(field) || isHidden(field)) return false;
   if ('type' in field || 'enum' in field || 'model' in field) return false;
   return Object.keys(field).some(key => !FIELD_DESCRIPTOR_KEYS.has(key));
 }
@@ -212,6 +210,7 @@ export function getOps(
         populate: [TYPE.String],
         // scope is used when authorization is enabled, to determine how an authenticated user can access the data
         ...(authorizationEnabled ? { scope: TYPE.String } : {}),
+        ...filterParams(actualSchema),
       })
       .cacheControl(authenticatedRead ? 'private, max-age=10' : 'public, max-age=10')
       .return(`get${schemaName}`, {
@@ -224,9 +223,14 @@ export function getOps(
         errors.SCHEMA_AUTHORIZATION_UNAVAILABLE,
         errors.POPULATE_INVALID,
         errors.SORT_INVALID,
+        errors.RESPONSE_TOO_LARGE,
         errors.DATABASE_OPERATION_FAILED,
       )
       .handler((call: ParsedRouterRequest) => handlers.getDocuments(call, schemaName));
+    if (getFilterableFields(actualSchema.modelOptions)) {
+      // a mistyped filter must not return everything
+      route.errors(errors.LIST_FILTER_INVALID).strictParams(true);
+    }
     if (authenticatedRead) route.middleware('authMiddleware');
     routesArray.push(route.build());
     route = new RouteBuilder()
@@ -474,6 +478,7 @@ export function getOps(
       })
       .return(`delete${schemaName}`, TYPE.String)
       .errors(
+        errors.DOCUMENT_NOT_FOUND,
         errors.SCHEMA_NOT_FOUND,
         errors.RESOURCE_ACCESS_DENIED,
         errors.SCHEMA_AUTHORIZATION_UNAVAILABLE,

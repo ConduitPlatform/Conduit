@@ -52,6 +52,13 @@ describe('CMS assignable fields', () => {
       isCmsWriteOmittedField('embeddingSourceHash', fields.embeddingSourceHash),
     ).toBe(true);
     expect(isCmsWriteOmittedField('secret', fields.secret)).toBe(true);
+    for (const hidden of [
+      [fields.secret],
+      { type: [TYPE.String], select: false },
+      { type: [{ type: TYPE.Relation, model: 'User', select: false }] },
+    ]) {
+      expect(isCmsWriteOmittedField('hidden', hidden)).toBe(true);
+    }
     expect(
       isCmsWriteOmittedField('embedding', {
         type: TYPE.Vector,

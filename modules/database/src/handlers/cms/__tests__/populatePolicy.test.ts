@@ -51,6 +51,30 @@ describe('populatePolicy', () => {
     expect(() => run(['missing'])).toThrow();
   });
 
+  it('rejects relations that are hidden from reads, also behind other ones', () => {
+    const hidden = { type: 'Relation', model: 'User', select: false };
+    const note: PopulateSchemaInfo = {
+      name: 'Note',
+      fields: {
+        boss: hidden,
+        pals: [hidden],
+        fans: { type: [hidden] },
+        crew: { type: ['Relation'], model: 'User', select: false },
+        meta: { owner: hidden, author: { type: 'Relation', model: 'User' } },
+      },
+    };
+    const link = { name: 'Link', fields: { note: { type: 'Relation', model: 'Note' } } };
+    const lookup: Record<string, PopulateSchemaInfo> = { ...schemas, Note: note };
+    const from = (root: PopulateSchemaInfo, path: string) => () =>
+      assertPopulateAllowed([path], root, name => lookup[name]);
+    for (const path of ['boss', 'pals', 'fans', 'crew', 'meta.owner']) {
+      expect(from(note, path)).toThrow();
+      expect(from(link, `note.${path}`)).toThrow();
+    }
+    expect(from(note, 'meta.author')).not.toThrow();
+    expect(from(link, 'note')).not.toThrow();
+  });
+
   it('follows extension fields that only exist in compiledFields', () => {
     const user: PopulateSchemaInfo = {
       name: 'User',

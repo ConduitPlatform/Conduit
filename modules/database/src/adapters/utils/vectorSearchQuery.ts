@@ -1,3 +1,4 @@
+import { isHidden } from '../../handlers/utils.js';
 import {
   Indexable,
   VectorIndexDefinition,
@@ -44,14 +45,7 @@ export interface PlannedPostgresVectorSearch {
 
 export function filterableFieldNames(schemaFields: Record<string, unknown>): string[] {
   const fields = Object.entries(schemaFields)
-    .filter(([, field]) => {
-      const definition = Array.isArray(field) ? field[0] : field;
-      return !(
-        typeof definition === 'object' &&
-        definition !== null &&
-        (definition as { select?: unknown }).select === false
-      );
-    })
+    .filter(([, field]) => !isHidden(field))
     .map(([name]) => name);
   if (!fields.includes('_id')) {
     fields.unshift('_id');

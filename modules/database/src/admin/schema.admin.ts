@@ -1,12 +1,14 @@
 import {
   ConduitGrpcSdk,
+  ConduitModel,
   ConduitSchema,
+  ConduitSchemaOptions,
   Indexable,
   ModelOptionsIndexes,
   ParsedRouterRequest,
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
-import { isEmpty, isNil, merge } from 'lodash-es';
+import { isEmpty, isEqual, isNil, merge } from 'lodash-es';
 import { validatePermissions, validateSchemaInput } from '../utils/utilities.js';
 import { SchemaController } from '../controllers/cms/schema.controller.js';
 import { CustomEndpointController } from '../controllers/customEndpoints/customEndpoint.controller.js';
@@ -20,6 +22,11 @@ import {
   ParsedQuery,
 } from '../interfaces/index.js';
 import { SchemaConverter } from '../utils/SchemaConverter.js';
+import {
+  assertFilterableFields,
+  getFilterableFields,
+  keepFilterableFields,
+} from '../handlers/cms/listFilters.js';
 import { parseSortParam } from '../handlers/utils.js';
 import { findSchemaCollision } from '../utils/schemaCollision.js';
 import { containsLikePattern } from '../utils/likePattern.js';
@@ -43,6 +50,35 @@ type ExportedCmsExtension = {
   schemaName: string;
   extension: Omit<DeclaredSchemaExtension, 'ownerModule'>;
 };
+
+function withExtensions(
+  fields: ConduitModel,
+  extensions: DeclaredSchemaExtension[] | undefined,
+): ConduitModel {
+  return Object.assign({}, fields, ...(extensions ?? []).map(ext => ext.fields));
+}
+
+/**
+ * Rejects fields that an extension defines in another way. The definition of the extension
+ * would win, so the change would have no effect.
+ */
+function assertNotExtended(
+  schemaName: string,
+  fields: ConduitModel,
+  extensions: DeclaredSchemaExtension[] | undefined,
+) {
+  for (const extension of extensions ?? []) {
+    const field = Object.keys(extension.fields).find(
+      name =>
+        Object.hasOwn(fields, name) && !isEqual(fields[name], extension.fields[name]),
+    );
+    if (!field) continue;
+    throw new ModuleError({
+      ...errors.EXTENSION_FIELD_DUPLICATE,
+      message: `Field '${field}' of '${schemaName}' comes from an extension of '${extension.ownerModule}'. Change or remove it there!`,
+    });
+  }
+}
 
 export class SchemaAdmin {
   constructor(
@@ -112,6 +148,35 @@ export class SchemaAdmin {
     const models: ConduitDatabaseSchema[] = await this.database
       .getSchemaModel('_DeclaredSchema')
       .model.findMany({ name: { $in: targetSchemas } });
+    const unchangedLists: string[] = [];
+    const unusable: string[] = [];
+    for (const { name, fields, modelOptions } of schemas) {
+      const model = models.find(m => m.name === name);
+      if (model?.ownerModule === 'database') {
+        assertNotExtended(name, fields, model.extensions);
+      }
+      if (!modelOptions) {
+        // an existing schema keeps its own
+        if (model) continue;
+        throw new ModuleError({
+          ...errors.SCHEMA_OPTIONS_INVALID,
+          message: `Cannot import '${name}'. A new schema needs 'modelOptions'!`,
+        });
+      }
+      const filterable = getFilterableFields(modelOptions);
+      if (!model) {
+        if (!filterable) continue;
+        const schema = { fields, modelOptions };
+        // an export does not have the extensions, whose fields can be in the list
+        const { kept, problems } = keepFilterableFields(schema, filterable);
+        assertFilterableFields(schema, kept);
+        for (const field of problems.keys()) unusable.push(`'${field}' of '${name}'`);
+        continue;
+      }
+      const existing = getFilterableFields(model.modelOptions);
+      const sorted = (list: string[] | null) => list && [...list].sort();
+      if (!isEqual(sorted(filterable), sorted(existing))) unchangedLists.push(name);
+    }
     for (const schema of schemas) {
       const model = models.find(m => m.name === schema.name);
       if (model && model.ownerModule !== 'database') {
@@ -130,6 +195,9 @@ export class SchemaAdmin {
         existingModelOptions: (model ?? schema).modelOptions,
         importedSchema: imported,
       });
+      const fields = withExtensions(schema.fields, model?.extensions);
+      this.dropStaleFilterableFields(schema.name, fields, modelOptions);
+      if (model) await this.assertRelatedSchemasExist({ name: schema.name, fields });
       await this.schemaController.createSchema(
         new ConduitSchema(
           schema.name,
@@ -154,6 +222,23 @@ export class SchemaAdmin {
         'database',
         ext.extension.fields,
       );
+    }
+    const warnings: string[] = [];
+    if (unchangedLists.length > 0) {
+      const names = unchangedLists.map(name => `'${name}'`).join(', ');
+      warnings.push(
+        `The import has other filterable fields for ${names}. The options of existing schemas are not changed, so set them with PATCH /database/schemas/:id.`,
+      );
+    }
+    if (unusable.length > 0) {
+      warnings.push(
+        `The filterable fields leave out ${unusable.join(', ')}, which do not exist or cannot be used. Extensions of CMS schemas are not exported: add them again, then set the filterable fields with PATCH /database/schemas/:id.`,
+      );
+    }
+    if (warnings.length > 0) {
+      const warning = warnings.join(' ');
+      ConduitGrpcSdk.Logger.warn(warning);
+      return `Schemas imported successfully. Warning: ${warning}`;
     }
     return 'Schemas imported successfully';
   }
@@ -271,6 +356,8 @@ export class SchemaAdmin {
       throw new ModuleError(errors.SCHEMA_AUTHORIZATION_UNAVAILABLE);
     }
     validateSchemaInput(name, fields, modelOptions);
+    const filterable = getFilterableFields(modelOptions);
+    if (filterable) assertFilterableFields({ fields, modelOptions }, filterable);
     await this.schemaController.createSchema(
       new ConduitSchema(name, fields, modelOptions),
     );
@@ -302,13 +389,20 @@ export class SchemaAdmin {
       });
     }
     const requestedSchema = await this.checkRequestedSchema(id);
+    assertNotExtended(requestedSchema.name, fields, requestedSchema.extensions);
     requestedSchema.fields = fields;
-    const modelOptions = await this.applySchemaOptionsUpdate(call, requestedSchema);
+    const { modelOptions, beforeStore } = this.applySchemaOptionsUpdate(
+      call,
+      requestedSchema,
+    );
     validateSchemaInput(requestedSchema.name, requestedSchema.fields, modelOptions);
+    await this.assertRelatedSchemasExist(requestedSchema);
 
     return this.schemaController.createSchema(
       new ConduitSchema(requestedSchema.name, requestedSchema.fields, modelOptions),
       'update',
+      false,
+      beforeStore,
     );
   }
 
@@ -327,27 +421,61 @@ export class SchemaAdmin {
       });
     }
     const requestedSchema = await this.checkRequestedSchema(call.request.params.id);
-    const modelOptions = await this.applySchemaOptionsUpdate(call, requestedSchema);
+    const { modelOptions, beforeStore } = this.applySchemaOptionsUpdate(
+      call,
+      requestedSchema,
+    );
     validateSchemaInput(requestedSchema.name, undefined, modelOptions);
+    await this.assertRelatedSchemasExist(requestedSchema);
 
     return this.schemaController.createSchema(
       new ConduitSchema(requestedSchema.name, requestedSchema.fields, modelOptions),
       'update',
+      false,
+      beforeStore,
     );
   }
 
-  private async applySchemaOptionsUpdate(
+  /**
+   * A change that waits for a related schema would be applied whenever that is created,
+   * long after the request failed, and so would the changes queued behind it. They can
+   * delete the documents of the schema.
+   */
+  private async assertRelatedSchemasExist(schema: {
+    name: string;
+    fields: ConduitModel;
+    extensions?: DeclaredSchemaExtension[];
+  }) {
+    const missing = await this.database.missingRelatedSchemas(
+      schema.name,
+      withExtensions(schema.fields, schema.extensions),
+    );
+    if (missing.length === 0) return;
+    const names = missing.map(name => `'${name}'`).join(', ');
+    throw new ModuleError({
+      ...errors.SCHEMA_FIELDS_INVALID,
+      message: `Schema '${schema.name}' has a relation to ${names}, which does not exist`,
+    });
+  }
+
+  /**
+   * The new options of a schema. Enabling authorization deletes all its documents, which
+   * `beforeStore` does once nothing can refuse the change any more.
+   */
+  private applySchemaOptionsUpdate(
     call: ParsedRouterRequest,
     requestedSchema: ConduitDatabaseSchema,
   ) {
     const conduitOptions = call.request.params.conduitOptions;
-    if (
-      !requestedSchema.modelOptions.conduit?.authorization?.enabled &&
-      conduitOptions?.authorization?.enabled
-    ) {
-      // wipe all data when enabling authz
-      await this.database.getSchemaModel(requestedSchema.name).model.deleteMany({});
+    const sentFilterable = conduitOptions?.cms?.crudOperations?.read?.filterableFields;
+    const fields = withExtensions(requestedSchema.fields, requestedSchema.extensions);
+    if (!isNil(sentFilterable)) {
+      const { modelOptions } = requestedSchema;
+      assertFilterableFields({ fields, modelOptions }, sentFilterable);
     }
+    const enablesAuthorization =
+      !requestedSchema.modelOptions.conduit?.authorization?.enabled &&
+      !!conduitOptions?.authorization?.enabled;
     const modelOptions = SchemaConverter.getModelOptions({
       cmsSchema: true,
       cms: conduitOptions?.cms,
@@ -363,7 +491,31 @@ export class SchemaAdmin {
     ) {
       throw new ModuleError(errors.SCHEMA_AUTHORIZATION_UNAVAILABLE);
     }
-    return modelOptions;
+    this.dropStaleFilterableFields(requestedSchema.name, fields, modelOptions);
+    if (!enablesAuthorization) return { modelOptions };
+    // the model as it is now, which knows the columns that the table has
+    const { model } = this.database.getSchemaModel(requestedSchema.name);
+    return { modelOptions, beforeStore: () => model.deleteMany({}) };
+  }
+
+  /**
+   * Removes the filterable fields that a change of the fields left without use. The list
+   * stays on when it gets empty, so that their filters are refused and not ignored.
+   */
+  private dropStaleFilterableFields(
+    schemaName: string,
+    fields: ConduitModel,
+    modelOptions: ConduitSchemaOptions,
+  ) {
+    const filterable = getFilterableFields(modelOptions);
+    if (!filterable) return;
+    const { kept, problems } = keepFilterableFields({ fields, modelOptions }, filterable);
+    for (const [field, problem] of problems) {
+      ConduitGrpcSdk.Logger.warn(
+        `Clients cannot filter '${schemaName}' by '${field}': it ${problem}`,
+      );
+    }
+    modelOptions.conduit!.cms.crudOperations.read.filterableFields = kept;
   }
 
   async deleteSchema(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -490,8 +642,11 @@ export class SchemaAdmin {
     if (!requestedSchema) {
       throw new ModuleError(errors.SCHEMA_NOT_FOUND);
     }
+    const { name } = requestedSchema;
+    const { fields } = call.request.params;
+    await this.assertRelatedSchemasExist({ name, fields });
     await this.database
-      .setSchemaExtension(requestedSchema.name, 'database', call.request.params.fields)
+      .setSchemaExtension(name, 'database', fields)
       .catch(ModuleError.rethrow(errors.SCHEMA_OPERATION_FAILED));
     return this.database.getSchema(requestedSchema.name);
   }
