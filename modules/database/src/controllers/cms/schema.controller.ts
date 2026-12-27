@@ -75,6 +75,7 @@ export class SchemaController {
     schema: ConduitSchema,
     operation: 'create' | 'update' = 'create',
     imported: boolean = false,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<ConduitSchema> {
     if (this.database.schemaInSystemSchemas(schema.name)) {
       throw new GrpcError(
@@ -84,45 +85,20 @@ export class SchemaController {
     }
     schema.ownerModule = 'database';
     const createdSchema = await this.database
-      .createSchemaFromAdapter(schema, imported)
+      .createSchemaFromAdapter(
+        schema,
+        imported,
+        operation === 'update',
+        false,
+        beforeStore,
+      )
       .catch(err => {
         ConduitGrpcSdk.Logger.error(`Failed to ${operation} custom schema`);
         ConduitGrpcSdk.Logger.error(err);
         throw err;
       });
     if (schema.modelOptions.conduit?.authorization?.enabled) {
-      if (this.grpcSdk.isAvailable('authorization')) {
-        this.grpcSdk.authorization?.defineResource({
-          name: schema.name,
-          relations: [
-            { name: 'owner', resourceType: ['User', '*'] },
-            { name: 'reader', resourceType: ['User', '*'] },
-            { name: 'editor', resourceType: ['User', '*'] },
-          ],
-          permissions: [
-            {
-              name: 'read',
-              roles: [
-                'reader',
-                'reader->read',
-                'editor',
-                'editor->read',
-                'owner',
-                'owner->read',
-              ],
-            },
-            { name: 'edit', roles: ['editor', 'editor->edit', 'owner', 'owner->edit'] },
-            {
-              name: 'delete',
-              roles: ['editor', 'editor->delete', 'owner', 'owner->delete'],
-            },
-          ],
-        });
-      } else {
-        ConduitGrpcSdk.Logger.error(
-          'Authorization service is not available, skipping resource definition',
-        );
-      }
+      this.database.defineAuthorizationResource(schema.name);
     }
     if (operation === 'create') {
       this.grpcSdk.bus?.publish(

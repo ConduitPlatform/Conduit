@@ -4,6 +4,7 @@ import {
   ModelStatic,
   Order,
   OrderItem,
+  QueryTypes,
   Sequelize,
   Transaction,
 } from 'sequelize';
@@ -132,11 +133,6 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       transaction?: Transaction;
     },
   ): Promise<Indexable> {
-    const { t, parsedQuery, transactionProvided } = await getTransactionAndParsedQuery(
-      options?.transaction,
-      query,
-      this.sequelize,
-    );
     const parsedId = await this.getAuthorizedQuery(
       'edit',
       { _id: id },
@@ -149,6 +145,12 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       }
       return r._id;
     });
+    const { t, parsedQuery, transactionProvided } = await getTransactionAndParsedQuery(
+      options?.transaction,
+      query,
+      this.sequelize,
+    );
+    // Every path ends in one commit (or one rollback) when this function owns t.
     try {
       const parentDoc = await this.model.findByPk(parsedId, {
         nest: true,
@@ -169,15 +171,6 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         }
         delete parsedQuery['$inc'];
       }
-      if (Object.keys(parsedQuery).length === 0) {
-        return this.model
-          .findByPk(parsedId, {
-            nest: true,
-            include: constructRelationInclusion(this, options?.populate),
-          })
-          .then(doc => (doc ? doc.toJSON() : doc));
-      }
-
       if (parsedQuery.hasOwnProperty('$push')) {
         const push = parsedQuery['$push'];
         for (const key in push) {
@@ -185,68 +178,49 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
             if (!Array.isArray(this.extractedRelations[key])) {
               throw new Error(`Cannot push in non-array field: ${key}`);
             }
-            let modelName = key.charAt(0).toUpperCase() + key.slice(1);
-            if (push[key]['$each']) {
-              if (!modelName.endsWith('s')) {
-                modelName = modelName + 's';
-              }
-              parentDoc[`add${modelName}`](push[key]['$each'], parentDoc._id);
-            } else {
-              const actualRel = key.charAt(0).toUpperCase() + key.slice(1);
-              parentDoc[`add${actualRel}Id`](push[key], parentDoc._id);
-            }
+            const association = this.model.associations[key] as any;
+            await parentDoc[association.accessors.add](push[key]['$each'] ?? push[key], {
+              transaction: t,
+            });
             continue;
           }
           if (push[key]['$each']) {
-            parentDoc[key] = [...parentDoc[key], ...push[key]['$each']];
+            parentDoc[key] = [...(parentDoc[key] ?? []), ...push[key]['$each']];
           } else {
-            parentDoc[key] = [...parentDoc[key], push[key]];
+            parentDoc[key] = [...(parentDoc[key] ?? []), push[key]];
           }
         }
-        await parentDoc.save();
+        await parentDoc.save({ transaction: t });
         delete parsedQuery['$push'];
       }
 
-      if (Object.keys(parsedQuery).length === 0) {
-        return this.model
-          .findByPk(parsedId, {
-            nest: true,
-          })
-          .then(doc => (doc ? doc.toJSON() : doc));
+      if (Object.keys(parsedQuery).length > 0) {
+        // process the update query after special conditions have been handled.
+        processCreateQuery(parsedQuery, this.objectPaths);
+        incrementDbQueries();
+        const relationObjects = extractRelationsModification(this, parsedQuery);
+        await this.model.update(
+          { ...parsedQuery },
+          { where: { _id: parsedId }, transaction: t },
+        );
+        incrementDbQueries();
+        const doc = await this.model.findByPk(parsedId, { nest: true, transaction: t });
+        await createWithPopulation(this, doc, relationObjects, t);
       }
-      // process the update query after special conditions have been handled.
-      processCreateQuery(parsedQuery, this.objectPaths);
-      incrementDbQueries();
-      const relationObjects = extractRelationsModification(this, parsedQuery);
-      await this.model.update(
-        { ...parsedQuery },
-        { where: { _id: parsedId }, transaction: t },
-      );
-      incrementDbQueries();
 
-      const data = await this.model
-        .findByPk(parsedId, {
-          nest: true,
-          transaction: t,
-        })
-        .then(doc => createWithPopulation(this, doc, relationObjects, t!))
-        .then(() => {
-          if (!transactionProvided) {
-            return t!.commit();
-          }
-          return;
-        })
-        .then(() => {
-          return this.model.findByPk(parsedId, {
-            nest: true,
-            include: constructRelationInclusion(this, options?.populate),
-          });
-        })
-        .then(doc => (doc ? doc.toJSON() : doc));
-      return data;
+      if (!transactionProvided) await t.commit();
+      const data = await this.model.findByPk(parsedId, {
+        nest: true,
+        include: constructRelationInclusion(this, options?.populate),
+        transaction: transactionProvided ? t : undefined,
+      });
+      if (!data) return data;
+      const document = data.toJSON();
+      unwrap(document, this.objectPaths, this.extractedRelations);
+      return document;
     } catch (e) {
-      if (!transactionProvided) {
-        await t!.rollback();
+      if (!transactionProvided && !(t as any).finished) {
+        await t.rollback();
       }
       throw e;
     }
@@ -275,18 +249,18 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         transaction: t,
       })
       .then(doc => createWithPopulation(this, doc, relationObjects, t))
-      .then(doc => {
+      .then(async doc => {
         if (!transactionProvided) {
-          t!.commit();
+          await t!.commit();
         }
         return doc;
       })
       .then(doc =>
         doc ? parseCreateRelations(doc.toJSON(), this.extractedRelations) : doc,
       )
-      .catch(err => {
-        if (!transactionProvided) {
-          t!.rollback();
+      .catch(async err => {
+        if (!transactionProvided && !(t as any).finished) {
+          await t!.rollback();
         }
         throw err;
       });
@@ -305,11 +279,11 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
   ) {
     await this.createPermissionCheck(options?.userId, options?.scope);
     const parsedQuery: ParsedQuery[] = this.parseStringToQuery(query) as ParsedQuery[];
-    const t = await this.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE });
     for (let i = 0; i < parsedQuery.length; i++) {
       processCreateQuery(parsedQuery[i], this.objectPaths);
       extractRelationsModification(this, parsedQuery[i]);
     }
+    const t = await this.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE });
     const docs = await this.model
       // Postgres: ON CONFLICT DO NOTHING; SQLite: INSERT OR IGNORE (unique conflicts
       // only). MySQL/MariaDB: INSERT IGNORE, which also drops rows failing for other
@@ -319,8 +293,8 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         transaction: t,
         ignoreDuplicates: options?.ignoreDuplicates,
       })
-      .then(docs => {
-        t.commit();
+      .then(async docs => {
+        await t.commit();
         return docs;
       })
       .then(docs => {
@@ -332,8 +306,8 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         }
         return parsedDocs;
       })
-      .catch(err => {
-        t.rollback();
+      .catch(async err => {
+        if (!(t as any).finished) await t.rollback();
         throw err;
       });
     await this.addPermissionToData(docs, options);
@@ -475,20 +449,17 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       scope?: string;
     },
   ) {
-    const { filter, parsingResult } = parseQueryFilter(
-      this,
-      this.parseStringToQuery(query),
-    );
-    const parsedFilter = await this.getAuthorizedQuery(
+    const authorized = await this.getAuthorizedQuery(
       'delete',
-      filter,
+      this.parseStringToQuery(query),
       true,
       options?.userId,
       options?.scope,
     );
-    if (isNil(parsedFilter)) {
+    if (isNil(authorized)) {
       return { deletedCount: 0 };
     }
+    const { filter: parsedFilter, parsingResult } = parseQueryFilter(this, authorized);
     return this.model
       .findAll({
         where: parsedFilter,
@@ -509,20 +480,17 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       scope?: string;
     },
   ) {
-    const { filter, parsingResult } = parseQueryFilter(
-      this,
-      this.parseStringToQuery(query),
-    );
-    const parsedFilter = await this.getAuthorizedQuery(
+    const authorized = await this.getAuthorizedQuery(
       'delete',
-      filter,
+      this.parseStringToQuery(query),
       false,
       options?.userId,
       options?.scope,
     );
-    if (isNil(parsedFilter)) {
+    if (isNil(authorized)) {
       return { deletedCount: 0 };
     }
+    const { filter: parsedFilter, parsingResult } = parseQueryFilter(this, authorized);
     return this.model
       .findOne({
         where: parsedFilter!,
@@ -634,12 +602,14 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         .sequelize!.query(`PRAGMA table_info(${this.originalSchema.collectionName});`)
         .then(r => r[0].map((obj: any) => obj.name));
     } else {
-      result = await this.model
-        .sequelize!.query(
-          `SELECT column_name FROM information_schema.columns
-                WHERE table_name = '${this.originalSchema.collectionName}';`,
-        )
-        .then(r => r[0].map((obj: any) => obj.column_name));
+      // MySQL 8 returns the columns of information_schema in upper case, hence the alias
+      const database = dialect === 'postgres' ? '' : 'AND table_schema = DATABASE()';
+      const found = await this.sequelize.query<{ column_name: string }>(
+        `SELECT column_name AS column_name FROM information_schema.columns
+              WHERE table_name = '${this.originalSchema.collectionName}' ${database};`,
+        { type: QueryTypes.SELECT },
+      );
+      result = found.map(column => column.column_name);
     }
     return columns.every(column => result.includes(column));
   }

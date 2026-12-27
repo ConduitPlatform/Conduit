@@ -276,13 +276,9 @@ export class SchemaAdmin {
     const { id, fields } = call.request.params;
     const requestedSchema = await this.checkRequestedSchema(id);
     requestedSchema.fields = fields ?? requestedSchema.fields;
-    if (
+    const enablesAuthorization =
       !requestedSchema.modelOptions.conduit.authorization?.enabled &&
-      call.request.params.conduitOptions?.authorization?.enabled
-    ) {
-      // wipe all data when enabling authz
-      await this.database.getSchemaModel(requestedSchema.name).model.deleteMany({});
-    }
+      call.request.params.conduitOptions?.authorization?.enabled;
     const modelOptions = SchemaConverter.getModelOptions({
       cmsSchema: true,
       cms: call.request.params.conduitOptions?.cms,
@@ -305,6 +301,8 @@ export class SchemaAdmin {
       throw new GrpcError(status.INTERNAL, (err as Error).message);
     }
 
+    // the model as it is now, which knows the columns that the table has
+    const { model } = this.database.getSchemaModel(requestedSchema.name);
     return this.schemaController.createSchema(
       new ConduitSchema(
         requestedSchema.name,
@@ -312,6 +310,9 @@ export class SchemaAdmin {
         requestedSchema.modelOptions,
       ),
       'update',
+      false,
+      // wipe all data when enabling authz, once nothing can refuse the change any more
+      enablesAuthorization ? () => model.deleteMany({}) : undefined,
     );
   }
 

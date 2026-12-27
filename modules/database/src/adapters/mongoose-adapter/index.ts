@@ -30,6 +30,7 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
   connected: boolean = false;
   mongoose: Mongoose;
   connectionString: string;
+  private readonly viewCreations = new Map<string, Promise<void>>();
   options: ConnectOptions = {
     minPoolSize: 5,
     connectTimeoutMS: this.maxConnTimeoutMs,
@@ -69,6 +70,27 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
   }
 
   async createView(
+    modelName: string,
+    viewName: string,
+    joinedSchemas: string[],
+    query: any,
+  ): Promise<void> {
+    // a list and its count ask for the view of a user at the same time
+    const earlier = this.viewCreations.get(viewName) ?? Promise.resolve();
+    const creation = earlier
+      .catch(() => {})
+      .then(() => this.createViewOnce(modelName, viewName, joinedSchemas, query));
+    this.viewCreations.set(viewName, creation);
+    try {
+      await creation;
+    } finally {
+      if (this.viewCreations.get(viewName) === creation) {
+        this.viewCreations.delete(viewName);
+      }
+    }
+  }
+
+  private async createViewOnce(
     modelName: string,
     viewName: string,
     joinedSchemas: string[],
@@ -457,6 +479,7 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     schema: ConduitDatabaseSchema,
     saveToDb: boolean = true,
     isInstanceSync: boolean = false,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<MongooseSchema> {
     let compiledSchema = JSON.parse(JSON.stringify(schema));
     validateFieldConstraints(compiledSchema, 'mongodb');
@@ -488,6 +511,7 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
       schema,
       this,
     );
+    await beforeStore?.();
     if (saveToDb) {
       await this.compareAndStoreMigratedSchema(schema);
       await this.saveSchemaToDatabase(schema);

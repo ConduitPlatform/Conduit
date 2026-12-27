@@ -4,7 +4,6 @@ import { SequelizeSchema } from './sequelize-adapter/SequelizeSchema.js';
 import { DatabaseAdapter } from './DatabaseAdapter.js';
 import { isEmpty, isNil } from 'lodash-es';
 import { createHash } from 'crypto';
-import { Op } from 'sequelize';
 
 export type SingleDocQuery = string | Indexable;
 export type MultiDocQuery = string | Indexable[];
@@ -162,11 +161,7 @@ export abstract class SchemaAdapter<T> {
       if (isEmpty(docs)) {
         return null;
       }
-      if (this.adapter.getDatabaseType() === 'MongoDB') {
-        return { _id: { $in: docs.map((doc: any) => doc._id) } };
-      } else {
-        return { _id: { [Op.in]: docs.map((doc: any) => doc._id) } };
-      }
+      return { _id: { $in: docs.map((doc: any) => doc._id) } };
     } else {
       const doc = await view.findOne(query, {
         userId: undefined,

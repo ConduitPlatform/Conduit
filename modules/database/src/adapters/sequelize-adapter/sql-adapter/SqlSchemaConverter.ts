@@ -5,7 +5,7 @@ import {
   UntypedArray,
 } from '@conduitplatform/grpc-sdk';
 import { DataTypes } from 'sequelize';
-import { cloneDeep, isArray, isObject } from 'lodash-es';
+import { cloneDeep, isArray, isNil, isObject } from 'lodash-es';
 import {
   checkDefaultValue,
   convertModelOptionsIndexes,
@@ -133,11 +133,14 @@ function extractArrayType(arrayField: UntypedArray, field: string) {
       type: DataTypes.STRING,
       get(): any {
         // @ts-ignore
-        return this.getDataValue(field).split(';');
+        const list: string | null | undefined = this.getDataValue(field);
+        // undefined while an update leaves the list out
+        if (isNil(list)) return list;
+        return list === '' ? [] : list.split(';');
       },
       set(val: any): any {
         // @ts-ignore
-        this.setDataValue(field, val.join(';'));
+        this.setDataValue(field, isNil(val) ? val : val.join(';'));
       },
     };
   }
