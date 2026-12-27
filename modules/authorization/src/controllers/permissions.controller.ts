@@ -3,6 +3,7 @@ import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import {
   assertDistinctResources,
+  assertUnambiguous,
   checkPermissionTuple,
   computePermissionTuple,
   escapeRegex,
@@ -10,6 +11,8 @@ import {
   getSQLAccessListQuery,
   hasResourceIdentifier,
   PERMISSION_ACTION_PATTERN,
+  relationColumns,
+  splitResource,
 } from '../utils/index.js';
 import { IndexController } from './index.controller.js';
 import { RuleCache, type SubjectPermissionInventoryEntry } from './cache.controller.js';
@@ -58,14 +61,12 @@ export class PermissionsController {
     checkPermissionTuple(subject, action, resource);
     assertDistinctResources(subject, resource);
     const computedTuple = computePermissionTuple(subject, action, resource);
+    assertUnambiguous(computedTuple);
     await Permission.getInstance().create({
       subject,
-      subjectId: subject.split(':')[1],
-      subjectType: subject.split(':')[0],
       permission: action,
       resource,
-      resourceId: resource.split(':')[1],
-      resourceType: resource.split(':')[0],
+      ...relationColumns(subject, resource),
       computedTuple,
     });
     await RuleCache.invalidateSubject(this.grpcSdk, subject);
@@ -243,7 +244,7 @@ export class PermissionsController {
       resourceType: objectType,
     });
     const directIds = [
-      ...new Set(permission.map(perm => perm.resource.split(':')[1]).filter(Boolean)),
+      ...new Set(permission.map(perm => splitResource(perm.resource)[1]).filter(Boolean)),
     ];
     const indexIds = await this.indexController.findGeneralIndexAllResourceIds(
       subject,
