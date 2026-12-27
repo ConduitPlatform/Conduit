@@ -35,6 +35,9 @@ import {
   ModuleListResponse_ModuleResponse,
 } from './protoUtils/index.js';
 
+/** How often a module that core lists as serving, but that does not serve yet, is asked. */
+const MODULE_CHECK_INTERVAL_MS = 1000;
+
 type UrlRemap = { [url: string]: string };
 
 class ConduitGrpcSdk {
@@ -347,10 +350,12 @@ class ConduitGrpcSdk {
     wait: boolean = true,
   ) {
     const waitPromise = wait ? this.waitForExistence(moduleName) : Promise.resolve();
+    let serving = false;
     waitPromise
-      .then(() => this._modules[moduleName]?.healthClient?.check({}))
+      .then(() => this.isServing(moduleName))
       .then(res => {
-        callback(res?.status === HealthCheckResponse_ServingStatus.SERVING);
+        serving = res;
+        callback(serving);
       })
       .catch(() => {
         callback(false);
@@ -358,7 +363,41 @@ class ConduitGrpcSdk {
       .then(() => {
         const emitter = this.config.getModuleWatcher();
         emitter.on(`module-connection-update:${moduleName}`, callback);
+        if (!serving) this.checkUntilServing(moduleName, callback);
       });
+  }
+
+  private async isServing(moduleName: string) {
+    const res = await this._modules[moduleName]?.healthClient?.check({});
+    return res?.status === HealthCheckResponse_ServingStatus.SERVING;
+  }
+
+  /**
+   * Core can list a module as serving while it is still starting, such as one that was just
+   * replaced. Then no update follows once it does serve, so it is asked until then. If the
+   * connection is closed, an update follows when it is opened again.
+   */
+  private checkUntilServing(moduleName: string, callback: (serving: boolean) => void) {
+    const emitter = this.config.getModuleWatcher();
+    const event = `module-connection-update:${moduleName}`;
+    const check = async () => {
+      const serving = await this.isServing(moduleName).catch(() => false);
+      // It was reported meanwhile, or `unmonitorModule` was called.
+      if (!emitter.listeners(event).includes(onUpdate)) return clearInterval(timer);
+      const isAvailable = this.isAvailable(moduleName);
+      if (!serving && isAvailable) return;
+      stop();
+      if (isAvailable) callback(true);
+    };
+    const timer = setInterval(check, MODULE_CHECK_INTERVAL_MS);
+    const stop = () => {
+      clearInterval(timer);
+      emitter.removeListener(event, onUpdate);
+    };
+    const onUpdate = (serving: boolean) => {
+      if (serving) stop();
+    };
+    emitter.on(event, onUpdate);
   }
 
   unmonitorModule(moduleName: string) {
@@ -521,12 +560,25 @@ class ConduitGrpcSdk {
     });
   }
 
-  onceModuleUp(moduleName: string, callback: () => void) {
-    if (this.isAvailable(moduleName)) callback();
-    const emitter = this.config.getModuleWatcher();
-    emitter.once(`module-connection-update:${moduleName}`, (serving: boolean) =>
-      serving ? callback() : null,
-    );
+  /**
+   * Runs the callback once the module is up. Core can report a module before its address
+   * resolves everywhere, so the first call to it can fail: with `retry` a callback that
+   * fails runs again, after longer and longer delays, until it succeeds.
+   */
+  onceModuleUp(
+    moduleName: string,
+    callback: () => void | Promise<void>,
+    options?: { retry?: boolean },
+  ) {
+    const run = async (delay: number) => {
+      try {
+        await callback();
+      } catch (err) {
+        ConduitGrpcSdk.Logger.error(err as Error);
+        if (options?.retry) setTimeout(run, delay, Math.min(delay * 2, 30_000));
+      }
+    };
+    this.waitForExistence(moduleName).then(() => run(1_000));
   }
 
   onceModuleDown(moduleName: string, callback: () => void) {

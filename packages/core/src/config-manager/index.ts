@@ -245,7 +245,8 @@ export default class ConfigManager implements IConfigManager {
       return existingConfig;
     }
     const meta = await this._configStorage.getConfigVersionMeta(moduleName);
-    const dbDoc = await models.Config.getInstance()
+    // `registerAppConfig` may not have run yet.
+    const dbDoc = await models.Config.getInstance(this.grpcSdk.database!)
       .findOne({ name: moduleName })
       .catch(() => null);
     if (dbDoc?.config == null) {
