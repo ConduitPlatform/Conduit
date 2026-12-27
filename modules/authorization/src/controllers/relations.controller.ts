@@ -5,6 +5,8 @@ import { IndexController } from './index.controller.js';
 import { QueueController } from './queue.controller.js';
 import { RuleCache } from './cache.controller.js';
 
+export const NO_RELATIONS_FOUND = 'No relations found';
+
 export class RelationsController {
   private static _instance: RelationsController;
 
@@ -132,50 +134,68 @@ export class RelationsController {
     return relationDocs;
   }
 
+  /**
+   * Deletes every copy of the relations: SQL databases can hold more than one, and a copy
+   * that stays would have the indexes written again. MySQL and MariaDB also find relations
+   * whose ids differ in case; those stay.
+   */
+  private async deleteStored(relations: Relationship[]) {
+    for (let i = 0; i < relations.length; i += 1000) {
+      const tuples = new Set(relations.slice(i, i + 1000).map(r => r.computedTuple));
+      const copies = await Relationship.getInstance().findMany(
+        { computedTuple: { $in: [...tuples] } },
+        '_id computedTuple',
+      );
+      await Relationship.getInstance().deleteMany({
+        _id: { $in: copies.filter(r => tuples.has(r.computedTuple)).map(r => r._id) },
+      });
+    }
+  }
+
+  private async revoke(relations: Relationship[]) {
+    try {
+      await this.deleteStored(relations);
+      for (const { subject, relation, resource } of relations) {
+        await IndexController.getInstance().removeRelation(subject, relation, resource);
+      }
+      for (const subject of new Set(relations.map(r => r.subject))) {
+        await RuleCache.invalidateSubject(this.grpcSdk, subject);
+      }
+    } catch (e) {
+      // The relations can be gone already, so calling this again would not help.
+      await QueueController.getInstance()
+        .addRemovalJobs(
+          relations.map(({ subject, relation, resource: object }) => {
+            return { subject, relation, object };
+          }),
+        )
+        .catch(error => ConduitGrpcSdk.Logger.error(`Not repeated: ${error}`));
+      throw e;
+    }
+  }
+
   async deleteRelation(subject: string, relation: string, object: string) {
     checkRelation(subject, relation, object);
     const relationResource = await Relationship.getInstance().findOne({
       computedTuple: computeRelationTuple(subject, relation, object),
     });
     if (!relationResource) throw new Error('Relation does not exist');
-    await Relationship.getInstance().deleteOne({
-      computedTuple: computeRelationTuple(subject, relation, object),
-    });
-
-    await IndexController.getInstance().removeRelation(subject, relation, object);
-    await RuleCache.invalidateSubject(this.grpcSdk, subject);
-
+    await this.revoke([relationResource]);
     return;
   }
 
   async deleteAllRelations(query: { subject?: string; resource?: string }) {
     const relationResources = await Relationship.getInstance().findMany(query);
-    if (relationResources.length === 0) throw new Error('No relations found');
-    await Relationship.getInstance().deleteMany(query);
-    for (const relationResource of relationResources) {
-      await IndexController.getInstance().removeRelation(
-        relationResource.subject,
-        relationResource.relation,
-        relationResource.resource,
-      );
-    }
-    const subjects = [...new Set(relationResources.map(r => r.subject))];
-    for (const s of subjects) {
-      await RuleCache.invalidateSubject(this.grpcSdk, s);
-    }
+    if (relationResources.length === 0) throw new Error(NO_RELATIONS_FOUND);
+    // Not by the query: a relation created since would go without its indexes.
+    await this.revoke(relationResources);
     return;
   }
 
   async deleteRelationById(id: string) {
     const relationResource = await Relationship.getInstance().findOne({ _id: id });
     if (!relationResource) throw new Error('Relation does not exist');
-    await Relationship.getInstance().deleteOne({ _id: id });
-    await IndexController.getInstance().removeRelation(
-      relationResource.subject,
-      relationResource.relation,
-      relationResource.resource,
-    );
-    await RuleCache.invalidateSubject(this.grpcSdk, relationResource.subject);
+    await this.revoke([relationResource]);
     return;
   }
 

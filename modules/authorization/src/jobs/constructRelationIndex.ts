@@ -1,6 +1,11 @@
 import { SandboxedJob } from 'bullmq';
 import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
-import { ActorIndex, ObjectIndex, ResourceDefinition } from '../models/index.js';
+import {
+  ActorIndex,
+  ObjectIndex,
+  Relationship,
+  ResourceDefinition,
+} from '../models/index.js';
 import { IndexController, QueueController } from '../controllers/index.js';
 import { RuleCache } from '../controllers/cache.controller.js';
 
@@ -20,14 +25,17 @@ export default async (job: SandboxedJob<ConstructRelationIndexWorkerData>) => {
     await grpcSdk.waitForExistence('database');
     ObjectIndex.getInstance(grpcSdk.database!);
     ActorIndex.getInstance(grpcSdk.database!);
+    Relationship.getInstance(grpcSdk.database!);
     ResourceDefinition.getInstance(grpcSdk.database!);
     IndexController.getInstance(grpcSdk);
     QueueController.getInstance(grpcSdk);
   }
+  if (job.attemptsStarted > 1) await QueueController.getInstance().addLaterCheck();
   await IndexController.getInstance().constructRelationIndex(
     relation.subject,
     relation.relation,
     relation.object,
+    !!job.opts.priority,
   );
   await RuleCache.invalidateSubject(grpcSdk!, relation.subject);
 };

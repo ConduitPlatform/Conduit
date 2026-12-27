@@ -30,6 +30,7 @@ import {
 } from './protoTypes/authorization.js';
 import {
   IndexController,
+  NO_RELATIONS_FOUND,
   PermissionsController,
   QueueController,
   RelationsController,
@@ -105,6 +106,12 @@ export default class Authorization extends ManagedModule<Config> {
       this.clientRouter = new AuthorizationRouter(this.grpcServer, this.grpcSdk);
       this.updateHealth(HealthCheckStatus.SERVING);
       this.startObjectIndexKeyBackfill();
+      if (this.queueController.addCheckWorker(d => this.indexController.checkIndex(d))) {
+        // Versions up to 0.16.35, or an instance that stopped, may have left rows behind.
+        this.queueController
+          .addStartCheck()
+          .catch(e => ConduitGrpcSdk.Logger.error(`Index check not started: ${e}`));
+      }
     }
   }
 
@@ -201,10 +208,10 @@ export default class Authorization extends ManagedModule<Config> {
     try {
       await this.relationsController.deleteAllRelations({ subject, resource });
     } catch (e) {
-      ConduitGrpcSdk.Logger.warn((e as Error).message);
-    } finally {
-      callback(null, {});
+      if ((e as Error).message !== NO_RELATIONS_FOUND) throw e;
+      ConduitGrpcSdk.Logger.warn(NO_RELATIONS_FOUND);
     }
+    callback(null, {});
   }
 
   async findRelation(
@@ -326,6 +333,9 @@ export default class Authorization extends ManagedModule<Config> {
   protected async registerSchemas(): Promise<unknown> {
     const databaseType = await this.database.getDatabaseType().then(r => r.result);
     models.addObjectIndexKeyIndex(databaseType);
+    models.addObjectIndexSubjectIndex(databaseType);
+    models.addRelationshipIndexes(databaseType);
+    models.ObjectIndex.fitIndexes(databaseType);
     const schemas = [
       models.ActorIndex,
       models.ObjectIndex,

@@ -66,6 +66,8 @@ const schema: ConduitModel = {
 };
 const schemaOptions: ConduitSchemaOptions = {
   timestamps: true,
+  // index jobs must see what was just written, whatever the MongoDB URI prefers
+  ...{ read: 'primary' },
   indexes: [
     {
       fields: ['subject', 'entity'],

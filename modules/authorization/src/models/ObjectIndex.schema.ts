@@ -88,6 +88,8 @@ const schema: ConduitModel = {
 };
 const schemaOptions: ConduitSchemaOptions = {
   timestamps: true,
+  // index jobs must see what was just written, whatever the MongoDB URI prefers
+  ...{ read: 'primary' },
   indexes: [
     {
       fields: ['subjectType', 'subjectPermission', 'entity'],
@@ -135,6 +137,18 @@ export function addObjectIndexKeyIndex(databaseType: string) {
   );
 }
 
+/**
+ * SQL databases ignore the indexes of single fields, and connection jobs look rows up by
+ * `subject`. Call before registering the schema.
+ */
+export function addObjectIndexSubjectIndex(databaseType: string) {
+  if (databaseType === 'MongoDB') return;
+  schemaOptions.indexes = [
+    ...(schemaOptions.indexes ?? []).filter(index => String(index.fields) !== 'subject'),
+    { fields: ['subject'] },
+  ];
+}
+
 export class ObjectIndex extends ConduitActiveSchema<ObjectIndex> {
   private static _instance: ObjectIndex;
   _id: string;
@@ -154,6 +168,19 @@ export class ObjectIndex extends ConduitActiveSchema<ObjectIndex> {
 
   private constructor(database: DatabaseProvider) {
     super(database, ObjectIndex.name, schema, schemaOptions, collectionName);
+  }
+
+  /**
+   * MySQL and MariaDB limit an index to 3072 bytes, which three utf8mb4 strings take up.
+   * InnoDB ends every index with the primary key, so they lose nothing without `_id`.
+   * Call before registering the schema.
+   */
+  static fitIndexes(databaseType: string) {
+    if (databaseType !== 'mysql' && databaseType !== 'mariadb') return;
+    schemaOptions.indexes = schemaOptions.indexes?.map(index => ({
+      ...index,
+      fields: index.fields.filter(field => field !== '_id'),
+    }));
   }
 
   static getInstance(database?: DatabaseProvider) {

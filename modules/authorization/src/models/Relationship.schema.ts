@@ -1,5 +1,6 @@
 import {
   ConduitModel,
+  ConduitSchemaOptions,
   DatabaseProvider,
   MongoIndexType,
   TYPE,
@@ -70,8 +71,10 @@ const schema: ConduitModel = {
   createdAt: TYPE.Date,
   updatedAt: TYPE.Date,
 };
-const schemaOptions = {
+const schemaOptions: ConduitSchemaOptions = {
   timestamps: true,
+  // index jobs must see what was just written, whatever the MongoDB URI prefers
+  ...{ read: 'primary' },
   conduit: {
     permissions: {
       extendable: false,
@@ -80,8 +83,18 @@ const schemaOptions = {
       canDelete: false,
     },
   },
-} as const;
+};
 const collectionName = undefined;
+
+/**
+ * SQL databases ignore the indexes of single fields, and index jobs look relations up by
+ * these. Not unique, as earlier versions could store a relation twice there. Call before
+ * registering the schema.
+ */
+export function addRelationshipIndexes(databaseType: string) {
+  if (databaseType === 'MongoDB') return;
+  schemaOptions.indexes = [{ fields: ['computedTuple'] }, { fields: ['resource'] }];
+}
 
 export class Relationship extends ConduitActiveSchema<Relationship> {
   private static _instance: Relationship;

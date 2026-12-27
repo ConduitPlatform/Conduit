@@ -1,3 +1,4 @@
+import { IndexController } from '../controllers/index.controller.js';
 import { ObjectIndex, ResourceDefinition } from '../models/index.js';
 import {
   constructObjectIndex,
@@ -5,8 +6,9 @@ import {
   objectIndexRowKey,
   withObjectIndexKey,
 } from '../utils/index.js';
+import { parseRelationTuple } from '../utils/definitions.js';
 import { insertObjectIndexRows } from '../utils/objectIndexWrites.js';
-import { omit } from 'lodash-es';
+import { groupBy, omit } from 'lodash-es';
 
 export type ProcessPossibleConnectionsWorkerData = {
   object: string;
@@ -20,20 +22,18 @@ export type ProcessPossibleConnectionsWorkerData = {
  * Indexes `object` for the entities it gains through `subject#relation`, then pushes
  * them down to rows already inheriting from `object`. Runs inside the sandboxed
  * connection worker; kept free of SDK bootstrapping so it can be tested directly.
+ * `isRepeated` if the job was started before and may have stopped halfway.
  */
 export async function processPossibleConnections(
   data: ProcessPossibleConnectionsWorkerData,
+  isRepeated = false,
 ) {
-  const {
-    object,
-    subject,
-    relation,
-    relatedPermissions,
-    achievedPermissions: providedAchievedPermissions,
-  } = data;
-  const subjectDefinition = (await ResourceDefinition.getInstance().findOne({
+  const { object, subject, relation, relatedPermissions } = data;
+  // Its removal deletes the rows.
+  if (!(await IndexController.getInstance().isStored(subject, relation, object))) return;
+  const subjectDefinition = await ResourceDefinition.getInstance().findOne({
     name: subject.split(':')[0],
-  }))!;
+  });
   const connectionSubjects = Object.keys(relatedPermissions).map(i => `${subject}#${i}`);
   const fetchConnections = () =>
     ObjectIndex.getInstance().findMany({ subject: { $in: connectionSubjects } });
@@ -79,7 +79,7 @@ export async function processPossibleConnections(
     return rows;
   };
   const rowsFromSubjectDefinition: Partial<ObjectIndex>[] = [];
-  if (subjectDefinition.permissions) {
+  if (subjectDefinition?.permissions) {
     const subjectPermissions = Object.keys(subjectDefinition.permissions);
     for (const action in relatedPermissions) {
       if (!subjectPermissions.includes(action)) continue;
@@ -125,7 +125,7 @@ export async function processPossibleConnections(
     connection => !seenConnections.has(markedKey(connection)),
   );
   if (lateConnections.length) {
-    const known = new Set(obj.map(markedKey));
+    const known = new Set(obj.flatMap(row => [markedKey(row), markedKey(unmarked(row))]));
     const lateRows = uniqueRows(rowsFromConnections(lateConnections)).filter(
       row => !known.has(markedKey(row)),
     );
@@ -133,61 +133,118 @@ export async function processPossibleConnections(
     obj.push(...lateRows);
   }
 
-  const achievedPermissions = [
-    ...new Set([...providedAchievedPermissions, ...obj.map(i => i.subjectPermission!)]),
-  ];
-  for (const objectPermission of achievedPermissions) {
-    const inherited = obj.filter(i => i.subjectPermission === objectPermission);
-    if (!inherited.length) continue;
-    // Rows on other objects that inherit from `object` via `objectPermission`: push
-    // the entities `object` just gained down to them, one page at a time.
-    let lastId: string | undefined;
-    for (;;) {
-      const childIndexes = await ObjectIndex.getInstance().findMany(
-        {
-          subject: { $ne: `${object}#${objectPermission}` },
-          entityId: object.split(':')[1],
-          entityType: object.split(':')[0],
-          entityPermission: objectPermission,
-          ...(lastId ? { _id: { $gt: lastId } } : {}),
-        },
-        undefined,
-        undefined,
-        PAGE_SIZE,
-        { _id: 1 },
-      );
-      if (!childIndexes.length) break;
-      lastId = childIndexes[childIndexes.length - 1]._id;
-      const childObj: Partial<ObjectIndex>[] = [];
-      for (const childIndex of childIndexes) {
-        const copy = omit(childIndex, ['_id', 'createdAt', 'updatedAt', '__v']);
-        for (const childObject of inherited) {
-          // Only skip self-references (an entity on `object` or on the child that is
-          // that resource itself, possible with cyclic relations). Same-type nesting,
-          // e.g. Folder in Folder, must still propagate.
-          if (isSameResource(childObject, object)) continue;
-          if (isSameResource(childObject, `${copy.subjectType}:${copy.subjectId}`)) {
-            continue;
+  await passOn(obj, isRepeated);
+}
+
+/**
+ * Pushes the entities that resources just `gained` down to rows inheriting from them, and
+ * from there to the rows below. Usually the first step finds all of them. But a job that
+ * runs at the same time may have read a resource in between before it gained the entities,
+ * and have written the row that leads further down after it was looked for here. `handled`
+ * are the keys of the rows that this job has made sure of.
+ */
+async function passOn(
+  gained: Partial<ObjectIndex>[],
+  isRepeated: boolean,
+  handled?: Set<string>,
+) {
+  const done = handled ?? new Set<string>();
+  // Relations in a circle would make ever longer paths, normally to access that is stored
+  // already. (Not if a resource gives another permission each time a path comes by.) They
+  // are left out before anything is built, as most combinations can be such paths.
+  const passable = handled ? gained.filter(row => !isCircular(row)) : gained;
+  for (const rows of Object.values(groupBy(passable, typeAndPermissionOf))) {
+    const { subjectType: type, subjectPermission: permission } = rows[0];
+    const gainedBy = groupBy(rows, 'subjectId');
+    const ids = Object.keys(gainedBy);
+    for (let i = 0; i < ids.length; i += PAGE_SIZE) {
+      const pages = rowsBelow(type!, permission!, ids.slice(i, i + PAGE_SIZE));
+      for await (const childIndexes of pages) {
+        const childObj: Partial<ObjectIndex>[] = [];
+        for (const childIndex of childIndexes) {
+          const object = `${type}:${childIndex.entityId}`;
+          if (childIndex.subject === `${object}#${permission}`) continue;
+          if (handled && isCircular(childIndex)) continue;
+          const copy = omit(childIndex, ['_id', 'createdAt', 'updatedAt', '__v']);
+          for (const childObject of gainedBy[childIndex.entityId]) {
+            // Only skip self-references (an entity on `object` or on the child that is
+            // that resource itself, possible with cyclic relations). Same-type nesting,
+            // e.g. Folder in Folder, must still propagate.
+            if (isSameResource(childObject, object)) continue;
+            if (isSameResource(childObject, `${copy.subjectType}:${copy.subjectId}`)) {
+              continue;
+            }
+            childObj.push({
+              ...copy,
+              entity: childObject.entity,
+              entityId: childObject.entityId,
+              entityType: childObject.entityType,
+              entityPermission: childObject.entityPermission,
+              relation: childObject.relation,
+              // the path to `object`, then the child's own path from `object` down
+              inheritanceTree: [
+                ...(childObject.inheritanceTree ?? []),
+                ...(copy.inheritanceTree ?? []),
+              ],
+            });
           }
-          childObj.push({
-            ...copy,
-            entity: childObject.entity,
-            entityId: childObject.entityId,
-            entityType: childObject.entityType,
-            entityPermission: childObject.entityPermission,
-            relation: childObject.relation,
-            // the path to `object`, then the child's own path from `object` down
-            inheritanceTree: [
-              ...(childObject.inheritanceTree ?? []),
-              ...(copy.inheritanceTree ?? []),
-            ],
-          });
         }
+        const missing = uniqueRows(childObj).filter(
+          row => !done.has(objectIndexRowKey(row)) && !(handled && isCircular(row)),
+        );
+        const created = await createMissingRows(missing);
+        missing.forEach(row => done.add(objectIndexRowKey(row)));
+        // A job that stopped halfway did not pass on what it had created.
+        await passOn(isRepeated ? missing : created, isRepeated, done);
       }
-      await createMissingRows(uniqueRows(childObj));
-      if (childIndexes.length < PAGE_SIZE) break;
     }
   }
+}
+
+const typeAndPermissionOf = (row: Partial<ObjectIndex>) =>
+  `${row.subjectType}#${row.subjectPermission}`;
+
+/**
+ * Pages of the rows that inherit `permission` from the resources `ids` of a type. Most
+ * resources have none, so it asks for many at once, and for fewer if that is over a page.
+ */
+async function* rowsBelow(
+  entityType: string,
+  entityPermission: string,
+  ids: string[],
+): AsyncGenerator<ObjectIndex[]> {
+  let lastId: string | undefined;
+  for (;;) {
+    const rows = await ObjectIndex.getInstance().findMany(
+      {
+        entityType,
+        entityId: ids.length > 1 ? { $in: ids } : ids[0],
+        entityPermission,
+        ...(lastId ? { _id: { $gt: lastId } } : {}),
+      },
+      undefined,
+      undefined,
+      PAGE_SIZE,
+      ids.length > 1 ? undefined : { _id: 1 },
+    );
+    if (rows.length === PAGE_SIZE && ids.length > 1) {
+      const half = Math.ceil(ids.length / 2);
+      yield* rowsBelow(entityType, entityPermission, ids.slice(0, half));
+      yield* rowsBelow(entityType, entityPermission, ids.slice(half));
+      return;
+    }
+    if (rows.length) yield rows;
+    if (rows.length < PAGE_SIZE) return;
+    lastId = rows[rows.length - 1]._id;
+  }
+}
+
+/** Whether the path of the row comes to the same resource twice. */
+function isCircular({ inheritanceTree = [] }: Partial<ObjectIndex>) {
+  const objects = inheritanceTree.map(
+    tuple => parseRelationTuple(tuple)?.object ?? tuple,
+  );
+  return new Set(objects).size < objects.length;
 }
 
 const PAGE_SIZE = 200;
@@ -201,6 +258,8 @@ const PAGE_SIZE = 200;
 function markedKey(row: Partial<ObjectIndex>) {
   return `${objectIndexKey(row)}|${row.entityPermission ?? ''}`;
 }
+
+const unmarked = (row: Partial<ObjectIndex>) => ({ ...row, entityPermission: '' });
 
 /**
  * A row on `object#permission` that grants nothing and only records that the
@@ -273,13 +332,15 @@ function uniqueRows(rows: Partial<ObjectIndex>[]) {
  * so a re-index still backfills markers.
  */
 async function createMissingRows(rows: Partial<ObjectIndex>[]) {
+  const created: Partial<ObjectIndex>[] = [];
   for (let i = 0; i < rows.length; i += PAGE_SIZE) {
-    await createMissingBatch(rows.slice(i, i + PAGE_SIZE));
+    created.push(...(await createMissingBatch(rows.slice(i, i + PAGE_SIZE))));
   }
+  return created;
 }
 
 async function createMissingBatch(rows: Partial<ObjectIndex>[]) {
-  if (!rows.length) return;
+  if (!rows.length) return [];
   const keyed = rows.map(withObjectIndexKey);
   // Exact lookups on the unique index; only skips the writes it can, since the
   // insert below is idempotent anyway.
@@ -292,12 +353,14 @@ async function createMissingBatch(rows: Partial<ObjectIndex>[]) {
     ).map(row => row.key),
   );
   const toCreate = keyed.filter(row => !stored.has(row.key));
-  if (!toCreate.length) return;
+  if (!toCreate.length) return [];
   await insertObjectIndexRows(toCreate);
+  await IndexController.getInstance().removeInvalidRows(toCreate);
   const unmarkedCopies = toCreate
     .filter(row => row.entityPermission)
-    .map(row => objectIndexRowKey({ ...row, entityPermission: '' }));
+    .map(row => objectIndexRowKey(unmarked(row)));
   if (unmarkedCopies.length) {
     await ObjectIndex.getInstance().deleteMany({ key: { $in: unmarkedCopies } });
   }
+  return toCreate;
 }
