@@ -68,6 +68,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
   private _configInitialized = false;
   private _pendingConfigUpdates: string[] = [];
   private _processingConfig = false;
+  private _configChange: Promise<void> = Promise.resolve();
   private _shutdownHooks: (() => void | Promise<void>)[] = [];
   private _shutdownHandlersInstalled = false;
   private _cancelReplays?: () => void;
@@ -209,7 +210,7 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     // absent on older SDK versions
     const sdk = this.grpcSdk as {
       onReRegistered?: (
-        listener: (info: { replayNeeded?: boolean }) => void,
+        listener: (info: { replayNeeded?: boolean; tookOver?: boolean }) => void,
       ) => () => void;
     };
     const disposers = this._replayDisposers;
@@ -217,6 +218,8 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       // false: the core that answered is one this process already announced itself to.
       // Absent on older SDK versions, which tell nothing: announce.
       if (info.replayNeeded !== false) coreReplay.trigger();
+      // the router sends the module's requests to the instance this one replaces
+      if (info.tookOver && RoutingManager.hasRegistered('client')) routerReplay.trigger();
     });
     if (offReRegistered) disposers.push(offReRegistered);
     if (this.name !== 'router') {
@@ -580,7 +583,22 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     ConduitGrpcSdk.Logger.log('gRPC server listening on ' + this._port);
   }
 
+  /** One change at a time: each is merged onto what the one before it left. */
   async setConfig(
+    call: GrpcRequest<SetConfigRequest>,
+    callback: GrpcResponse<SetConfigResponse>,
+  ) {
+    const change = this._configChange.then(() => this.changeConfig(call, callback));
+    this._configChange = change.catch(() => {});
+    await change;
+    await this._drainConfigQueue().catch(e =>
+      ConduitGrpcSdk.Logger.error(
+        `Could not apply the new config of ${this.name}: ${(e as Error).message}`,
+      ),
+    );
+  }
+
+  private async changeConfig(
     call: GrpcRequest<SetConfigRequest>,
     callback: GrpcResponse<SetConfigResponse>,
   ) {
@@ -601,7 +619,6 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
           allowed: 'warn',
         });
         config = this.config.getProperties();
-        callback(null, { updatedConfig: JSON.stringify(config) });
       } catch (e) {
         (this.config as unknown) = convict(this.configSchema!);
         this.config.load(previousConfig);
@@ -612,8 +629,9 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       }
       const configJson = JSON.stringify(config);
       this._pendingConfigUpdates.push(configJson);
-      await this._drainConfigQueue();
+      // before the answer: the next change may be sent to another instance
       this.grpcSdk.bus?.publish(kebabCase(this.name) + ':config:update', configJson);
+      return callback(null, { updatedConfig: configJson });
     } catch (e) {
       return callback({ code: status.INTERNAL, message: (e as Error).message });
     }
@@ -625,10 +643,25 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     this.grpcSdk.bus!.subscribe(
       `${kebabCase(this.name)}:config:update`,
       async (message: string) => {
+        // Right away and not when the queue reaches it: the next change here is merged
+        // onto this config, and without it would set back that of the other instance.
+        if (this._configInitialized) this.adoptConfig(message);
         this._pendingConfigUpdates.push(message);
         await this._drainConfigQueue();
       },
     );
+  }
+
+  private adoptConfig(message: string) {
+    const parsed = parseBusJson(message);
+    if (!parsed.ok) return; // reported when the queue reaches it
+    try {
+      this.config!.load(parsed.value as Partial<T>);
+    } catch (e) {
+      ConduitGrpcSdk.Logger.error(
+        `Could not load a config update of ${this.name}: ${(e as Error).message}`,
+      );
+    }
   }
 
   /** Serializes config updates; waits for initial lifecycle before draining. */
@@ -705,6 +738,8 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       if (!config || config.active || !config.hasOwnProperty('active'))
         await this.onConfig();
     }
+    // what arrived meanwhile is newer than the stored config that was just loaded
+    if (this.config) this._pendingConfigUpdates.forEach(json => this.adoptConfig(json));
     this._configInitialized = true;
     await this._drainConfigQueue();
   }

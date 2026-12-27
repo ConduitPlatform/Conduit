@@ -274,6 +274,44 @@ describe('peer waiting', () => {
     }
     assert.equal(errors.length, 1);
   });
+
+  it('oncePeerUp repeats a failing callback until it succeeds if asked to', async t => {
+    const { sdk } = create();
+    sdk.createModuleClient('chat', 'localhost:2');
+    sdk.updateModuleHealth('chat', true);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    const calls = { failing: 0, disposed: 0 };
+    sdk.oncePeerUp(
+      'chat',
+      async () => {
+        if (++calls.failing < 3) throw new Error('not resolvable yet');
+      },
+      { retry: true },
+    );
+    const dispose = sdk.oncePeerUp(
+      'chat',
+      async () => {
+        calls.disposed++;
+        throw new Error('not resolvable yet');
+      },
+      { retry: true },
+    );
+    await settle();
+    assert.deepEqual(calls, { failing: 1, disposed: 1 });
+    dispose();
+    // after 1 s and 2 s, and not again once it succeeded
+    for (const expected of [2, 2, 3, 3, 3]) {
+      t.mock.timers.tick(1_000);
+      await settle();
+      assert.deepEqual(calls, { failing: expected, disposed: 1 });
+    }
+    t.mock.timers.tick(120_000);
+    await settle();
+    assert.deepEqual(calls, { failing: 3, disposed: 1 });
+  });
 });
 
 function createLogging() {

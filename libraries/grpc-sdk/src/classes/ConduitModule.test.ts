@@ -19,6 +19,13 @@ describe('ConduitModule connection lifecycle', () => {
     assert.equal(module.active, false);
   });
 
+  it('retries a stopped module every few seconds, not after up to two minutes', () => {
+    const module = create();
+    const { options } = (module as any).channel.internalChannel;
+    assert.equal(options['grpc.max_reconnect_backoff_ms'], 5000);
+    module.closeConnection();
+  });
+
   it('shuts the underlying channel down and does not let the monitor revive it', async () => {
     const module = create();
     const channel = (module as any).channel;

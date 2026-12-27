@@ -35,7 +35,9 @@ import {
   DatabaseOperations,
   DatabaseTransaction,
   isRetryableTransactionError,
+  RETRY_TOTAL_WAIT_MS,
   TransactionOptions,
+  transactionRetryDelayMs,
   TransactionUnavailableError,
 } from './transaction.js';
 import { getLogger } from '../../utilities/GrpcSdkContext.js';
@@ -283,6 +285,7 @@ export class DatabaseProvider
     options?: TransactionOptions,
   ): Promise<R> {
     const retries = Math.max(0, options?.retries ?? 0);
+    let waited = 0;
     for (let attempt = 0; ; attempt++) {
       const tx = new DatabaseTransaction(requests => this.client!.transaction(requests));
       try {
@@ -292,8 +295,11 @@ export class DatabaseProvider
         return result;
       } catch (e) {
         await tx.rollback().catch(() => {});
-        if (attempt < retries && isRetryableTransactionError(e)) continue;
-        throw e;
+        if (attempt >= retries || !isRetryableTransactionError(e)) throw e;
+        const delay = transactionRetryDelayMs(attempt);
+        waited += delay;
+        if (waited > RETRY_TOTAL_WAIT_MS) throw e;
+        await new Promise(resolve => setTimeout(resolve, delay));
       }
     }
   }

@@ -653,23 +653,41 @@ class ConduitGrpcSdk {
     };
   }
 
-  oncePeerUp(moduleName: string, callback: () => void | Promise<void>): () => void {
-    let done = false;
+  /**
+   * Runs the callback once the peer is up. Core can report a peer before its address
+   * resolves everywhere, so the first call to it can fail: with `retry` a callback that
+   * fails runs again, after longer and longer delays, until it succeeds or is disposed.
+   */
+  oncePeerUp(
+    moduleName: string,
+    callback: () => void | Promise<void>,
+    options?: { retry?: boolean },
+  ): () => void {
+    let up = false;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const backoff = new Backoff(1_000, 30_000);
+    const run = () => {
+      Promise.resolve()
+        .then(callback)
+        .catch(err => {
+          ConduitGrpcSdk.Logger.error(err);
+          if (options?.retry && !disposed) timer = setTimeout(run, backoff.next());
+        });
+    };
     const dispose = this.watchPeer(
       moduleName,
       () => {
-        if (done) return;
-        done = true;
+        if (up || disposed) return;
+        up = true;
         dispose();
-        Promise.resolve()
-          .then(callback)
-          .catch(err => ConduitGrpcSdk.Logger.error(err));
+        run();
       },
       { edge: 'rising', syncInitialState: true },
     );
     return () => {
-      if (done) return;
-      done = true;
+      disposed = true;
+      clearTimeout(timer);
       dispose();
     };
   }

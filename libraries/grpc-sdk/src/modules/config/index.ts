@@ -47,6 +47,10 @@ export type CoreStatusDetail = { quiet: boolean; onSlow: () => void };
 // former: a restarting core needs longer, and recovers what it knew from Redis.
 const QUIET_RECYCLE_WINDOW_MS = 10_000;
 
+// How long core has to list another, not serving instance before this one takes over. A
+// rolling update may start slowly, and the new instance should then stay the listed one.
+const TAKE_OVER_AFTER_MS = 10_000;
+
 /** Emitted on the module watcher each time core accepted a repeated registration. */
 export const RE_REGISTERED_EVENT = 'module-re-registered';
 
@@ -58,6 +62,11 @@ export type ReRegisteredInfo = {
    * when it is a core already seen, which keeps what it was told.
    */
   replayNeeded: boolean;
+  /**
+   * This instance took the place of another one of the module: core and the router sent
+   * the module's requests there, so its routes have to be repeated to both.
+   */
+  tookOver?: boolean;
 };
 
 /** What `registerModule` sent, kept to repeat it when core lost it. */
@@ -81,6 +90,11 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
   private recycled = false;
   // when the last stream ended in an expected recycle (see QUIET_RECYCLE_WINDOW_MS)
   private lastQuietRecycleAt = Number.NEGATIVE_INFINITY;
+  // where core sends the requests of this module, as far as this instance was told
+  private listedUrl?: string;
+  private otherInstanceDownSince?: number;
+  private hasServed = false;
+  private replacedWhileStarting = false;
   private newRegistrationBackoff = () => new Backoff(250, 5000);
 
   constructor(
@@ -211,7 +225,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
     const epoch = ++this.reRegistrationEpoch;
     const result = await this.sendRegistration(registration);
     if (typeof result === 'object') {
-      this.emitReRegistered(result.replayNeeded);
+      this.emitReRegistered(result);
       return true;
     }
     if (result === 'retry') this.retryRegistration(registration, epoch).catch(() => {});
@@ -219,12 +233,57 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
   }
 
   /**
+   * Core lists one instance per module, the last one that registered. When that one stops
+   * serving while this one serves, register again, or the module stays down until some
+   * instance restarts. Core sends the list every few seconds.
+   *
+   * An instance that was replaced this way while it was still starting, as in a slow
+   * rolling update, takes its place back once it serves: the older one will stop soon.
+   */
+  private takeOverIfDown(modules: unknown) {
+    const own = this.registration;
+    const listed =
+      own && Array.isArray(modules)
+        ? modules.find(module => module?.moduleName === own.name)
+        : undefined;
+    const serving = this._serviceHealthStatusGetter?.() === HealthCheckStatus.SERVING;
+    if (own && listed) {
+      if (listed.url === own.url) this.replacedWhileStarting = false;
+      else if (this.listedUrl === own.url && !this.hasServed) {
+        this.replacedWhileStarting = true;
+      }
+      this.listedUrl = listed.url;
+    }
+    if (serving) this.hasServed = true;
+    if (!own || !listed || listed.url === own.url || !serving) {
+      this.otherInstanceDownSince = undefined;
+      return;
+    }
+    if (this.replacedWhileStarting) {
+      this.replacedWhileStarting = false;
+      getLogger().info(`Taking the place of ${own.name} back from ${listed.url}`);
+      void this.reRegister();
+      return;
+    }
+    if (listed.serving) {
+      this.otherInstanceDownSince = undefined;
+      return;
+    }
+    this.otherInstanceDownSince ??= Date.now();
+    if (Date.now() - this.otherInstanceDownSince < TAKE_OVER_AFTER_MS) return;
+    this.otherInstanceDownSince = undefined;
+    getLogger().warn(
+      `The instance of ${own.name} at ${listed.url} is not serving, taking over`,
+    );
+    void this.reRegister();
+  }
+
+  /**
    * Core accepted a repeated registration, so it may have lost what the module announced
    * before (config schema, routes). Listeners replay it; see `ConduitGrpcSdk.onReRegistered`.
    */
-  private emitReRegistered(replayNeeded: boolean) {
+  private emitReRegistered(info: ReRegisteredInfo) {
     try {
-      const info: ReRegisteredInfo = { replayNeeded };
       this.emitter.emit(RE_REGISTERED_EVENT, info);
     } catch (err) {
       // a faulty listener must not break the registration path
@@ -235,7 +294,8 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
   /** @returns 'permanent' when core refused in a way that retrying cannot change */
   private async sendRegistration(
     registration: Registration,
-  ): Promise<{ replayNeeded: boolean } | 'retry' | 'permanent'> {
+  ): Promise<ReRegisteredInfo | 'retry' | 'permanent'> {
+    const tookOver = this.listedUrl !== undefined && this.listedUrl !== registration.url;
     try {
       // the current health, not the one at first registration: core must not be
       // told a module that is serving now is still starting
@@ -253,9 +313,11 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
       });
       this.coreLive = true;
       const quietRecycle = Date.now() - this.lastQuietRecycleAt < QUIET_RECYCLE_WINDOW_MS;
-      return {
-        replayNeeded: this.coreInstances.replayNeeded(res?.coreInstanceId, quietRecycle),
-      };
+      const replayNeeded = this.coreInstances.replayNeeded(
+        res?.coreInstanceId,
+        quietRecycle,
+      );
+      return tookOver ? { replayNeeded: true, tookOver } : { replayNeeded };
     } catch (err) {
       if (isPermanentRegistrationError(err)) {
         getLogger().error(
@@ -278,7 +340,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
       await sleep(backoff.next());
       if (epoch !== this.reRegistrationEpoch || this.shuttingDown) return;
       const result = await this.sendRegistration(registration);
-      if (typeof result === 'object') this.emitReRegistered(result.replayNeeded);
+      if (typeof result === 'object') this.emitReRegistered(result);
       if (result !== 'retry') return;
     }
   }
@@ -404,6 +466,7 @@ export class Config extends ConduitModule<typeof ConfigDefinition> {
 
   // a faulty listener must not take the stream down
   private emitModules(modules: unknown) {
+    this.takeOverIfDown(modules);
     try {
       this.emitter.emit('serving-modules-update', modules);
     } catch (err) {

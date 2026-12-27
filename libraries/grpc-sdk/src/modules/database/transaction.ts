@@ -25,8 +25,10 @@ export type TransactionOptions = {
   /**
    * How many times to run the work again when the database rejects the
    * transaction for a passing reason (write conflict, deadlock, serialization
-   * failure). The work then runs more than once, so only raise this when
-   * everything it does outside the transaction is safe to repeat. Defaults to 0.
+   * failure), after a short wait that grows with every attempt. The waits add up to
+   * a few seconds at most, after which the failure is final. The work then runs more
+   * than once, so only raise this when everything it does outside the transaction is
+   * safe to repeat. Defaults to 0.
    */
   retries?: number;
 };
@@ -118,6 +120,20 @@ function isUnavailableStatus(error: unknown): boolean {
 /** Database reports a transaction that is worth running again as ABORTED. */
 export function isRetryableTransactionError(error: unknown): boolean {
   return (error as { code?: unknown } | undefined)?.code === GRPC_STATUS_ABORTED;
+}
+
+const RETRY_FIRST_WAIT_MS = 50;
+const RETRY_LONGEST_WAIT_MS = 800;
+/** The waits between the attempts of one call add up to this at most. */
+export const RETRY_TOTAL_WAIT_MS = 3_000;
+
+/**
+ * How long to wait before the retry with this number (0 is the first). The other
+ * transaction has to end first, and the ones it held up must not come back together.
+ */
+export function transactionRetryDelayMs(retry: number, random = Math.random): number {
+  const longest = Math.min(RETRY_FIRST_WAIT_MS * 2 ** retry, RETRY_LONGEST_WAIT_MS);
+  return Math.round((longest / 2) * (1 + random()));
 }
 
 type TransactionMessage = { [K in keyof TransactionRequest]?: object };
