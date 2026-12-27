@@ -313,29 +313,31 @@ describe('record replay: re-registration and refresh', () => {
 
   it('reapply: a new record is applied, a removed one is reverted', () => {
     const record = chainOf(['a', 'b', 'c'], ['b'], ['c', 'a']);
-    assert.deepEqual(
-      reappliedChain(['a', 'b', 'c'], [], [], undefined, { next: record }),
-      ['c', 'a'],
-    );
-    assert.deepEqual(
-      reappliedChain(['c', 'a'], [], [], undefined, { previous: record }),
-      ['a', 'b', 'c'],
-    );
+    assert.deepEqual(reappliedChain(['a', 'b', 'c'], [], [], { next: record }), [
+      'c',
+      'a',
+    ]);
+    assert.deepEqual(reappliedChain(['c', 'a'], [], [], { previous: record }), [
+      'a',
+      'b',
+      'c',
+    ]);
   });
 
   it('reapply: a changed record moves from one patch to the next', () => {
     const previous = chainOf(['a', 'b', 'c'], ['b'], ['c', 'a']);
     const next = chainOf(['a', 'b', 'c'], ['a'], ['b', 'm', 'c']);
-    assert.deepEqual(
-      reappliedChain(['c', 'a'], [], [row('m', 1)], undefined, { previous, next }),
-      ['b', 'm', 'c'],
-    );
+    assert.deepEqual(reappliedChain(['c', 'a'], [], [row('m', 1)], { previous, next }), [
+      'b',
+      'm',
+      'c',
+    ]);
   });
 
   it('reapply is idempotent and silent when nothing changed', () => {
     const record = chainOf(['a', 'b', 'c'], ['b'], ['c', 'a']);
     assert.equal(
-      reappliedChain(['c', 'a'], [], [], undefined, { previous: record, next: record }),
+      reappliedChain(['c', 'a'], [], [], { previous: record, next: record }),
       null,
     );
   });
@@ -343,7 +345,7 @@ describe('record replay: re-registration and refresh', () => {
   it('reapply keeps a base middleware added by a later release', () => {
     const record = chainOf(['a', 'b'], ['a'], ['b']);
     assert.deepEqual(
-      reappliedChain(['n', 'b'], [], [], undefined, { previous: record, next: record }),
+      reappliedChain(['n', 'b'], [], [], { previous: record, next: record }),
       null,
     );
   });
@@ -424,6 +426,18 @@ describe('splitOwnRemovals', () => {
     );
     assert.deepEqual(result.own, ['deny']);
     assert.deepEqual(result.route, ['other', 'base']);
+  });
+
+  it('lets a caller remove rows it may delete, but nothing the module declares', () => {
+    const rows = [row('gone', 0, 'router:0'), row('both', 1, 'router:0')];
+    const removals = (mayDeleteRow?: () => boolean) =>
+      splitOwnRemovals(['gone', 'both'], [], rows, 'router:1', ['both'], mayDeleteRow)
+        .own;
+    assert.deepEqual(removals(), []);
+    assert.deepEqual(
+      removals(() => true),
+      ['gone'],
+    );
   });
 
   it('keeps a middleware that stays in the patch', () => {

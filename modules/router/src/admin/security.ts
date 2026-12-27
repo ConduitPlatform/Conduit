@@ -10,6 +10,10 @@ import { randomBytes } from 'crypto';
 import bcrypt from 'bcrypt';
 import { Client } from '../models/index.js';
 import { isNil } from 'lodash-es';
+import { clientCacheKey } from '../security/clientValidation.logic.js';
+
+// The Redis client queues commands without a timeout while Redis is down.
+const CACHE_CLEAR_BOUND_MS = 2000;
 
 export class SecurityAdmin {
   constructor(private readonly grpcSdk: ConduitGrpcSdk) {}
@@ -55,9 +59,10 @@ export class SecurityAdmin {
   }
 
   async deleteSecurityClient(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    await Client.getInstance().deleteOne({
-      _id: call.request.params!.id,
-    });
+    const _id = call.request.params!.id;
+    const client = await Client.getInstance().findOne({ _id });
+    await Client.getInstance().deleteOne({ _id });
+    if (client) await this.forgetClient(client.clientId);
     ConduitGrpcSdk.Metrics?.decrement('security_clients_total');
     return { message: 'Client deleted' };
   }
@@ -93,7 +98,26 @@ export class SecurityAdmin {
       alias,
       notes,
     });
+    await this.forgetClient(client!.clientId);
     return { ...client };
+  }
+
+  /** Makes the next request of a client that was changed or deleted read the database. */
+  private async forgetClient(clientId: string) {
+    let timer: NodeJS.Timeout | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timed out')), CACHE_CLEAR_BOUND_MS);
+    });
+    try {
+      await Promise.race([this.grpcSdk.state!.clearKey(clientCacheKey(clientId)), bound]);
+    } catch (err) {
+      // the database has changed already, and the entry expires by itself
+      ConduitGrpcSdk.Logger.warn(
+        `Security client ${clientId} may stay valid as it was for up to 100 seconds: ${(err as Error)?.message}`,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   validateDomain(domain: string) {

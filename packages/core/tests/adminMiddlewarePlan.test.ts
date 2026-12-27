@@ -248,13 +248,10 @@ describe('removing its own injection of a name the module declares', () => {
   it('refresh never strips a name the registered chain declares when its row is deleted', () => {
     const { replica, base } = setup();
     const row = replica.rows;
-    const chain = reappliedChain(replica.served, row, [], () => true, {}, base);
+    const chain = reappliedChain(replica.served, row, [], {}, base);
     assert.equal(chain, null);
     // without the registered chain the row's name is read as injected
-    assert.deepEqual(
-      reappliedChain(replica.served, row, [], () => true, {}),
-      ['x'],
-    );
+    assert.deepEqual(reappliedChain(replica.served, row, [], {}), ['x']);
   });
 });
 
@@ -276,7 +273,7 @@ describe('a re-injected name the module stopped declaring', () => {
     assert.equal(db.rows.length, 1);
     // a refreshing replica, a new replica and the next registration all serve it
     assert.deepEqual(
-      reappliedChain(['x'], [], db.rows, () => true, {
+      reappliedChain(['x'], [], db.rows, {
         previous: replica.record,
         next: db.record,
       }),
@@ -768,6 +765,34 @@ describe('the registry of declared chains', () => {
     registry.register({ url: 'u', routes: [route('/a', [])], trusted: true });
     assert.equal(registry.isPending('u'), false);
   });
+
+  it('a registration made while an older one is written is made on what that one wrote', () => {
+    const registry = new RouteRegistry();
+    registry.sawState([{ url: 'u', generation: 4 }], ['u']);
+    const register = () =>
+      registry.register({ url: 'u', routes: [route('/a', [])], trusted: false });
+    const first = register();
+    registry.observe('u', first, 4);
+    register();
+    registry.settled('u', first, 5);
+    // the write of the second one failed
+    assert.equal(registry.reconcile('u', 5, true), 'retry');
+    assert.equal(registry.pendingOn('u'), 5);
+    // somebody else registered after both
+    assert.equal(registry.reconcile('u', 6, true), 'take');
+  });
+
+  it('a registration whose write failed before the state was seen is made on the entry found', () => {
+    const registry = new RouteRegistry();
+    registry.register({ url: 'u', routes: [route('/a', [])], trusted: false });
+    assert.equal(registry.reconcile('u', 4, true), 'retry');
+    assert.equal(registry.pendingOn('u'), 4);
+    assert.equal(registry.reconcile('u', 5, true), 'take');
+    // the state had no entry when it was seen first: one found later is newer
+    registry.register({ url: 'v', routes: [route('/a', [])], trusted: false });
+    registry.sawState([], ['v']);
+    assert.equal(registry.reconcile('v', 1, true), 'take');
+  });
 });
 
 describe('announcing', () => {
@@ -1203,7 +1228,6 @@ describe('fuzz: stored patches (fixed seeds)', () => {
             served,
             from.rows,
             w.db.rows,
-            () => true,
             { previous: from.record, next: w.db.record },
             declared,
           ) ?? served;
