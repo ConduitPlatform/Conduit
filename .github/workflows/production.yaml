@@ -1,7 +1,7 @@
 on:
   release:
     types:
-      - created
+      - published
 
 permissions:
   id-token: write
@@ -57,7 +57,7 @@ jobs:
       - name: install dependencies
         run: yarn install --pure-lockfile --non-interactive
       - name: actually_publish
-        run: yarn publish --access public --new-version ${{ env.RELEASE_VERSION }}
+        run: yarn publish --access public --new-version ${{ env.RELEASE_VERSION }} --no-git-tag-version
         working-directory: ./libraries/grpc-sdk
         env:
           NODE_AUTH_TOKEN: "${{ secrets.NPM_PUBLISH_TOKEN }}"
@@ -87,7 +87,7 @@ jobs:
       - name: build the sdk
         run: npx lerna run build --scope=@conduitplatform/grpc-sdk --scope=@conduitplatform/module-tools
       - name: actually_publish
-        run: yarn publish --access public --new-version ${{ env.RELEASE_VERSION }}
+        run: yarn publish --access public --new-version ${{ env.RELEASE_VERSION }} --no-git-tag-version
         working-directory: ./libraries/module-tools
         env:
           NODE_AUTH_TOKEN: "${{ secrets.NPM_PUBLISH_TOKEN }}"

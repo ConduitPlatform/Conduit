@@ -1,7 +1,7 @@
 on:
   release:
     types:
-      - created
+      - published
 
 env:
   REGISTRY: ghcr.io
