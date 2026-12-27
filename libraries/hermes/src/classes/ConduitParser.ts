@@ -17,6 +17,12 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
   readonly knownTypes: Set<string> = new Set();
   readonly requestedTypes: Set<string> = new Set();
 
+  /** Forgets the types of routes that may be gone by the time all are parsed again. */
+  reset() {
+    this.knownTypes.clear();
+    this.requestedTypes.clear();
+  }
+
   abstract extractTypes(
     name: string,
     fields: ConduitModel | ConduitReturn,
@@ -47,7 +53,8 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
     value: any,
     isRequired: boolean,
     isArray: boolean,
-    parentField: string,
+    /** the string stands for everything that is parsed, not for one of its fields */
+    isWhole: boolean,
     description?: string,
     sourceField?: unknown,
   ): void;
@@ -96,7 +103,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
         fields,
         false,
         false,
-        name,
+        !baseTypes.includes(fields),
       );
     } else {
       for (const field in fields) {
@@ -109,7 +116,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
             fields[field],
             false,
             false,
-            name,
+            false,
             (fields[field] as ConduitModelField).description!,
           );
         }
@@ -152,7 +159,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
                   baseType,
                   isRequired,
                   false,
-                  name,
+                  false,
                   description,
                   fields[field],
                 );
@@ -205,7 +212,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
     const processingObject: ProcessingObject = this.getProcessingObject(name, true);
     // if array contains simply a type
     if (typeof value[0] === 'string') {
-      this.getResultFromString(processingObject, field, value[0], false, true, name);
+      this.getResultFromString(processingObject, field, value[0], false, true, false);
     } else if (ParserUtils.hasTypeProperty(value[0])) {
       const baseType = ParserUtils.getBaseType(value[0]);
       const isRequired = ParserUtils.isFieldRequired(value[0]);
@@ -230,7 +237,7 @@ export abstract class ConduitParser<ParseResult, ProcessingObject> {
           baseType,
           isRequired,
           true,
-          name,
+          false,
           description,
           value[0],
         );

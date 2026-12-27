@@ -39,6 +39,35 @@ describe('toErrorResponse', () => {
     });
   });
 
+  it('hides addresses in the errors gRPC raises itself', () => {
+    const untyped = (code: number, details: string) =>
+      toErrorResponse(Object.assign(new Error(details), { code, details })).message;
+    for (const [code, text, message] of [
+      [
+        14,
+        'Name resolution failed for target dns:mod:5000',
+        'Service temporarily unavailable',
+      ],
+      [
+        4,
+        'Deadline exceeded after 5s,remote_addr=10.0.0.1:5000',
+        'The request took too long',
+      ],
+      [13, 'getaddrinfo ENOTFOUND db.internal', 'Something went wrong'],
+      [2, 'connect ECONNREFUSED ::1:5432', 'Something went wrong'],
+      [13, 'Name resolution failed for target dns:mod:5000', 'Something went wrong'],
+      [2, 'password authentication failed for user "conduit"', 'Something went wrong'],
+      [13, 'The payment failed', 'The payment failed'],
+      [7, '10.0.0.1 is not allowed', '10.0.0.1 is not allowed'],
+    ] as const) {
+      assert.equal(untyped(code, text), message);
+    }
+    assert.equal(
+      toErrorResponse(typed(14, 'BUSY', 'Try again at 9')).message,
+      'Try again at 9',
+    );
+  });
+
   it('passes ConduitErrors through with their optional code', () => {
     assert.deepEqual(toErrorResponse(ConduitError.notFound('gone')), {
       name: 'NOT_FOUND',

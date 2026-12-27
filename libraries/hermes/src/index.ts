@@ -19,9 +19,11 @@ import {
 import {
   ConduitError,
   ConduitGrpcSdk,
+  GrpcError,
   IConduitLogger,
   UntypedArray,
 } from '@conduitplatform/grpc-sdk';
+import { status } from '@grpc/grpc-js';
 import http from 'http';
 import {
   ConduitMiddleware,
@@ -32,6 +34,7 @@ import {
 } from './interfaces/index.js';
 import { SwaggerRouterMetadata } from './types/index.js';
 import cookieParser from 'cookie-parser';
+import ObjectHash from 'object-hash';
 import path from 'path';
 import { ConduitRoute } from './classes/index.js';
 import { createRouteMiddleware } from './utils/logger.js';
@@ -53,7 +56,7 @@ export class ConduitRoutingController {
   private _middlewareRouter: Router;
   private readonly _cleanupTimeoutMs: number;
   private _cleanupTimeout: NodeJS.Timeout | null = null;
-  /** Routes registered before MCP starts; replayed in initMCP. */
+  /** Replayed on every HTTP transport that is enabled later. */
   private readonly _conduitRoutesByKey: Map<string, ConduitRoute> = new Map();
   /** Sockets registered before Socket.IO starts; replayed in initSockets. */
   private readonly _conduitSocketsByPath: Map<string, ConduitSocket> = new Map();
@@ -63,7 +66,8 @@ export class ConduitRoutingController {
   private _socketRecoveryCheck?: SocketRecoveryCheck;
   private _socketSettings: SocketSettings = DEFAULT_SOCKET_SETTINGS;
   private readonly _localMiddlewares: Map<string, LocalMiddlewareHandler> = new Map();
-  private readonly _socketRouteMiddlewares: Array<{
+  /** Replayed on every transport that is enabled later. */
+  private readonly _routeMiddlewares: Array<{
     middleware: ConduitMiddleware;
     moduleUrl: string;
   }> = [];
@@ -152,12 +156,14 @@ export class ConduitRoutingController {
       this.metrics,
     );
     this.replayLocalMiddlewares(this._restRouter);
+    this.replayRoutes(this._restRouter);
   }
 
   initGraphQL() {
     if (this._graphQLRouter) return;
     this._graphQLRouter = new GraphQLController(this.grpcSdk, this.metrics);
     this.replayLocalMiddlewares(this._graphQLRouter);
+    this.replayRoutes(this._graphQLRouter);
   }
 
   initSockets() {
@@ -174,8 +180,8 @@ export class ConduitRoutingController {
     for (const middleware of this._socketMiddlewares) {
       this._socketRouter.registerGlobalMiddleware(middleware);
     }
-    for (const { middleware, moduleUrl } of this._socketRouteMiddlewares) {
-      this._socketRouter.registerMiddleware(middleware, moduleUrl);
+    for (const { middleware } of this._routeMiddlewares) {
+      this._socketRouter.registerMiddleware(middleware);
     }
     for (const socket of this._conduitSocketsByPath.values()) {
       this._socketRouter.registerConduitSocket(socket);
@@ -218,9 +224,7 @@ export class ConduitRoutingController {
     // Set up API guide content (use provided content or default)
     this._mcpRouter.setApiGuideContent(config?.apiGuideContent ?? API_GUIDE_CONTENT);
 
-    for (const route of this._conduitRoutesByKey.values()) {
-      this._mcpRouter.registerConduitRoute(route);
-    }
+    this.replayRoutes(this._mcpRouter);
   }
 
   stopRest() {
@@ -274,27 +278,21 @@ export class ConduitRoutingController {
     }
   }
 
-  registerSocketGlobalMiddleware(
-    middleware: (req: ConduitRequest, res: Response, next: NextFunction) => void,
-  ) {
-    this._socketRouter?.registerGlobalMiddleware(middleware);
-  }
-
   registerRouteMiddleware(middleware: ConduitMiddleware, moduleUrl: string) {
-    this._restRouter?.registerMiddleware(middleware, moduleUrl);
-    this._graphQLRouter?.registerMiddleware(middleware, moduleUrl);
+    this._restRouter?.registerMiddleware(middleware);
+    this._graphQLRouter?.registerMiddleware(middleware);
     // Last-write-wins by name (matches ConduitRouter.registerMiddleware), so repeated
     // registrations of the same middleware don't grow the list or duplicate on replay.
-    const existing = this._socketRouteMiddlewares.findIndex(
+    const existing = this._routeMiddlewares.findIndex(
       entry => entry.middleware.name === middleware.name,
     );
     if (existing === -1) {
-      this._socketRouteMiddlewares.push({ middleware, moduleUrl });
+      this._routeMiddlewares.push({ middleware, moduleUrl });
     } else {
-      this._socketRouteMiddlewares[existing] = { middleware, moduleUrl };
+      this._routeMiddlewares[existing] = { middleware, moduleUrl };
     }
-    this._socketRouter?.registerMiddleware(middleware, moduleUrl);
-    this._mcpRouter?.registerMiddleware(middleware, moduleUrl);
+    this._socketRouter?.registerMiddleware(middleware);
+    this._mcpRouter?.registerMiddleware(middleware);
   }
 
   /** Registers an in-process middleware on every transport; overrides gRPC middlewares of the same name. */
@@ -337,15 +335,28 @@ export class ConduitRoutingController {
     }
   }
 
+  private replayRoutes(router: RestController | GraphQLController | MCPController) {
+    for (const { middleware } of this._routeMiddlewares) {
+      router.registerMiddleware(middleware);
+    }
+    if (this._conduitRoutesByKey.size === 0) return;
+    for (const route of this._conduitRoutesByKey.values()) {
+      router.registerConduitRoute(route);
+    }
+    router.scheduleRouterRefresh();
+  }
+
   patchRouteMiddlewares(patch: MiddlewarePatch) {
+    // Also without a running transport: one that is enabled later serves this route.
+    const route = this._conduitRoutesByKey.get(`${patch.action}-${patch.path}`);
+    if (route) route.input.middlewares = patch.middlewares;
     this._restRouter?.patchRouteMiddlewares(patch);
     this._graphQLRouter?.patchRouteMiddlewares(patch);
   }
 
-  /** Whether a middleware of that name is registered (the one patches are checked against). */
+  /** Whether a middleware registered through gRPC by that name is currently known. */
   hasMiddleware(name: string): boolean {
-    const router = this._restRouter ?? this._graphQLRouter;
-    return router ? router.hasMiddleware(name) : false;
+    return this._routeMiddlewares.some(entry => entry.middleware.name === name);
   }
 
   filterMiddlewaresPatch(
@@ -353,18 +364,20 @@ export class ConduitRoutingController {
     patchMiddlewares: string[],
     moduleUrl: string,
   ) {
-    return (
-      this._restRouter?.filterMiddlewaresPatch(
-        routeMiddlewares,
-        patchMiddlewares,
-        moduleUrl,
-      ) ??
-      this._graphQLRouter?.filterMiddlewaresPatch(
-        routeMiddlewares,
-        patchMiddlewares,
-        moduleUrl,
-      )
-    );
+    const injected = patchMiddlewares.filter(m => !routeMiddlewares.includes(m));
+    const removed = routeMiddlewares.filter(m => !patchMiddlewares.includes(m));
+    injected.forEach(m => {
+      if (!this.hasMiddleware(m)) {
+        throw new GrpcError(status.NOT_FOUND, 'Middleware not registered');
+      }
+    });
+    removed.forEach(m => {
+      const owner = this._routeMiddlewares.find(e => e.middleware.name === m)?.moduleUrl;
+      if (owner !== moduleUrl) {
+        throw new GrpcError(status.PERMISSION_DENIED, `Removal of ${m} not allowed`);
+      }
+    });
+    return [injected, removed];
   }
 
   registerRoute(
@@ -379,6 +392,13 @@ export class ConduitRoutingController {
 
   registerConduitRoute(route: ConduitRoute) {
     const key = `${route.input.action}-${route.input.path}`;
+    // An identical route may come from another address of its module, which the hashes do
+    // not show: the route in use (one object for all transports) takes over its handler.
+    const known = this._conduitRoutesByKey.get(key);
+    if (known && ObjectHash.sha1(known) === ObjectHash.sha1(route)) {
+      known.useHandlerOf(route);
+      route = known;
+    }
     this._conduitRoutesByKey.set(key, route);
     this.routeTrie.insert(route.input.action, route.input.path);
     this._graphQLRouter?.registerConduitRoute(route);
@@ -387,6 +407,12 @@ export class ConduitRoutingController {
   }
 
   registerConduitSocket(socket: ConduitSocket) {
+    // Same as for routes; connected clients stay connected.
+    const known = this._conduitSocketsByPath.get(socket.input.path);
+    if (known && ObjectHash.sha1(known) === ObjectHash.sha1(socket)) {
+      known.useHandlersOf(socket);
+      socket = known;
+    }
     this._conduitSocketsByPath.set(socket.input.path, socket);
     this._socketRouter?.registerConduitSocket(socket);
   }
@@ -582,5 +608,6 @@ export * from './classes/index.js';
 export * from './utils/GrpcConverter.js';
 export * from './utils/extractClientIp.js';
 export * from './utils/errors.js';
+export { incrementRateLimit } from './utils/rateLimit.js';
 export { mapGrpcErrorToHttp } from './Rest/util.js';
 export * from './MCP/index.js';

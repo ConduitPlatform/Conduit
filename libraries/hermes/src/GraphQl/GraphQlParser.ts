@@ -13,7 +13,8 @@ export interface ResolverDefinition {
 }
 
 export interface ParseResult {
-  relationTypes: string[];
+  /** `Type.field` of each relation */
+  relationFields: string[];
   typeString: string;
   parentResolve: ResolverDefinition;
 }
@@ -23,7 +24,18 @@ export interface ProcessingObject {
   typeString: string;
 }
 
+/** GraphQL has no types without fields: a single one fails the schema of all routes. */
+export const isEmptyType = (typeString: string) => typeString.endsWith('{} \n');
+
 export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> {
+  /** Database types that routes return as a whole, but that did not exist. */
+  readonly missingTypes: Set<string> = new Set();
+
+  override reset() {
+    super.reset();
+    this.missingTypes.clear();
+  }
+
   constructName(parent: string, child: string) {
     const parentName = parent.slice(0, 1).toUpperCase() + parent.slice(1);
     return parentName + child.slice(0, 1).toUpperCase() + child.slice(1);
@@ -39,12 +51,6 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
     this.result = this.getInitializedResult();
     this.result.typeString = super.extractTypesInternal(name, fields).finalString;
     return this.result;
-  }
-
-  addToRelation(result: ParseResult, name: string) {
-    if (result.relationTypes.indexOf(name) === -1) {
-      result.relationTypes.push(name);
-    }
   }
 
   protected getProcessingObject(name: string, isArray: boolean): ProcessingObject {
@@ -73,7 +79,10 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
       case 'ObjectId':
         return 'ID';
       case 'JSON':
+      case 'Object': // convict format of config schemas
         return 'JSONObject';
+      case 'Array': // convict format of config schemas, items may be anything
+        return '[JSON]';
       case 'Vector':
         return '[Number]';
       default:
@@ -88,11 +97,11 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
     value: string,
     isRequired: boolean,
     isArray: boolean,
-    parentField: string,
+    isWhole: boolean,
     description?: string,
     _sourceField?: unknown,
   ): void {
-    if (!isArray && name === parentField) {
+    if (isWhole) {
       const typeFields = TypeRegistry.getInstance().getType(value);
       if (typeFields) {
         processingObject.typeString = this.extractTypes(
@@ -101,7 +110,8 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
           false,
         ).typeString;
       } else {
-        processingObject.typeString = ''; // missing type
+        processingObject.typeString = '';
+        this.missingTypes.add(value);
       }
     } else {
       processingObject.typeString +=
@@ -124,6 +134,8 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
   ): void {
     // object of some kind
     const nestedName = this.constructName(name, fieldName);
+    const nested = this.extractTypesInternal(nestedName, value);
+    if (isEmptyType(nested.typeString)) return;
     this.constructResolver(name, fieldName);
     processingObject.typeString +=
       (description ? `""" ${description} """ ` : '') +
@@ -132,8 +144,7 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
       `${isArray ? '[' : ''}` +
       nestedName +
       `${isArray ? `${isRequired ? '!' : ''}]` : ''} `;
-    processingObject.finalString +=
-      ' ' + this.extractTypesInternal(nestedName, value).finalString + ' ';
+    processingObject.finalString += ' ' + nested.finalString + ' ';
   }
 
   protected getResultFromArray(
@@ -147,6 +158,8 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
     _sourceField?: unknown,
   ): void {
     const arrayProcessing = super.arrayHandler(resolverName, name, value);
+    // items that are objects without fields
+    if (!arrayProcessing.typeString) return;
     if (nestedType) {
       processingObject.typeString +=
         `""" ${description} """ ` +
@@ -168,7 +181,7 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
     isArray: boolean,
     _sourceField?: unknown,
   ): void {
-    this.addToRelation(this.result, value);
+    this.result.relationFields.push(`${resolverName}.${name}`);
     this.requestedTypes.add(value);
     this.constructResolver(resolverName, name, true);
     processingObject.typeString +=
@@ -183,7 +196,7 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
 
   protected getInitializedResult() {
     return {
-      relationTypes: [],
+      relationFields: [],
       typeString: '',
       parentResolve: {},
     };
@@ -198,9 +211,7 @@ export class GraphQlParser extends ConduitParser<ParseResult, ProcessingObject> 
       this.result.parentResolve[parent][fieldName] = (parentObj: Indexable) => {
         if (Array.isArray(parentObj[fieldName])) {
           if (typeof parentObj[fieldName][0] === 'string') {
-            return parentObj[fieldName].map((obj: Indexable) => {
-              _id: obj;
-            });
+            return parentObj[fieldName].map((_id: string) => ({ _id }));
           }
           return parentObj[fieldName];
         } else {

@@ -36,6 +36,26 @@ export interface ConduitErrorResponse {
 }
 
 /**
+ * Text of a failed connection: a system error code, an IP address, a stream reset, a name
+ * that does not resolve or a refused login.
+ */
+const CONNECTION_FAILURE =
+  /\bE(CONN|HOST|NET|ADDR|TIMEDOUT|PIPE|NOTFOUND|AI_)|\bRST_STREAM\b|\b\d{1,3}(\.\d{1,3}){3}\b|\bName resolution failed\b|\bauthentication failed for user\b/;
+
+/**
+ * The text of a gRPC error without a conduitCode. gRPC writes the address of the module
+ * into the errors it raises itself when a module is down or slow: clients get a neutral
+ * text for those, and the caller has to log the error.
+ */
+function untypedMessage(status: number, message: string): string {
+  if (status === 503) return 'Service temporarily unavailable';
+  if (status === 504) return 'The request took too long';
+  return status >= 500 && CONNECTION_FAILURE.test(message)
+    ? 'Something went wrong'
+    : message;
+}
+
+/**
  * Normalizes anything thrown while serving a request:
  * - `ConduitError` (raised in-process by Hermes, its middlewares or local routes),
  * - gRPC errors returned by a module (typed `ModuleError`s carry a `conduitCode`),
@@ -65,7 +85,8 @@ export function toErrorResponse(err: unknown): ConduitErrorResponse {
     if (isGrpcStatusError(err)) {
       const { name, status } = grpcStatusToHttp(err.code);
       const { message, conduitCode } = parseErrorPayload(err);
-      return { name, status, message, ...(conduitCode ? { conduitCode } : {}) };
+      if (!conduitCode) return { name, status, message: untypedMessage(status, message) };
+      return { name, status, message, conduitCode };
     }
   }
   return {

@@ -22,6 +22,7 @@ export class TypeRegistry {
     new Map();
   private readonly requestedTypes: Set<string> = new Set();
   private dbAvailable = false;
+  private _loaded = false;
   // The database does not publish its system schemas one by one. An upgrade is noticed
   // when the database comes back up, on `database:schemas:ready` (a rolling update never
   // takes the peer down), and by a slow periodic refresh for whatever both missed.
@@ -64,22 +65,11 @@ export class TypeRegistry {
       .waitForExistence('database')
       .then(() => {
         this.dbAvailable = true;
-        this.grpcSdk
-          .database!.getSchemas()
-          .then(schemas => {
-            schemas.forEach(schema => {
-              this.removeHiddenFields(schema.fields);
-              this.schemaTypes.set(schema.name, {
-                fields: schema.fields,
-                hash: schema.fieldHash,
-              }); // gRPC fields = compiledFields
-            });
-          })
-          .catch(error => {
-            ConduitGrpcSdk.Logger.error(error);
-            // a failed first load is retried (debounced, a few attempts) like any refresh
-            this.refresher.trigger();
-          });
+        this.fetchSchemas().catch(error => {
+          ConduitGrpcSdk.Logger.error(error);
+          // a failed first load is retried (debounced, a few attempts) like any refresh
+          this.refresher.trigger();
+        });
         // a database restart (or upgrade) may have changed schemas without telling us
         const rose = createRiseDetector();
         this.grpcSdk.watchPeer(
@@ -96,13 +86,14 @@ export class TypeRegistry {
   private async fetchSchemas() {
     if (!this.dbAvailable) return;
     const schemas = await this.grpcSdk.database!.getSchemas();
-    // setType skips unchanged hashes
+    this._loaded = true;
+    // setType skips unchanged hashes, gRPC fields = compiledFields
     schemas.forEach(schema => this.setType(schema.name, schema.fields, schema.fieldHash));
   }
 
   setType(schemaName: string, schemaFields: ConduitModel, fieldHash: string) {
-    const typeUpdate = this.schemaTypes.get(schemaName)?.hash !== fieldHash;
-    if (!typeUpdate) return;
+    const current = this.schemaTypes.get(schemaName);
+    if (current && current.hash === fieldHash) return;
     this.removeHiddenFields(schemaFields);
     this.schemaTypes.set(schemaName, { fields: schemaFields, hash: fieldHash });
     if (this.requestedTypes.has(schemaName)) {
@@ -110,6 +101,11 @@ export class TypeRegistry {
         handler(schemaName, schemaFields);
       });
     }
+  }
+
+  /** Whether the types of the database were read: until then, any type can be missing. */
+  get loaded() {
+    return this._loaded;
   }
 
   getType(typeName: string) {
@@ -138,15 +134,24 @@ export class TypeRegistry {
 
   private removeHiddenFields(schemaFields: ConduitModel) {
     Object.keys(schemaFields).forEach(field => {
-      const targetObject: ConduitModelField | null = Array.isArray(schemaFields[field])
-        ? (schemaFields[field] as ConduitModelField[])[0]
-        : typeof schemaFields[field] === 'object'
-          ? (schemaFields[field] as ConduitModelField)
-          : null;
-      if (!targetObject) return;
-      if (targetObject.select !== false) {
-        this.removeHiddenFields(targetObject as ConduitModel);
-      } else {
+      const definition = schemaFields[field];
+      const targetObject = (Array.isArray(definition) ? definition[0] : definition) as
+        ConduitModelField | string | null;
+      if (!targetObject || typeof targetObject !== 'object') return;
+      // lists can declare it on their items
+      const item = Array.isArray(targetObject.type) ? targetObject.type[0] : undefined;
+      if (
+        targetObject.select === false ||
+        (item as ConduitModelField | undefined)?.select === false
+      ) {
+        delete schemaFields[field];
+        return;
+      }
+      if (Object.keys(targetObject).length === 0) return;
+      const isGroup = targetObject.type && typeof targetObject.type === 'object';
+      this.removeHiddenFields(targetObject as ConduitModel);
+      // a group without visible fields, also when `required` or a description is left
+      if (Object.keys(targetObject).length === 0 || (isGroup && !targetObject.type)) {
         delete schemaFields[field];
       }
     });

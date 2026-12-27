@@ -1,47 +1,26 @@
-import { Indexable } from '@conduitplatform/grpc-sdk';
+import { FieldsByTypeName } from 'graphql-parse-resolve-info';
 
-import * as deepdash from 'deepdash-es/standalone';
-
-function _extractNestedPopulation(path: string) {
-  const paths = path.split('.');
-  while (paths.indexOf('fieldsByTypeName') !== -1) {
-    paths.splice(paths.indexOf('fieldsByTypeName'), 2);
-  }
-  path = paths.join('.');
-  return path;
-}
-
+/**
+ * The paths of the relations in a selection, as `populate` takes them. The first level of
+ * an answer that is not a document itself holds the documents, e.g. `documents`.
+ */
 export function findPopulation(
-  fields: Indexable,
-  relations: string[],
+  selection: FieldsByTypeName,
+  relationFields: ReadonlySet<string>,
+  isDocument: boolean,
 ): string[] | undefined {
-  if (relations.length === 0) return undefined;
-  const result: string[] = [];
-  deepdash.eachDeep(
-    fields,
-    (value: Indexable, key: string, parent: Indexable, context: Indexable) => {
-      if (value.fieldsByTypeName) {
-        const keys = Object.keys(value.fieldsByTypeName);
-        if (
-          keys.length > 0 &&
-          relations.indexOf(keys[0]) !== -1 &&
-          result.indexOf(key) === -1 &&
-          (!context.obj[key] || context.obj[key].fieldsByTypeName[keys[0]])
-        ) {
-          let path = context._item.strPath;
-          path = path.split('.')[0];
-          if (context.obj[path]) {
-            result.push(
-              _extractNestedPopulation(
-                context._item.strPath.substring(context._item.strPath.indexOf('.') + 1),
-              ),
-            );
-          } else {
-            result.push(_extractNestedPopulation(context._item.strPath));
-          }
-        }
+  const paths = new Set<string>();
+  const visit = (types: FieldsByTypeName, parent: string[], isWrapper: boolean) => {
+    for (const [type, fields] of Object.entries(types)) {
+      for (const { name, fieldsByTypeName } of Object.values(fields)) {
+        if (Object.keys(fieldsByTypeName).length === 0) continue;
+        const isRelation = relationFields.has(`${type}.${name}`);
+        const path = isWrapper && !isRelation ? parent : [...parent, name];
+        if (isRelation) paths.add(path.join('.'));
+        visit(fieldsByTypeName, path, false);
       }
-    },
-  );
-  return result.length > 0 ? result : undefined;
+    }
+  };
+  visit(selection, [], !isDocument);
+  return paths.size > 0 ? [...paths] : undefined;
 }

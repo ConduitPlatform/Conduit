@@ -74,6 +74,14 @@ export class SwaggerParser extends ConduitParser<ParseResult, ProcessingObject> 
         res.type = 'object';
         res.properties = {};
         break;
+      // convict formats of config schemas
+      case 'Object' as TYPE:
+        res.type = 'object';
+        break;
+      case 'Array' as TYPE:
+        res.type = 'array';
+        res.items = {};
+        break;
       case TYPE.Date:
         res.type = 'string';
         res.format = 'date-time';
@@ -121,11 +129,11 @@ export class SwaggerParser extends ConduitParser<ParseResult, ProcessingObject> 
     value: any,
     isRequired: boolean = false,
     isArray: boolean,
-    parentField: string,
+    isWhole: boolean,
     description?: string,
     sourceField?: unknown,
   ): void {
-    if (!isArray && (name === value || name === parentField)) {
+    if (isWhole) {
       Object.keys(processingObject).forEach(field => {
         // @ts-ignore
         delete processingObject[field];
@@ -202,6 +210,9 @@ export class SwaggerParser extends ConduitParser<ParseResult, ProcessingObject> 
       // @ts-ignore
       items: super.arrayHandler(resolverName, name, value).properties[name],
     };
+    if ((sourceField as { nullable?: boolean })?.nullable) {
+      processingObject.properties[name].nullable = true;
+    }
     const v = (sourceField as { validate?: unknown })?.validate;
     applyOpenApiFieldValidation(
       processingObject.properties[name] as Record<string, unknown>,

@@ -15,6 +15,7 @@ import { ConduitMiddleware, MiddlewarePatch } from './interfaces/index.js';
 import { ConduitRoute } from './classes/index.js';
 import ObjectHash from 'object-hash';
 import { HermesErrorCodes } from './utils/errors.js';
+import { incrementRateLimit } from './utils/rateLimit.js';
 
 export type LocalMiddlewareHandler = (
   params: ConduitRouteParameters,
@@ -24,14 +25,12 @@ export abstract class ConduitRouter {
   protected _expressRouter?: Router;
   protected _middlewares?: { [field: string]: ConduitMiddleware };
   protected _registeredRoutes: Map<string, ConduitRoute>;
-  private _middlewareOwners: Map<string, string>;
   private _localMiddlewares: Map<string, LocalMiddlewareHandler> = new Map();
   private _refreshTimeout: NodeJS.Timeout | null = null;
   private _rateLimitRedis?: Redis | Cluster;
 
   protected constructor(private readonly grpcSdk: ConduitGrpcSdk) {
     this._registeredRoutes = new Map();
-    this._middlewareOwners = new Map();
   }
 
   createRouter() {
@@ -103,12 +102,11 @@ export abstract class ConduitRouter {
       );
   }
 
-  registerMiddleware(middleware: ConduitMiddleware, moduleUrl: string) {
+  registerMiddleware(middleware: ConduitMiddleware) {
     if (!this._middlewares) {
       this._middlewares = {};
     }
     this._middlewares[middleware.name] = middleware;
-    this._middlewareOwners.set(middleware.name, moduleUrl);
   }
 
   /**
@@ -117,8 +115,9 @@ export abstract class ConduitRouter {
    * (swallowed for the optional `name?` form). A returned object is shallow-cloned
    * before being merged into `params.context`, so a handler may safely return a cached
    * object. A local-only name has no owner and cannot be injected into a route via
-   * `filterMiddlewaresPatch` (it throws NOT_FOUND, as that only knows gRPC-registered
-   * middlewares); local middlewares must be named in the route's own middleware list.
+   * `ConduitRoutingController.filterMiddlewaresPatch` (it throws NOT_FOUND, as that only
+   * knows gRPC-registered middlewares); local middlewares must be named in the route's
+   * own middleware list.
    */
   registerLocalMiddleware(name: string, handler: LocalMiddlewareHandler) {
     this._localMiddlewares.set(name, handler);
@@ -147,14 +146,16 @@ export abstract class ConduitRouter {
             }),
         );
       } else if (!this._middlewares?.hasOwnProperty(middleware)) {
-        primaryPromise = Promise.reject(
-          new ConduitError(
+        // Chained: replacing the promise would leave an earlier rejection unhandled, which
+        // stops the process.
+        primaryPromise = primaryPromise.then(() => {
+          throw new ConduitError(
             'INTERNAL_SERVER_ERROR',
             500,
             'Middleware does not exist',
             HermesErrorCodes.INTERNAL_ERROR,
-          ),
-        );
+          );
+        });
       } else {
         primaryPromise = primaryPromise.then(() => {
           return this._middlewares![middleware].executeRequest.bind(
@@ -188,11 +189,9 @@ export abstract class ConduitRouter {
     const redis = (this._rateLimitRedis ??= this.grpcSdk.redisManager.getClient());
     let requests: number;
     try {
-      const count = await redis.incr(key);
+      const count = await incrementRateLimit(redis, key, resetInterval);
+      if (count === null) throw new Error('unexpected reply');
       requests = count;
-      if (count === 1) {
-        await redis.expire(key, resetInterval);
-      }
     } catch (err) {
       ConduitGrpcSdk.Logger.error(
         new Error(
@@ -229,7 +228,10 @@ export abstract class ConduitRouter {
       params.clientIp = ip;
       await this.checkRouteRateLimit(route, ip);
     }
-    await this.checkMiddlewares(params, route.middlewares);
+    // A router built before the last registration of the route holds the route it replaced
+    // until its refresh, which patches do not reach.
+    const registered = this._registeredRoutes.get(`${route.action}-${route.path}`);
+    await this.checkMiddlewares(params, (registered?.input ?? route).middlewares);
   }
 
   scheduleRouterRefresh() {
@@ -268,33 +270,6 @@ export abstract class ConduitRouter {
       routes.push({ action: conduitRoute.input.action, path: conduitRoute.input.path });
     }
     this.cleanupRoutes(routes);
-  }
-
-  /** Whether a middleware registered through gRPC by that name is currently known. */
-  hasMiddleware(name: string): boolean {
-    return (
-      !!this._middlewares && Object.prototype.hasOwnProperty.call(this._middlewares, name)
-    );
-  }
-
-  filterMiddlewaresPatch(
-    routeMiddlewares: string[],
-    patchMiddlewares: string[],
-    moduleUrl: string,
-  ) {
-    const injected = patchMiddlewares.filter(m => !routeMiddlewares.includes(m));
-    const removed = routeMiddlewares.filter(m => !patchMiddlewares.includes(m));
-    injected.forEach(m => {
-      if (!this._middlewares || !this._middlewares[m]) {
-        throw new GrpcError(status.NOT_FOUND, 'Middleware not registered');
-      }
-    });
-    removed.forEach(m => {
-      if (this._middlewareOwners.get(m) !== moduleUrl) {
-        throw new GrpcError(status.PERMISSION_DENIED, `Removal of ${m} not allowed`);
-      }
-    });
-    return [injected, removed];
   }
 
   protected findRoute(path: string, action: ConduitRouteActions): [string, ConduitRoute] {

@@ -319,10 +319,12 @@ export class RouteToToolConverter {
         };
       } catch (error) {
         const failure = toErrorResponse(error);
+        // the client may get a neutral text instead
+        const cause = failure.conduitCode ? undefined : (error as Error)?.message;
         ConduitGrpcSdk.Logger.error(
           `Error executing route ${routeInfo.input.path}: ${
             failure.conduitCode ? `[${failure.conduitCode}] ` : ''
-          }${failure.message}`,
+          }${cause ?? failure.message}`,
         );
 
         // Same shape as the REST error body, so an agent can branch on conduitCode.

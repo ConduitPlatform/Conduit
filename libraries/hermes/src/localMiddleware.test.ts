@@ -43,7 +43,7 @@ describe('local middlewares', () => {
   it('takes precedence over a gRPC middleware of the same name', async () => {
     const router = new TestRouter();
     const calls: string[] = [];
-    router.registerMiddleware(grpcMiddleware('auth', calls, { from: 'grpc' }), 'mod:1');
+    router.registerMiddleware(grpcMiddleware('auth', calls, { from: 'grpc' }));
     router.registerLocalMiddleware('auth', async () => {
       calls.push('local:auth');
       return { from: 'local' };
@@ -57,8 +57,8 @@ describe('local middlewares', () => {
   it('falls back to gRPC after unregisterLocalMiddleware and for other names', async () => {
     const router = new TestRouter();
     const calls: string[] = [];
-    router.registerMiddleware(grpcMiddleware('auth', calls, { from: 'grpc' }), 'mod:1');
-    router.registerMiddleware(grpcMiddleware('other', calls, { o: 1 }), 'mod:1');
+    router.registerMiddleware(grpcMiddleware('auth', calls, { from: 'grpc' }));
+    router.registerMiddleware(grpcMiddleware('other', calls, { o: 1 }));
     router.registerLocalMiddleware('auth', async () => ({ from: 'local' }));
     router.unregisterLocalMiddleware('auth');
     const params = makeParams();
@@ -89,7 +89,7 @@ describe('local middlewares', () => {
   it('local optional form also shadows a failing gRPC middleware', async () => {
     const router = new TestRouter();
     const calls: string[] = [];
-    router.registerMiddleware(grpcMiddleware('auth', calls, undefined, true), 'mod:1');
+    router.registerMiddleware(grpcMiddleware('auth', calls, undefined, true));
     router.registerLocalMiddleware('auth', async () => ({ ok: 1 }));
     const params = makeParams();
     await router.checkMiddlewares(params, ['auth?']);
@@ -101,6 +101,38 @@ describe('local middlewares', () => {
     const router = new TestRouter();
     await assert.rejects(router.checkMiddlewares(makeParams(), ['missing']));
   });
+
+  for (const chain of [
+    ['failing', 'missing'],
+    ['denying', 'missing'],
+    ['missing', 'alsoMissing'],
+  ]) {
+    it(`handles every rejection of a chain that fails twice: ${chain}`, async () => {
+      const router = new TestRouter();
+      const calls: string[] = [];
+      router.registerMiddleware(grpcMiddleware('failing', calls, undefined, true));
+      router.registerMiddleware(grpcMiddleware('last', calls));
+      router.registerLocalMiddleware('denying', async () => {
+        throw new Error('denied');
+      });
+      const unhandled: unknown[] = [];
+      const track = (err: unknown) => unhandled.push(err);
+      process.on('unhandledRejection', track);
+      try {
+        // the first failure answers, as in a chain without unregistered middlewares
+        const expected = { failing: /grpc failed/, denying: /denied/ }[chain[0]];
+        await assert.rejects(
+          router.checkMiddlewares(makeParams(), [...chain, 'last']),
+          expected ?? /Middleware does not exist/,
+        );
+        await new Promise(resolve => setImmediate(resolve));
+      } finally {
+        process.off('unhandledRejection', track);
+      }
+      assert.deepEqual(unhandled, []);
+      assert.ok(!calls.includes('grpc:last'));
+    });
+  }
 
   it('sync throw: required form rejects, optional form is swallowed', async () => {
     const router = new TestRouter();
