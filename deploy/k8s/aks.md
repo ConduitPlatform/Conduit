@@ -14,11 +14,12 @@
     - You can use either the `values.yaml` or the `values.dev.yaml` file. The difference is that .dev uses dev images,
       while the other uses the latest stable images.
     -   ⚠️ Make sure to change the hostnames in the ingress section to match your setup. ⚠️
-3. `helm install -f values.yaml conduit conduit-platform/conduit`
-4. Open the admin panel in your browser.
+3. With `values.yaml`, create the Secret described in it first. Then run
+   `helm install -f values.yaml conduit conduit-platform/conduit`
+4. Open the admin panel in your browser, over HTTPS. Log in as `admin` with the password that
+   `kubectl logs deploy/conduit-core | grep Password:` prints.
 
 ## Best practices
-- ⚠️Make sure to change your root admin password ASAP, so that your deployment is not compromised. ⚠️
 - We generally advise to set up Prometheus, Loki and your database using official charts and proper configuration.
   The default configurations of the chart are for development and demo purposes.
 

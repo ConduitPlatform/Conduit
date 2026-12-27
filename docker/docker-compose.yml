@@ -2,35 +2,34 @@
 # This compose file is primarily intended to be used with Conduit's CLI.
 # https://github.com/ConduitPlatform/CLI
 #
-# You may still invoke it manually, as long as you take care of the following requirements:
-# 1. Make sure you also retrieve the accompanying env file and config files.
-#    https://raw.githubusercontent.com/ConduitPlatform/Conduit/main/docker/.env
-#    https://raw.githubusercontent.com/ConduitPlatform/Conduit/main/docker/prometheus.cfg.yml
-#    https://raw.githubusercontent.com/ConduitPlatform/Conduit/main/docker/loki.cfg.yml
-# 2. Make sure the port values specified in the .env file are not currently in use.
-#    Otherwise, simply update the env values with any available port.
-# 3. Specify at least '--profile mongodb' or '--profile postgres'
-#    If you're going to use PostgreSQL, swap out 'DB_CONN_URI' in the '.env' file
-# 4. CORE_MASTER_KEY and GRPC_KEY are required and have no defaults. Generate each one
-#    with 'openssl rand -hex 32' and set it in '.env' (or export it) before starting.
+# You may still invoke it manually, from the 'docker' folder of a clone of the repository:
+#    ./setup-env.sh              (MongoDB)   or   ./setup-env.sh --postgres   (PostgreSQL)
+#    docker compose up -d
+#
+# 1. setup-env.sh creates '.env' from '.env.example' and generates the required secrets:
+#    CORE_MASTER_KEY, GRPC_KEY, DB_PASS and REDIS_PASSWORD have no defaults.
 #    GRPC_KEY is needed in every environment for modules to identify themselves;
 #    core and every module refuse to start in production without it.
-#    DB_USER, DB_PASS and REDIS_PASSWORD are required too ('openssl rand -hex 24').
+# 2. Make sure the ports in '.env' are not currently in use.
+#    Otherwise, simply update them with any available port.
+# 3. COMPOSE_PROFILES in '.env' selects the database container. '--profile' replaces it, so
+#    always pass '--profile mongodb' or '--profile postgres' together with any other profile.
+# 4. The images must match this file: IMAGE_TAG and UI_IMAGE_TAG in '.env'.
 # 5. Module gRPC ports are internal to the compose network and are not published.
 #    Published on all interfaces: admin API (ADMIN_HTTP_PORT/ADMIN_SOCKET_PORT),
-#    admin UI (UI_PORT), client API (CLIENT_HTTP_PORT/CLIENT_SOCKET_PORT).
+#    admin UI (UI_PORT), client API (CLIENT_HTTP_PORT/CLIENT_SOCKET_PORT),
+#    signed file URLs of local storage (STORAGE_HTTP_PORT).
 #    Published on 127.0.0.1 only: Redis, MongoDB/PostgreSQL, Prometheus, Loki.
 # 6. On first start, core generates a random initial 'admin' password and prints it
-#    once to its logs ('docker logs conduit', and Loki). You must change it on first login.
+#    once to its logs ('docker logs conduit | grep Password:'). You must change it on first login.
 # 7. Embeddings is opt-in and disabled by default.
-#    The embeddings image tag is not published until a compatible release exists.
+#    Its image has the same IMAGE_TAG as the others. Pass both profiles on upgrades too,
+#    otherwise the old embeddings container stays.
 #
-# Examples (with a non-empty GRPC_KEY and CORE_MASTER_KEY set):
-# docker compose --profile mongodb up
+# Embeddings (with a non-empty GRPC_KEY in '.env'):
 # docker compose --profile mongodb --profile embeddings up
 # ----------------------------------------------------------------------------------------------
 
-version: '3.9'
 networks:
   default:
     name: 'conduit'
@@ -53,17 +52,17 @@ services:
       - '${ADMIN_SOCKET_PORT:-3031}:3031'
     environment:
       REDIS_HOST: 'conduit-redis'
-      REDIS_PORT: '${REDIS_PORT:-6379}'
-      REDIS_PASSWORD: '${REDIS_PASSWORD:?}'
+      REDIS_PORT: '6379'
+      REDIS_PASSWORD: '${REDIS_PASSWORD:?run ./setup-env.sh first to generate .env}'
       REDIS_KEY_PREFIX: '${REDIS_KEY_PREFIX:-}'
-      MASTER_KEY: '${CORE_MASTER_KEY:?set CORE_MASTER_KEY (openssl rand -hex 32)}'
+      MASTER_KEY: '${CORE_MASTER_KEY:?run ./setup-env.sh first to generate .env}'
       GRPC_PORT: '${CORE_GRPC_PORT:-55152}'
-      ADMIN_HTTP_PORT: '${ADMIN_HTTP_PORT:-3030}'
-      ADMIN_SOCKET_PORT: '${ADMIN_SOCKET_PORT:-3031}'
-      __DEFAULT_HOST_URL: '${ADMIN_DEFAULT_HOST_URL:-http://localhost:3030}'
+      ADMIN_HTTP_PORT: '3030'
+      ADMIN_SOCKET_PORT: '3031'
+      __DEFAULT_HOST_URL: '${ADMIN_DEFAULT_HOST_URL:-http://localhost:${ADMIN_HTTP_PORT:-3030}}'
       METRICS_PORT: '9091'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
     networks:
       default:
         aliases:
@@ -81,8 +80,11 @@ services:
     ports:
       - '${UI_PORT:-8080}:8080'
     environment:
-      CONDUIT_URL: 'http://conduit:3030'
-      MASTER_KEY: '${CORE_MASTER_KEY:?set CORE_MASTER_KEY (openssl rand -hex 32)}'
+      PORT: '8080'
+      HOSTNAME: '0.0.0.0'
+      API_BASE_URL: 'http://conduit:3030'
+      ADMIN_SOCKET_URL: '${ADMIN_DEFAULT_SOCKET_URL:-http://localhost:${ADMIN_SOCKET_PORT:-3031}}'
+      MASTER_KEY: '${CORE_MASTER_KEY:?run ./setup-env.sh first to generate .env}'
       PROMETHEUS_URL: 'http://conduit-prometheus:9090'
       LOKI_URL: 'http://conduit-loki:3100'
 
@@ -116,9 +118,9 @@ services:
       GRPC_PORT: '${DB_GRPC_PORT:-55160}'
       METRICS_PORT: '9092'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
       DB_TYPE: '${DB_TYPE:-mongodb}'
-      DB_CONN_URI: '${DB_CONN_URI:-mongodb://${DB_USER:?set DB_USER}:${DB_PASS:?}@conduit-mongo:27017/conduit?authSource=admin&replicaSet=rs0}'
+      DB_CONN_URI: '${DB_CONN_URI:-mongodb://${DB_USER:?run ./setup-env.sh first to generate .env}:${DB_PASS:?run ./setup-env.sh first to generate .env}@conduit-mongo:27017/conduit?authSource=admin&replicaSet=rs0}'
     networks:
       default:
         aliases:
@@ -146,12 +148,12 @@ services:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-router:${ROUTER_GRPC_PORT:-55161}'
       GRPC_PORT: '${ROUTER_GRPC_PORT:-55161}'
-      __DEFAULT_HOST_URL: '${CLIENT_DEFAULT_HOST_URL:-http://localhost:3000}'
+      __DEFAULT_HOST_URL: '${CLIENT_DEFAULT_HOST_URL:-http://localhost:${CLIENT_HTTP_PORT:-3000}}'
       METRICS_PORT: '9093'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
-      CLIENT_HTTP_PORT: '${CLIENT_HTTP_PORT:-3000}'
-      CLIENT_SOCKET_PORT: '${CLIENT_SOCKET_PORT:-3001}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
+      CLIENT_HTTP_PORT: '3000'
+      CLIENT_SOCKET_PORT: '3001'
       # Client IP resolution (optional): see deploy/docker/README.md
       # TRUSTED_PROXY_CIDRS: '${TRUSTED_PROXY_CIDRS:-}'
       # TRUSTED_PROXY_HOPS: '${TRUSTED_PROXY_HOPS:-}'
@@ -182,7 +184,7 @@ services:
       GRPC_PORT: '${AUTHN_GRPC_PORT:-55162}'
       METRICS_PORT: '9094'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
     networks:
       default:
         aliases:
@@ -209,7 +211,7 @@ services:
       GRPC_PORT: '${AUTHZ_GRPC_PORT:-55169}'
       METRICS_PORT: '9191'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
     networks:
       default:
         aliases:
@@ -239,7 +241,7 @@ services:
       GRPC_PORT: '${CHAT_GRPC_PORT:-55163}'
       METRICS_PORT: '9095'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
     networks:
       default:
         aliases:
@@ -266,7 +268,7 @@ services:
       GRPC_PORT: '${COMMS_GRPC_PORT:-55164}'
       METRICS_PORT: '9096'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
     networks:
       default:
         aliases:
@@ -294,7 +296,7 @@ services:
       GRPC_PORT: '${EMBEDDINGS_GRPC_PORT:-55165}'
       METRICS_PORT: '9192'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
     networks:
       default:
         aliases:
@@ -316,13 +318,20 @@ services:
       - loki
     expose:
       - '${STORAGE_GRPC_PORT:-55168}'
+    ports:
+      # Uploads and downloads of the local provider. Its file URLs start with http://localhost:3100;
+      # for any other address, set local.httpBaseUrl in the storage settings.
+      - '${STORAGE_HTTP_PORT:-3100}:3100'
+    volumes:
+      # local.storagePath
+      - storage:/var/tmp
     environment:
       CONDUIT_SERVER: 'conduit:${CORE_GRPC_PORT:-55152}'
       SERVICE_URL: 'conduit-storage:${STORAGE_GRPC_PORT:-55168}'
       GRPC_PORT: '${STORAGE_GRPC_PORT:-55168}'
       METRICS_PORT: '9190'
       LOKI_URL: 'http://conduit-loki:3100'
-      GRPC_KEY: '${GRPC_KEY:?set GRPC_KEY (openssl rand -hex 32)}'
+      GRPC_KEY: '${GRPC_KEY:?run ./setup-env.sh first to generate .env}'
     networks:
       default:
         aliases:
@@ -341,7 +350,7 @@ services:
         'exec docker-entrypoint.sh redis-server --requirepass "$$REDIS_PASSWORD"', # ggignore
       ]
     environment:
-      REDIS_PASSWORD: '${REDIS_PASSWORD:?}'
+      REDIS_PASSWORD: '${REDIS_PASSWORD:?run ./setup-env.sh first to generate .env}'
     ports:
       - '127.0.0.1:${REDIS_PORT:-6379}:6379'
 
@@ -353,8 +362,8 @@ services:
       - '127.0.0.1:${DB_PORT:-27017}:27017'
     environment:
       MONGO_INITDB_DATABASE: 'conduit'
-      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:?set DB_USER}'
-      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:?}'
+      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:?run ./setup-env.sh first to generate .env}'
+      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:?run ./setup-env.sh first to generate .env}'
     profiles: ['mongodb']
     # Existing volumes created before rs0 will not elect a replica set.
     # Remove the mongo volume (or start with an empty data dir) if hello stays standalone.
@@ -381,14 +390,15 @@ services:
   mongo-init-replica:
     container_name: 'conduit-mongo-init'
     image: 'docker.io/library/mongo:8.0.40@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6'
-    restart: on-failure
+    # The script retries by itself. Compose would wait forever for a container that restarts.
+    restart: 'no'
     profiles: ['mongodb']
     depends_on:
       - mongodb
     environment:
       MONGO_HOST: 'conduit-mongo'
-      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:?set DB_USER}'
-      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:?}'
+      MONGO_INITDB_ROOT_USERNAME: '${DB_USER:?run ./setup-env.sh first to generate .env}'
+      MONGO_INITDB_ROOT_PASSWORD: '${DB_PASS:?run ./setup-env.sh first to generate .env}'
     volumes:
       - ./mongo/init-replica.sh:/init-replica.sh:ro
     command: ['bash', '/init-replica.sh']
@@ -405,8 +415,15 @@ services:
       - '127.0.0.1:${DB_PORT:-5432}:5432'
     environment:
       POSTGRES_DB: 'conduit'
-      POSTGRES_USER: '${DB_USER:?set DB_USER}'
-      POSTGRES_PASSWORD: '${DB_PASS:?}'
+      POSTGRES_USER: '${DB_USER:?run ./setup-env.sh first to generate .env}'
+      POSTGRES_PASSWORD: '${DB_PASS:?run ./setup-env.sh first to generate .env}'
+    healthcheck:
+      # Over TCP: the temporary server that creates the database only listens on the socket
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d conduit']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
     profiles: ['postgres']
     networks:
       default:
@@ -438,7 +455,7 @@ services:
     restart: unless-stopped
     command: ['-config.file=/etc/loki/loki-config.yaml']
     ports:
-      - '127.0.0.1:${LOKI_PORT:-3100}:3100'
+      - '127.0.0.1:${LOKI_PORT:-3101}:3100'
     networks:
       default:
         aliases:
@@ -458,4 +475,6 @@ volumes:
   prometheus:
     external: false
   loki:
+    external: false
+  storage:
     external: false

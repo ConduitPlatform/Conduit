@@ -11,17 +11,11 @@ global:
     tag: dev
     imagePullPolicy: Always
 install:
-  sms:
-    enabled: false
-  forms:
-    enabled: false
   authorization:
     enabled: true
   chat:
     enabled: false
-  notification:
-    enabled: true
-  email:
+  communications:
     enabled: true
   storage:
     enabled: false

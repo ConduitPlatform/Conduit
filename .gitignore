@@ -20,3 +20,6 @@
 .DS_Store
 **/env/
 pnpm-debug.log*
+/docker/.env
+/docker/.env.*
+!/docker/.env.example
