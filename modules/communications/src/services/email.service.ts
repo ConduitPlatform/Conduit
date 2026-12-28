@@ -1,7 +1,7 @@
 import { isEmpty, isNil } from 'lodash-es';
 import { EmailRecord, EmailTemplate } from '../models/index.js';
 import handlebars from 'handlebars';
-import { ConduitGrpcSdk, Indexable } from '@conduitplatform/grpc-sdk';
+import { ConduitGrpcSdk, Indexable, parseErrorPayload } from '@conduitplatform/grpc-sdk';
 import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import {
@@ -354,28 +354,45 @@ export class EmailService implements IChannel {
     const messageId = this.emailer!._transport?.getMessageId(sentMessageInfo);
 
     if (config.email?.storeEmails?.enabled) {
-      const emailRecId = await storeEmail(
-        this.grpcSdk,
-        messageId,
-        templateFound,
-        contentFileId,
-        {
-          body: bodyString,
-          subject: subjectString,
-          ...params,
-        },
-      ).catch(ModuleError.rethrow(errors.STORAGE_UNAVAILABLE));
-
-      if (messageId) {
-        const transport = config.email?.transport;
-        if (transport && !STATUS_UNSUPPORTED_TRANSPORTS.has(transport)) {
-          await QueueController.getInstance()
-            .addEmailStatusJob(messageId, emailRecId, 0, transport as Provider)
-            .catch(ModuleError.rethrow(errors.COMMUNICATIONS_DATABASE_ERROR));
-        }
-      }
+      // the email is already out: failing here would make callers treat it as unsent,
+      // send it again, or revoke the code or link it carries
+      await this.recordSentEmail(config, messageId, templateFound, contentFileId, {
+        body: bodyString,
+        subject: subjectString,
+        ...params,
+      }).catch(e => {
+        ConduitGrpcSdk.Logger.error(
+          `Email sent but not stored: ${parseErrorPayload(e).message}`,
+        );
+      });
     }
     return { messageId, ...sentMessageInfo };
+  }
+
+  /** Stores a sent email and, where the transport supports it, queues its status check. */
+  private async recordSentEmail(
+    config: Config,
+    messageId: string | undefined,
+    template: EmailTemplate | null,
+    contentFileId: string | undefined,
+    params: ISendEmailParams,
+  ) {
+    const emailRecId = await storeEmail(
+      this.grpcSdk,
+      messageId,
+      template,
+      contentFileId,
+      params,
+    );
+    const transport = config.email.transport;
+    if (messageId && transport && !STATUS_UNSUPPORTED_TRANSPORTS.has(transport)) {
+      await QueueController.getInstance().addEmailStatusJob(
+        messageId,
+        emailRecId,
+        0,
+        transport as Provider,
+      );
+    }
   }
 
   async resendEmail(emailRecordId: string) {
