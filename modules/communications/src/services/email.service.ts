@@ -1,7 +1,7 @@
 import { isEmpty, isNil } from 'lodash-es';
 import { EmailRecord, EmailTemplate } from '../models/index.js';
 import handlebars from 'handlebars';
-import { ConduitGrpcSdk, Indexable } from '@conduitplatform/grpc-sdk';
+import { ConduitGrpcSdk, Indexable, parseErrorPayload } from '@conduitplatform/grpc-sdk';
 import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../errors.js';
 import {
@@ -21,6 +21,8 @@ import { Config } from '../config/index.js';
 import { channelFailure, Provider } from '../utils/index.js';
 
 const STATUS_UNSUPPORTED_TRANSPORTS = new Set(['amazonSes', 'smtp', 'mock']);
+// well below what callers allow for a whole send (authentication: 20s)
+const RECORD_WAIT_MS = 2000;
 
 export interface IRegisterTemplateParams {
   name: string;
@@ -348,34 +350,80 @@ export class EmailService implements IChannel {
       builder.addAttachments(params.attachments as Attachment[]);
     }
 
-    const sentMessageInfo = await this.callTransport(() =>
-      this.emailer!.sendEmail(builder),
-    );
-    const messageId = this.emailer!._transport?.getMessageId(sentMessageInfo);
+    // onConfig can replace or clear the provider while the send is in flight
+    const emailer = this.emailer!;
+    const sentMessageInfo = await this.callTransport(() => emailer.sendEmail(builder));
+    const messageId = emailer._transport?.getMessageId(sentMessageInfo);
 
     if (config.email?.storeEmails?.enabled) {
-      const emailRecId = await storeEmail(
-        this.grpcSdk,
+      // the email is already out: failing or stalling here would make callers treat it
+      // as unsent, send it again, or revoke the code or link it carries
+      const recording = this.recordSentEmail(
+        config,
         messageId,
         templateFound,
         contentFileId,
-        {
-          body: bodyString,
-          subject: subjectString,
-          ...params,
-        },
-      ).catch(ModuleError.rethrow(errors.STORAGE_UNAVAILABLE));
-
-      if (messageId) {
-        const transport = config.email?.transport;
-        if (transport && !STATUS_UNSUPPORTED_TRANSPORTS.has(transport)) {
-          await QueueController.getInstance()
-            .addEmailStatusJob(messageId, emailRecId, 0, transport as Provider)
-            .catch(ModuleError.rethrow(errors.COMMUNICATIONS_DATABASE_ERROR));
-        }
-      }
+        { body: bodyString, subject: subjectString, ...params },
+      ).catch(e => {
+        ConduitGrpcSdk.Logger.error(
+          `Email sent but not stored: ${parseErrorPayload(e).message}`,
+        );
+      });
+      await this.waitForRecording(recording);
     }
     return { messageId, ...sentMessageInfo };
+  }
+
+  /** Stores a sent email and, where the transport supports it, queues its status check. */
+  private async recordSentEmail(
+    config: Config,
+    messageId: string | undefined,
+    template: EmailTemplate | null,
+    contentFileId: string | undefined,
+    params: ISendEmailParams,
+  ) {
+    const emailRecId = await storeEmail(
+      this.grpcSdk,
+      messageId,
+      template,
+      contentFileId,
+      params,
+    );
+    const transport = config.email.transport;
+    if (messageId && transport && !STATUS_UNSUPPORTED_TRANSPORTS.has(transport)) {
+      try {
+        await QueueController.getInstance().addEmailStatusJob(
+          messageId,
+          emailRecId,
+          0,
+          transport as Provider,
+        );
+      } catch (e) {
+        ConduitGrpcSdk.Logger.error(
+          `Email stored but its status check was not queued: ${
+            parseErrorPayload(e).message
+          }`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Waits for the recording of a sent email, up to RECORD_WAIT_MS: a stalled upload or an
+   * unreachable Redis may never settle. The recording carries on in the background.
+   */
+  private async waitForRecording(recording: Promise<void>) {
+    let timer: NodeJS.Timeout | undefined;
+    const limit = new Promise<void>(resolve => {
+      timer = setTimeout(() => {
+        ConduitGrpcSdk.Logger.warn(
+          `Email sent, but recording it is still pending after ${RECORD_WAIT_MS}ms`,
+        );
+        resolve();
+      }, RECORD_WAIT_MS);
+    });
+    await Promise.race([recording, limit]);
+    clearTimeout(timer);
   }
 
   async resendEmail(emailRecordId: string) {

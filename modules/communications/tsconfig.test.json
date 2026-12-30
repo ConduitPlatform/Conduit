@@ -12,7 +12,9 @@
     "src/config/legacyConfigMigration.ts",
     "src/config/legacyConfigMigration.test.ts",
     "src/providers/push/utils/normalizePrivateKey.ts",
-    "src/providers/push/utils/normalizePrivateKey.test.ts"
+    "src/providers/push/utils/normalizePrivateKey.test.ts",
+    "src/services/email.service.test.ts",
+    "src/types/*.d.ts"
   ],
   "exclude": []
 }
