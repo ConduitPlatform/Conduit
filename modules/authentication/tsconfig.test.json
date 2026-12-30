@@ -88,6 +88,7 @@
     "src/handlers/sudo.service.test.ts",
     "src/handlers/common.handlers.test.ts",
     "src/handlers/team.handlers.test.ts",
+    "src/handlers/inviteOnly.handlers.test.ts",
     "src/admin/signingKeys.test.ts",
     "src/utils/refreshTokenMigration.test.ts",
     "src/handlers/tokenClaims.logic.ts",
