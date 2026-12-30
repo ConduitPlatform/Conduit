@@ -53,12 +53,21 @@ function readEnv(cwd) {
 
 for (const file of FILES) {
   test(`${file} refuses to start without .env and names the script`, () => {
-    const { status, stderr } = render(checkout(), file);
+    const cwd = checkout();
+    const { status, stderr } = render(cwd, file);
     assert.notEqual(status, 0);
-    assert.match(
-      stderr,
-      /CORE_MASTER_KEY is missing a value: run \.\/setup-env\.sh first/,
+    // Compose names any one of the missing variables, not always the same
+    assert.match(stderr, /[A-Z_]+ is missing a value: run \.\/setup-env\.sh first/);
+    const text = readFileSync(join(cwd, file), 'utf8');
+    const required = [...text.matchAll(/\$\{([A-Z_]+):\?([^}]*)\}/g)];
+    const names = new Set(required.map(([, name]) => name));
+    assert.deepEqual(
+      SECRETS.filter(name => !names.has(name)),
+      [],
     );
+    for (const [, name, message] of required) {
+      assert.match(message, /^run \.\/setup-env\.sh first/, name);
+    }
   });
 
   test(`${file} is complete after setup-env.sh`, () => {
