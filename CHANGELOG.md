@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [0.17.0-alpha.15](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.14...v0.17.0-alpha.15) (2026-12-30)
+
+
+### Features
+
+* **authentication:** oauth/oidc server and conduit oauth connections ([#1721](https://github.com/ConduitPlatform/Conduit/issues/1721)) ([e0dfb83](https://github.com/ConduitPlatform/Conduit/commit/e0dfb83aa7f759214cc3a4088333d075e43a86af))
+* **database:** filter list routes by listed fields and limit the size of a response ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([d6c5b45](https://github.com/ConduitPlatform/Conduit/commit/d6c5b4591aa83b759839550a84be1fa619185410))
+
+
+### Bug Fixes
+
+* **authentication:** enforce invite-only registration for empty tokens and wallets ([#1730](https://github.com/ConduitPlatform/Conduit/issues/1730)) ([7f90a78](https://github.com/ConduitPlatform/Conduit/commit/7f90a78f42bd23200b79816cb49ddf3faa7eab8f))
+* **authentication:** finish interrupted moves and deletions of users and teams ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([5dbd85e](https://github.com/ConduitPlatform/Conduit/commit/5dbd85e74268324b8fd3c54e4673db55ec888fe4))
+* **authentication:** verify Apple identity tokens as RS256 ([#1726](https://github.com/ConduitPlatform/Conduit/issues/1726)) ([3191ccc](https://github.com/ConduitPlatform/Conduit/commit/3191ccc9a0181d7ff67690cb0027738e80e66cf8))
+* **authorization:** keep the index complete when relations and definitions change ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([e8146cb](https://github.com/ConduitPlatform/Conduit/commit/e8146cb83321d5f154564b6b7346a753fa5d8406))
+* **chat,communications,functions,storage:** correct routes, definitions and stored values ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([52cb4ba](https://github.com/ConduitPlatform/Conduit/commit/52cb4ba19c594c18d3af090354e65241c3accc8b))
+* **communications:** keep a sent email successful when storing it fails ([#1727](https://github.com/ConduitPlatform/Conduit/issues/1727)) ([860494b](https://github.com/ConduitPlatform/Conduit/commit/860494b1e0301b49ff430b0f8400cf2960f779d1))
+* **database:** align the SQL engines and MongoDB ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([fb73518](https://github.com/ConduitPlatform/Conduit/commit/fb73518a7e486e3f1ddb2aa488c1343264d21b56))
+* **docker:** generate the secrets and describe the upgrade ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([79b0bd3](https://github.com/ConduitPlatform/Conduit/commit/79b0bd35b2e2ffa8f1986327cacaf3c801e59e5b))
+* **grpc-sdk,module-tools:** reconnect to restarted modules and keep stored settings ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([ce7b0d2](https://github.com/ConduitPlatform/Conduit/commit/ce7b0d225463759c4a1348589a2b1d92ed09ab88))
+* **hermes:** correct GraphQL, REST and socket routing ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([030e7f9](https://github.com/ConduitPlatform/Conduit/commit/030e7f9862904fe0bb797d43e7007bd81b6badd8))
+* **router,core:** keep routes, middlewares and settings when modules register again ([#1731](https://github.com/ConduitPlatform/Conduit/issues/1731)) ([9230356](https://github.com/ConduitPlatform/Conduit/commit/923035612818ccbcd84e4a389f9e72c9cacad940))
+
 ## [0.17.0-alpha.14](https://github.com/ConduitPlatform/Conduit/compare/v0.17.0-alpha.13...v0.17.0-alpha.14) (2026-12-21)
 
 
