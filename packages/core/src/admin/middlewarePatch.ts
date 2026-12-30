@@ -90,8 +90,8 @@ export function storedAfterPatch(
 ): StoredMiddleware[] {
   const kept = (current ?? [])
     .filter(row => !removed.includes(row.middleware))
-    // a row the chain does not hold (its middleware is not registered here) keeps its
-    // position: -1 would make every replica ignore it from then on
+    // a row the chain does not hold keeps its position: -1 would make every replica
+    // ignore it from then on
     .map(row => {
       const position = middlewares.indexOf(row.middleware);
       return { ...row, position: position < 0 ? row.position : position };
@@ -109,8 +109,8 @@ export function storedAfterPatch(
 export interface PatchFilter {
   /** Whether a middleware of that name is registered right now. */
   isRegistered?: (name: string) => boolean;
-  /** A stored middleware was left out because it is not registered. */
-  onSkipped?: (name: string) => void;
+  /** A stored middleware is not registered: the route answers 500 until it is. */
+  onUnregistered?: (name: string, route: string) => void;
   /** Stored removals and orders; none when absent (older data, or not loaded). */
   chains?: StoredChainIndex | null;
 }
@@ -127,19 +127,16 @@ export function withStoredPatch<T extends RouteLike>(
   return routes.map(route => {
     const options = route.options;
     if (!options?.path || !options.action) return route;
-    let stored = index.get(routeKey(options.action, options.path));
-    // A middleware nobody provides (its module is not registered) would make the route
-    // answer 500 until it is: it is left to the apply run, which retries on NOT_FOUND.
-    // Left out here the same way on every replay, so that the comparison stays stable.
-    if (stored && filter?.isRegistered) {
-      const usable = stored.filter(row => {
-        if (filter.isRegistered!(row.middleware)) return true;
-        filter.onSkipped?.(row.middleware);
-        return false;
-      });
-      stored = usable;
+    const key = routeKey(options.action, options.path);
+    const stored = index.get(key);
+    // A middleware nobody provides (its module has not registered yet) stays in the chain:
+    // the route answers 500 until it is there, rather than without e.g. authentication.
+    for (const { middleware } of stored ?? []) {
+      if (filter?.isRegistered?.(middleware) === false) {
+        filter.onUnregistered?.(middleware, key);
+      }
     }
-    const chain = filter?.chains?.get(routeKey(options.action, options.path));
+    const chain = filter?.chains?.get(key);
     if ((!stored || stored.length === 0) && !chain) return route;
     const middlewares = effectiveChain(options.middlewares, stored, chain);
     if (isDeepStrictEqual(middlewares, options.middlewares ?? [])) return route;
@@ -187,20 +184,11 @@ export function planRegistration<T extends RouteLike>(
   if (!index) {
     return { routes: [...incoming], changed: true, needsApply: true };
   }
-  let skipped = false;
-  const routes = withStoredPatch(incoming, index, {
-    isRegistered: filter?.isRegistered,
-    chains: filter?.chains,
-    onSkipped: name => {
-      skipped = true;
-      filter?.onSkipped?.(name);
-    },
-  });
+  const routes = withStoredPatch(incoming, index, filter);
   return {
     routes,
     changed: held === undefined || !sameRoutes(held, routes),
-    // a left-out middleware is for the apply run to add once it is registered
-    needsApply: skipped,
+    needsApply: false,
   };
 }
 
@@ -237,14 +225,6 @@ export function sameStoredRows(
   return rowsSignature(a) === rowsSignature(b);
 }
 
-/** Names of stored middlewares that are not registered (yet): the ones a reapply leaves out. */
-export function unregisteredStored(
-  rows: readonly Pick<StoredMiddleware, 'middleware'>[] | undefined,
-  isRegistered: (name: string) => boolean,
-): string[] {
-  return (rows ?? []).map(row => row.middleware).filter(name => !isRegistered(name));
-}
-
 /**
  * Route keys whose stored rows differ between two copies: added, changed or removed.
  * Without a previous copy (first load) nothing is reported; the apply run covers that.
@@ -273,66 +253,35 @@ export function changedStoredKeys(
  * The chain a route must serve after its stored rows went from `previous` to `next`,
  * or null when it already does. The registered chain is the current one without the
  * previously stored middlewares (they are what the patch put there), so a removed or
- * changed row is reverted and an unchanged one is not applied twice. Stored
- * middlewares that are not registered are left out, as on registration.
+ * changed row is reverted and an unchanged one is not applied twice.
  */
 export function reappliedChain(
   current: readonly string[] | undefined,
   previous: readonly StoredMiddleware[] | undefined,
   next: readonly StoredMiddleware[] | undefined,
-  isRegistered?: (name: string) => boolean,
   chains?: { previous?: StoredChain; next?: StoredChain },
   /** The chain the module registered, when this replica holds it. */
   declared?: readonly string[],
 ): string[] | null {
-  const patched = previouslyPatched(previous, next, isRegistered);
   // The current chain may already hold the next rows' middlewares (it came over the bus
   // from the sender): they are no more base than the previous rows' are.
-  const usable = (next ?? []).filter(
-    row => !isRegistered || isRegistered(row.middleware),
-  );
   const base = declared
     ? unique(declared)
-    : reconstructedBase(current, previous, patched, usable, chains);
-  const chain = effectiveChain(base, usable, chains?.next);
+    : reconstructedBase(current, previous, next ?? [], chains);
+  const chain = effectiveChain(base, next, chains?.next);
   return isDeepStrictEqual(chain, current ?? []) ? null : chain;
-}
-
-/**
- * The middlewares the previous rows put on the route. A row that is still stored but
- * not registered here was left out, so a same-named middleware in the chain is not what
- * that row put there (the module's own): it is kept. A row that is gone is subtracted
- * whether registered or not, so that a middleware whose module went away is cleaned off
- * the route.
- */
-function previouslyPatched(
-  previous: readonly StoredMiddleware[] | undefined,
-  next: readonly StoredMiddleware[] | undefined,
-  isRegistered?: (name: string) => boolean,
-): Set<string> {
-  const stillStored = new Set((next ?? []).map(row => row.middleware));
-  return new Set(
-    (previous ?? [])
-      .filter(
-        row =>
-          !isRegistered ||
-          isRegistered(row.middleware) ||
-          !stillStored.has(row.middleware),
-      )
-      .map(row => row.middleware),
-  );
 }
 
 /** The registered chain, worked out from the current one when the module's is unknown. */
 function reconstructedBase(
   current: readonly string[] | undefined,
   previous: readonly StoredMiddleware[] | undefined,
-  patched: ReadonlySet<string>,
-  usable: readonly StoredMiddleware[],
+  next: readonly StoredMiddleware[],
   chains: { previous?: StoredChain; next?: StoredChain } | undefined,
 ): string[] {
   const hint = recordHint(chains);
-  const rowNames = usable.map(row => row.middleware);
+  const rowNames = next.map(row => row.middleware);
+  const patched = (previous ?? []).map(row => row.middleware);
   const base = reconstructBase(current, [...patched, ...rowNames], hint);
   if (chains?.next?.base?.length) {
     restoreDeclaredNames(base, previous, rowNames, chains.next);
@@ -637,12 +586,15 @@ export function splitOwnRemovals(
   rows: readonly StoredMiddleware[] | undefined,
   caller: string,
   base: readonly string[] = [],
+  mayDeleteRow: (row: StoredMiddleware) => boolean = () => false,
 ): { route: string[]; own: string[] } {
   const own = (route ?? []).filter(
     name =>
       !patch.includes(name) &&
       !base.includes(name) &&
-      (rows ?? []).some(row => row.middleware === name && row.owner === caller),
+      (rows ?? []).some(
+        row => row.middleware === name && (row.owner === caller || mayDeleteRow(row)),
+      ),
   );
   return { route: (route ?? []).filter(name => !own.includes(name)), own };
 }
@@ -680,25 +632,24 @@ export function planMiddlewarePatch(args: {
   stored: { rows: readonly StoredMiddleware[]; record?: StoredChain };
   /** The chain the module registered, when this replica holds it. */
   declared?: readonly string[];
-  isRegistered?: (name: string) => boolean;
+  /** Whether the caller may delete a row it does not own; its own it always may. */
+  mayDeleteRow?: (row: StoredMiddleware) => boolean;
   check: (route: string[], patch: string[], caller: string) => [string[], string[]];
 }): MiddlewarePatchPlan {
   const { path, action, served, stored, held, caller } = args;
   const patch = [...args.patch];
-  const usable = (rows: readonly StoredMiddleware[] | undefined) =>
-    (rows ?? []).filter(row => !args.isRegistered || args.isRegistered(row.middleware));
   const base = reconstructBase(
     served,
     (held.rows ?? []).map(row => row.middleware),
     held.record,
     args.declared,
   );
-  const fromStored = effectiveChain(base, usable(stored.rows), stored.record);
+  const fromStored = effectiveChain(base, stored.rows, stored.record);
   // With the registered chain known the stored data alone decide what the route serves:
   // `served` may be stale (a state entry written before a release, a registration taken
   // as sent) and must not stand in for it. Without it the copy is all there is to go by,
   // and when it agrees with the database the served chain stands as it is.
-  const fromHeld = effectiveChain(base, usable(held.rows), held.record);
+  const fromHeld = effectiveChain(base, held.rows, held.record);
   const current =
     args.declared || !isDeepStrictEqual(fromHeld, fromStored) ? fromStored : [...served];
   // Without the registered chain a row hides whether the module declares the name too:
@@ -729,6 +680,7 @@ export function planMiddlewarePatch(args: {
     stored.rows,
     caller,
     unknownBase ? unique([...base, ...kept]) : base,
+    args.mayDeleteRow,
   );
   const patched = [...patch];
   for (const name of kept) placeAfterAnchor(patched, name, current);
@@ -1264,7 +1216,10 @@ export class RouteRegistry {
   // path, each with its own chain; insertion order is the order of registration
   private chains = new Map<string, Map<string, string[]>>();
   private seq = new Map<string, number>();
-  private pending = new Map<string, { token: number; observed: EntryToken }>();
+  // the latest registration a module made here, by url (not one taken from elsewhere)
+  private registeredHere = new Map<string, number>();
+  // `observed`: what the state held then, undefined as long as this replica never saw it
+  private pending = new Map<string, { token: number; observed?: EntryToken }>();
   private seen = new Map<string, EntryToken>();
   private highest = new Map<string, number>();
   // the token of the entry the held copy is known to be (settled, taken or written)
@@ -1289,6 +1244,14 @@ export class RouteRegistry {
   /** Identifies the latest registration of a url, for `settled`, `observe` and `abandon`. */
   tokenOf(url: string): number {
     return this.seq.get(url) ?? 0;
+  }
+
+  /**
+   * The module registered here again after the registration `token`. State writes wait for
+   * a lock that does not keep their order, so the older one must not be written then.
+   */
+  superseded(url: string, token: number): boolean {
+    return (this.registeredHere.get(url) ?? 0) > token;
   }
 
   /** The registrations of every url now, to tell later which moved (see `moved`). */
@@ -1356,7 +1319,8 @@ export class RouteRegistry {
       this.see(url, at);
       this.heldAt.set(url, at);
     } else {
-      this.pending.set(url, { token, observed: this.seen.get(url) ?? 'absent' });
+      this.registeredHere.set(url, token);
+      this.pending.set(url, { token, observed: this.seen.get(url) });
       this.heldAt.delete(url);
     }
     // the latest registration is the last in the order
@@ -1419,6 +1383,10 @@ export class RouteRegistry {
     if (this.seq.get(url) === token) {
       this.pending.delete(url);
       this.heldAt.set(url, written);
+    } else {
+      // the module registered here again meanwhile: that one is made on what was written
+      const later = this.pending.get(url);
+      if (later) later.observed = written;
     }
     this.see(url, written);
   }
@@ -1446,7 +1414,11 @@ export class RouteRegistry {
   ) {
     const byUrl = new Map(entries.map(entry => [entry?.url, entry]));
     for (const url of held) {
-      if (!skip?.has(url)) this.see(url, entryToken(byUrl.get(url)));
+      if (skip?.has(url)) continue;
+      const token = entryToken(byUrl.get(url));
+      this.see(url, token);
+      const pending = this.pending.get(url);
+      if (pending) pending.observed ??= token;
     }
   }
 
@@ -1454,14 +1426,18 @@ export class RouteRegistry {
    * The action for the entry of a held url. A rollback is only acted on when the held
    * copy is one this replica knows to be the state's as of the token it saw (settled,
    * taken or written at it); otherwise the entry is taken, as for any other difference.
+   * A registration whose write failed before this replica saw the state is made on the
+   * first entry found: that is usually the one of the version that ran before.
    */
   reconcile(url: string, entry: EntryToken, differs: boolean): ReconcileAction {
     const seen = this.seen.get(url);
     const known = typeof seen === 'number' && this.heldAt.get(url) === seen;
+    const pending = this.pending.get(url);
+    if (pending) pending.observed ??= entry;
     const action = reconcileAction({
       entry,
       differs,
-      pending: this.pending.get(url)?.observed,
+      pending: pending?.observed,
       seen: known ? seen : undefined,
     });
     // what is held is what the entry says

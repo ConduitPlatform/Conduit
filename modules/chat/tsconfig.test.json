@@ -20,7 +20,9 @@
     "src/utils/populate.ts",
     "src/utils/populate.test.ts",
     "src/utils/attachments.ts",
-    "src/utils/attachments.test.ts"
+    "src/utils/attachments.test.ts",
+    "src/routes/index.ts",
+    "src/routes/getMessages.test.ts"
   ],
   "exclude": []
 }

@@ -3,6 +3,7 @@ import {
   ConduitModel,
   ConduitSchemaOptions,
   DatabaseProvider,
+  SQLDataType,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
@@ -19,6 +20,7 @@ const schema: ConduitModel = {
   },
   message: {
     type: TYPE.String,
+    sqlType: SQLDataType.TEXT,
     required: false,
   },
   files: [

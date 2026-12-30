@@ -37,7 +37,7 @@ sh <(curl -s https://getconduit.dev/bootstrap)
 Once your deployment is ready, your web browser will automatically redirect you to your administration dashboard.<br />
 Depending on your environment, it may take a few seconds for the page to become responsive.
 
-Initial Credentials: username `admin`, with a random password printed once to the core container logs (`docker logs conduit`). You will be asked to change it on first login.<br />
+Initial Credentials: username `admin`, with a random password printed once to the core container logs (`docker logs conduit | grep Password:`). You will be asked to change it on first login.<br />
 Once logged-in, you may check out your APIs' generated route documentation through the `Swagger` and `GraphQL` elements.
 
 <p align="center"><a href="https://getconduit.dev/docs/cli">Find out more regarding Conduit's CLI</a></p>
@@ -57,13 +57,11 @@ Can't find what you're interested in? Shoot us a message [on Discord](https://di
 - [Authentication](https://getconduit.dev/docs/modules/authentication) - Authenticate your users using a plethora of sign-in methods.
 - [Authorization](https://getconduit.dev/docs/modules/authorization) - Configure resource authorization rules that meet your needs.
 - [Chat](https://getconduit.dev/docs/modules/chat) - Build realtime chat applications.
-- [Database](https://getconduit.dev/docs/modules/database) - Create schemas with auto-generated CRUD and Query-based functional endpoints. Supports MongoDB and PostgreSQL.
-- [Email](https://getconduit.dev/docs/modules/email) - Send emails using multiple supported providers.
+- [Communications](https://getconduit.dev/docs/modules/communications) - Send emails, push notifications and text messages using multiple supported providers.
+- [Database](https://getconduit.dev/docs/modules/database) - Create schemas with auto-generated CRUD and Query-based functional endpoints. Supports MongoDB, PostgreSQL, MySQL, MariaDB and SQLite.
 - [Embeddings](modules/embeddings) - Opt-in text-to-vector generation and semantic search. Disabled by default; not included in standalone v1. See the [rollout runbook](deploy/embeddings.md).
-- [Forms](https://getconduit.dev/docs/modules/forms) - Submit forms and have responses forwarded to an email address.
-- [PushNotifications](https://getconduit.dev/docs/modules/push-notifications) - Send push notifications to your users.
+- [Functions](https://getconduit.dev/docs/modules/functions) - Run your own JavaScript on HTTP routes, webhooks, sockets, middleware and bus events.
 - [Router](https://getconduit.dev/docs/modules/router) - Seamlessly expose REST, GraphQL and WebSockets APIs with auto-generated endpoint documentation.
-- [SMS](https://getconduit.dev/docs/modules/sms) - Send text messages and expand user authentication with 2FA.
 - [Storage](https://getconduit.dev/docs/modules/storage) - Online storage using multiple cloud providers.
 
 # Running from Source 🔨
@@ -81,3 +79,7 @@ We built Conduit cause we felt like none of the already available options seemed
 Then we made it open-source so that everyone can use and extend it however they see fit.
 
 If you enjoy building awesome things and want to support the project, check out our [Contributing Guide](https://github.com/ConduitPlatform/Conduit/blob/main/.github/CONTRIBUTING.md) to find out how to get started.
+
+# Security 🔒
+
+Found a vulnerability? Please report it privately, as described in our [Security Policy](SECURITY.md).

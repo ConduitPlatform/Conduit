@@ -301,6 +301,7 @@ function validateCrudOperations(crudOperations: CrudOperations) {
     const config = operationConfig as CrudOperationConfig;
 
     Object.keys(config).forEach(opField => {
+      if (op === 'read' && opField === 'filterableFields') return; // see listFilters.ts
       if (opField !== 'enabled' && opField !== 'authenticated') {
         throw new ModuleError({
           ...errors.SCHEMA_OPTIONS_INVALID,

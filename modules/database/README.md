@@ -1,5 +1,16 @@
 # Database Module
 
+Environment variables, migrations, live updates and list filters are documented in
+[README.mdx](README.mdx).
+
+## Live Updates
+
+The module can tell clients over Socket.IO when documents change, on MongoDB (replica set or sharded cluster)
+and PostgreSQL (`wal_level=logical`). Set `realtime.enabled` in the module config and
+`modelOptions.conduit.realtime.enabled` on each schema. Clients then connect to the `/database/` namespace, send
+`subscribe({ schema, documentId? })` and receive `change` events without document fields. See
+[Live updates](README.mdx#live-updates) for the requirements, permissions and limits.
+
 ## Vector Search
 
 Conduit supports provider-neutral vector storage and search through `TYPE.Vector`,

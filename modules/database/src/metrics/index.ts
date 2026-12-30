@@ -16,6 +16,14 @@ export default {
   //     help: 'Tracks the total number of database query errors',
   //   },
   // },
+  oversizedResponses: {
+    type: MetricType.Counter,
+    config: {
+      name: 'database_oversized_responses_total',
+      help: 'Tracks reads with a large result, and those that failed because of its size',
+      labelNames: ['operation', 'outcome'],
+    },
+  },
   registeredSchemas: {
     type: MetricType.Gauge,
     config: {

@@ -101,8 +101,8 @@ const schemaOptions: ConduitSchemaOptions = {
       ],
     },
     {
-      // `_id` last: the connection job pages children by `_id` within one
-      // (entityType, entityId, entityPermission), so the scan is index-ordered.
+      // The connection job of versions up to 0.17.0-alpha.14 pages children by it, which
+      // matters while both versions run. Now it only finds the rows of an `entityType`.
       fields: ['entityType', 'entityId', 'entityPermission', '_id'],
       types: [
         CompatibleIndexType.Ascending,
@@ -141,6 +141,19 @@ export class ObjectIndex extends ConduitActiveSchema<ObjectIndex> {
 
   private constructor(database: DatabaseProvider) {
     super(database, ObjectIndex.name, schema, schemaOptions, collectionName);
+  }
+
+  /**
+   * MySQL and MariaDB limit an index to 3072 bytes, which three utf8mb4 strings take up.
+   * InnoDB ends every index with the primary key, so they lose nothing without `_id`.
+   * Call before registering the schema.
+   */
+  static fitIndexes(databaseType: string) {
+    if (databaseType !== 'mysql' && databaseType !== 'mariadb') return;
+    schemaOptions.indexes = schemaOptions.indexes?.map(index => {
+      const fields = index.fields.filter(field => field !== '_id');
+      return { ...index, fields, types: fields.map(() => CompatibleIndexType.Ascending) };
+    });
   }
 
   static getInstance(database?: DatabaseProvider) {

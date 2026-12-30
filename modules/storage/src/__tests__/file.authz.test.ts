@@ -10,6 +10,7 @@ import {
 import { ConfigController } from '@conduitplatform/module-tools';
 import { _StorageContainer, _StorageFolder, File } from '../models/index.js';
 import { FileHandlers } from '../handlers/file.js';
+import { AdminFileHandlers } from '../admin/adminFile.js';
 import { storeNewFile } from '../utils/index.js';
 
 const originalConfig = ConfigController.getInstance().config;
@@ -261,6 +262,57 @@ describe('gRPC deleteFile id', () => {
     assert.equal(result.success, true);
     assert.equal(deletedId, 'grpc-file');
   });
+});
+
+describe('a file deletion that failed', () => {
+  for (const [caller, Handlers] of [
+    ['a user', FileHandlers],
+    ['an admin', AdminFileHandlers],
+  ] as const) {
+    for (const failing of ['provider', 'relations', 'document']) {
+      it(`can be repeated by ${caller} (${failing})`, async () => {
+        ConfigController.getInstance().config = {
+          authorization: { enabled: true },
+          defaultContainer: 'conduit',
+        };
+        const stored = new Set(['provider', 'relations', 'document']);
+        let fails = true;
+        const remove = async (what: string) => {
+          if (what === failing && fails) {
+            fails = false;
+            throw new Error(`${what} unavailable`);
+          }
+          stored.delete(what);
+          return true;
+        };
+        const file = { _id: 'f1', container: 'c', folder: '/', name: 'a.txt', size: 1 };
+        File.getInstance = (() => ({
+          findOne: async () => (stored.has('document') ? file : null),
+          deleteOne: () => remove('document'),
+        })) as unknown as typeof File.getInstance;
+        const grpcSdk = {
+          databaseProvider: {},
+          authorization: {
+            can: async () => ({ allow: stored.has('relations') }),
+            deleteAllRelations: () => remove('relations'),
+          },
+        } as unknown as ConduitGrpcSdk;
+        const storage = { container: () => ({ delete: () => remove('provider') }) };
+        const deletion = () =>
+          new Handlers(grpcSdk, storage as never).deleteFile(
+            request({ params: { id: 'f1' }, context: { user: { _id: 'u1' } } }),
+          );
+        await assert.rejects(deletion);
+        // Without the last step nobody is related to the file, so only an admin can.
+        if (failing === 'document' && Handlers === FileHandlers) {
+          assert.deepEqual([...stored], ['document']);
+          return;
+        }
+        assert.deepEqual(await deletion(), { success: true });
+        assert.deepEqual([...stored], []);
+      });
+    }
+  }
 });
 
 describe('scope and team', () => {

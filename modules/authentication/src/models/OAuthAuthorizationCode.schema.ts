@@ -2,6 +2,7 @@ import {
   CompatibleIndexType,
   ConduitModel,
   DatabaseProvider,
+  SQLDataType,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
@@ -17,9 +18,9 @@ const schema: ConduitModel = {
   user: { type: TYPE.ObjectId, required: true },
   issuer: { type: TYPE.String, required: true },
   realm: { type: TYPE.ObjectId, required: false },
-  redirectUri: { type: TYPE.String, required: true },
+  redirectUri: { type: TYPE.String, sqlType: SQLDataType.TEXT, required: true },
   scope: { type: TYPE.JSON, required: true },
-  nonce: { type: TYPE.String, required: false },
+  nonce: { type: TYPE.String, sqlType: SQLDataType.TEXT, required: false },
   // absent when the client does not require PKCE and sent no challenge
   codeChallenge: { type: TYPE.String, required: false },
   authTime: { type: TYPE.Number, required: true },

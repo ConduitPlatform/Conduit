@@ -39,7 +39,6 @@ import {
   oauthServerSettingsOf,
   realmIssuer,
 } from '../utils/oauthServer.logic.js';
-import { invalidateTeamClaims } from '../utils/teamClaims.js';
 import {
   assertNoNestedRealm,
   assertRealmPrincipalsFree,
@@ -47,6 +46,8 @@ import {
   assertSlugUniqueAfterWrite,
   assertValidSlug,
   defaultRealmSettings,
+  deleteUserTeamRelations,
+  endRealmSessions,
   evaluateGuestAllowed,
   grantRealmMembership,
   invalidateRealmCache,
@@ -573,17 +574,11 @@ export class RealmsAdmin {
 
   /** Drops a user's relations on the realm team and everything below it. */
   private async removeRelationsInRealm(userId: string, realmTeamId: string) {
-    for (const teamId of await collectTeamSubtreeIds(realmTeamId)) {
-      try {
-        await requireAuthorization(this.grpcSdk).deleteAllRelations({
-          subject: 'User:' + userId,
-          resource: 'Team:' + teamId,
-        });
-      } catch {
-        // authorization throws when no relation exists (or is not available): best effort
-      }
-    }
-    await invalidateTeamClaims([userId]);
+    await deleteUserTeamRelations(
+      this.grpcSdk,
+      userId,
+      await collectTeamSubtreeIds(realmTeamId),
+    );
   }
 
   /** Ids of the users whose id, email or username matches the search text (capped). */
@@ -967,9 +962,9 @@ export class RealmsAdmin {
         : String(realmTeamId);
     const oldId = user.homeRealm ? String(user.homeRealm) : null;
     if (targetId) await this.findRealmTeam(targetId);
+    const userId = String(user._id);
 
     if (targetId !== oldId) {
-      const userId = String(user._id);
       // judged before anything is written: the user becomes a home account of the target
       // (the global scope when there is none), so its identifiers must be free there
       await assertRealmPrincipalsFree(targetId, [user]);
@@ -997,24 +992,51 @@ export class RealmsAdmin {
       } else {
         await User.getInstance().findByIdAndUpdate(userId, { homeRealm: targetId });
       }
-      if (!oldId) {
-        // a global user gets a home realm: their global sessions end
-        await revokeRealmlessTokens([userId]);
-      } else if (oldPlan !== 'guest') {
-        await revokeRealmMembership(this.grpcSdk, {
-          userId,
-          realmTeamId: oldId,
-          allowHome: true,
-          removeRelations: true,
-        });
-        await this.removeRelationsInRealm(userId, oldId);
-      }
     }
+    // The rest also runs for a user who is there already: an earlier move may have failed
+    // after it changed the home realm. A user with a home realm has no global sessions.
+    if (targetId) await revokeRealmlessTokens([userId]);
     if (force === true) {
-      await deleteSessionTokens({ user: String(user._id) }, 'home realm move');
+      await deleteSessionTokens({ user: userId }, 'home realm move');
     }
     invalidateRealmCache();
+    await this.leaveFormerHomeRealms(userId, oldId, targetId);
     return (await User.getInstance().findOne({ _id: id }))!;
+  }
+
+  /**
+   * Ends the home memberships of realms that are no longer the user's home. A membership
+   * gives no access there and goes last, so it is found again when a step fails.
+   */
+  private async leaveFormerHomeRealms(
+    userId: string,
+    oldRealm: string | null,
+    homeRealm: string | null,
+  ) {
+    const memberships = await RealmMembership.getInstance().findMany(
+      { user: userId, membershipType: 'home' },
+      { readPreference: 'primary' },
+    );
+    const former = new Set(memberships.map(({ realm }) => String(realm)));
+    if (oldRealm) former.add(oldRealm);
+    if (homeRealm) former.delete(homeRealm);
+    for (const realmTeamId of former) {
+      const settings = await RealmSettings.getInstance().findOne({ team: realmTeamId });
+      if (planOldHomeMembership(settings?.policies, homeRealm) === 'guest') {
+        await RealmMembership.getInstance().updateMany(
+          { user: userId, realm: realmTeamId },
+          { membershipType: 'guest' },
+        );
+        continue;
+      }
+      await endRealmSessions(userId, realmTeamId);
+      await this.removeRelationsInRealm(userId, realmTeamId);
+      await revokeRealmMembership(this.grpcSdk, {
+        userId,
+        realmTeamId,
+        allowHome: true,
+      });
+    }
   }
 
   /** A guest of the realm is converted in place, anybody else gets a new membership. */
@@ -1023,15 +1045,14 @@ export class RealmsAdmin {
       user: userId,
       realm: realmTeamId,
     });
-    if (membership) {
-      if (membership.membershipType !== 'home') {
-        await RealmMembership.getInstance().updateOne(
-          { user: userId, realm: realmTeamId },
-          { membershipType: 'home' },
-        );
-      }
+    if (membership && membership.membershipType !== 'home') {
+      await RealmMembership.getInstance().updateOne(
+        { user: userId, realm: realmTeamId },
+        { membershipType: 'home' },
+      );
       return;
     }
+    // a home membership is there when an earlier move failed: its relation may be missing
     await grantRealmMembership(this.grpcSdk, {
       userId,
       realmTeamId,

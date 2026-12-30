@@ -360,6 +360,7 @@ export class ZodParser {
       }
 
       zodType = this.applyValidation(zodType, field);
+      if (field.nullable === true) zodType = zodType.nullable();
 
       if (!isRequired && !(typeof field.type === 'string' && field.type === TYPE.JSON)) {
         zodType = zodType.optional();

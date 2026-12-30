@@ -22,9 +22,9 @@ function runQuery(handlerResult: unknown) {
     async () => handlerResult,
   );
   controller.registerConduitRoute(route);
-  (controller as any).shouldPopulate = (args: unknown) => args;
+  (controller as any).selectedPopulation = () => undefined;
   const resolver = controller.resolvers.Query['getFunctionTest'];
-  return resolver({}, {}, { headers: {} }, {});
+  return resolver({}, {}, { headers: {}, setCookie: [], removeCookie: [] }, {});
 }
 
 describe('GraphQL query resolver result shape', () => {

@@ -98,7 +98,8 @@ import {
   assertEmbeddingsJobCaller,
   assertEmbeddingsJobRead,
   assertEmbeddingsJobWrite,
-  isLargeFindManyResult,
+  checkResponseSize,
+  ResponseCollector,
 } from './adapters/utils/index.js';
 import AppConfigSchema, { Config } from './config/index.js';
 import { Empty } from './protoTypes/google/protobuf/empty.js';
@@ -332,7 +333,8 @@ export default class DatabaseModule extends ManagedModule<Config> {
   }
 
   async onRegister() {
-    this.registerInstanceSyncEvents();
+    await this.registerInstanceSyncEvents();
+    await this._activeAdapter.applyMissedSchemas();
     // Steps are done and calls are accepted: let registries (router, core admin)
     // re-read schemas; a rolling update never shows this module as down.
     this.grpcSdk.bus?.publish('database:schemas:ready', '');
@@ -633,7 +635,13 @@ export default class DatabaseModule extends ManagedModule<Config> {
         transaction: transactionOf(call),
         readPreference: call.request.readPreference,
       });
-      callback(null, { result: JSON.stringify(doc) });
+      const result = JSON.stringify(doc);
+      checkResponseSize(result, {
+        operation: 'findOne',
+        schema: call.request.schemaName,
+        caller: callerModuleName(call.metadata),
+      });
+      callback(null, { result });
     } catch (err) {
       transactionOf(call)?.recordFailure(err);
       callback(grpcCallbackError(toDatabaseError(err)));
@@ -660,7 +668,16 @@ export default class DatabaseModule extends ManagedModule<Config> {
         sort = _sort as { [field: string]: -1 | 1 };
       }
       const schemaAdapter = this._activeAdapter.getSchemaModel(call.request.schemaName);
-      const docs = await schemaAdapter.model.findMany(call.request.query, {
+      const response = new ResponseCollector(
+        {
+          operation: 'findMany',
+          schema: call.request.schemaName,
+          caller: callerModuleName(call.metadata),
+          limit,
+        },
+        'json',
+      );
+      await schemaAdapter.model.findMany(call.request.query, {
         skip,
         limit,
         select,
@@ -670,16 +687,9 @@ export default class DatabaseModule extends ManagedModule<Config> {
         scope: call.request.scope,
         transaction: transactionOf(call),
         readPreference: call.request.readPreference,
+        response,
       });
-      const result = JSON.stringify(docs);
-      if (isLargeFindManyResult(result)) {
-        ConduitGrpcSdk.Logger.warn(
-          `Large findMany result on ${call.request.schemaName}: ${docs.length} documents, ` +
-            `${Math.round(result.length / (1024 * 1024))}MB serialized, ` +
-            `limit ${isNil(limit) ? 'not set' : limit}`,
-        );
-      }
-      callback(null, { result });
+      callback(null, { result: response.text() });
     } catch (err) {
       transactionOf(call)?.recordFailure(err);
       callback(grpcCallbackError(toDatabaseError(err)));
@@ -1121,6 +1131,11 @@ export default class DatabaseModule extends ManagedModule<Config> {
       );
     }
     try {
+      const source = {
+        operation: 'rawQuery',
+        schema: schemaName,
+        caller: callerModuleName(call.metadata),
+      } as const;
       let result;
       if (dbType === 'MongoDB') {
         const processed: any = query!.mongoQuery!;
@@ -1130,6 +1145,11 @@ export default class DatabaseModule extends ManagedModule<Config> {
             continue;
           }
           processed[key] = JSON.parse(processed[key]);
+        }
+        if (!isNil(processed.aggregate) || !isNil(processed.find)) {
+          const response = new ResponseCollector(source, 'json');
+          await this._activeAdapter.execRawQuery(schemaName, processed, response);
+          return callback(null, { result: response.text() });
         }
         result = await this._activeAdapter.execRawQuery(schemaName, processed);
       } else {
@@ -1142,7 +1162,10 @@ export default class DatabaseModule extends ManagedModule<Config> {
           options: options,
         });
       }
-      callback(null, { result: JSON.stringify(result) });
+      const json = JSON.stringify(result);
+      // It may have written something, so it must not fail now.
+      checkResponseSize(json, source, { reject: false });
+      callback(null, { result: json });
     } catch (e) {
       callback(
         grpcCallbackError(
@@ -1311,7 +1334,14 @@ export default class DatabaseModule extends ManagedModule<Config> {
         scope: call.request.scope,
         adminOperator,
       });
-      callback(null, { result: JSON.stringify(result) });
+      const json = JSON.stringify(result);
+      checkResponseSize(json, {
+        operation: 'vectorSearch',
+        schema: call.request.schemaName,
+        caller: callerModuleName(call.metadata),
+        limit: call.request.limit,
+      });
+      callback(null, { result: json });
     } catch (err) {
       callback(grpcCallbackError(toDatabaseError(err)));
     }
@@ -1429,7 +1459,8 @@ export default class DatabaseModule extends ManagedModule<Config> {
     };
   }
 
-  private registerInstanceSyncEvents() {
+  /** Resolves when this instance receives what the others announce. */
+  private async registerInstanceSyncEvents() {
     this.grpcSdk.bus?.subscribe('database:request:schemas', () => {
       this._activeAdapter.registeredSchemas.forEach(schema => {
         // System schemas are registered by every replica itself, never shared.
@@ -1475,13 +1506,17 @@ export default class DatabaseModule extends ManagedModule<Config> {
           );
         }
       });
-      this.grpcSdk.bus?.subscribe('database:delete:view', async (viewName: string) => {
-        delete this._activeAdapter.views[viewName];
-        this._activeAdapter.forgetViewAccess(viewName);
-        if (this._activeAdapter instanceof MongooseAdapter) {
-          this._activeAdapter.releaseViewModel(viewName);
-        }
-      });
+      // Redis takes subscriptions in order: with the last one, all are there
+      await this.grpcSdk.bus?.subscribeAck(
+        'database:delete:view',
+        async (viewName: string) => {
+          delete this._activeAdapter.views[viewName];
+          this._activeAdapter.forgetViewAccess(viewName);
+          if (this._activeAdapter instanceof MongooseAdapter) {
+            this._activeAdapter.releaseViewModel(viewName);
+          }
+        },
+      );
     } catch {
       ConduitGrpcSdk.Logger.error('Failed to synchronize schema');
     }

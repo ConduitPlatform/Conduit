@@ -25,6 +25,12 @@ export const errors = defineErrors({
     message: 'Invalid function code',
     description: 'The function body is not valid JavaScript and could not be compiled.',
   },
+  FUNCTION_TYPE_UNKNOWN: {
+    grpcCode: status.INVALID_ARGUMENT,
+    message: 'Unknown type',
+    description:
+      'A parameter or return value has a type that does not exist. The message names it.',
+  },
   FUNCTION_METHOD_REQUIRED: {
     grpcCode: status.INVALID_ARGUMENT,
     message: 'Method is required',

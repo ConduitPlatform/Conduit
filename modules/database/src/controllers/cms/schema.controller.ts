@@ -74,13 +74,21 @@ export class SchemaController {
     schema: ConduitSchema,
     operation: 'create' | 'update' = 'create',
     imported: boolean = false,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<ConduitSchema> {
     if (this.database.schemaInSystemSchemas(schema.name)) {
       throw new ModuleError(errors.SCHEMA_SYSTEM_PROTECTED);
     }
     schema.ownerModule = 'database';
     const createdSchema = await this.database
-      .createSchemaFromAdapter(schema, imported)
+      .createSchemaFromAdapter(
+        schema,
+        imported,
+        operation === 'update',
+        false,
+        true,
+        beforeStore,
+      )
       .catch(err => {
         ConduitGrpcSdk.Logger.error(`Failed to ${operation} custom schema`);
         ConduitGrpcSdk.Logger.error(err);

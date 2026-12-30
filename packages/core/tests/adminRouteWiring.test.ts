@@ -218,7 +218,6 @@ class Net {
 class Replica {
   readonly name: string;
   readonly net: Net;
-  readonly has: (middleware: string) => boolean;
   readonly legacy: boolean;
   routes: Record<string, Route[]> = {};
   registry: RouteRegistry;
@@ -233,15 +232,9 @@ class Replica {
   /** the chains taken as sent from a registration without declared chains, by route key */
   asSent = new Map<string, string[]>();
 
-  constructor(
-    name: string,
-    net: Net,
-    has: (middleware: string) => boolean = () => true,
-    legacy = false,
-  ) {
+  constructor(name: string, net: Net, legacy = false) {
     this.name = name;
     this.net = net;
-    this.has = has;
     this.legacy = legacy;
     this.copy = clone(net.rows);
     this.registry = new RouteRegistry();
@@ -275,9 +268,7 @@ class Replica {
   ) {
     const plan = trusted
       ? planTrustedRegistration(this.routes[url], incoming)
-      : planRegistration(this.routes[url], incoming, indexStoredMiddleware(this.copy), {
-          isRegistered: name => this.has(name),
-        });
+      : planRegistration(this.routes[url], incoming, indexStoredMiddleware(this.copy));
     this.registry.register({
       url,
       routes: incoming,
@@ -420,11 +411,6 @@ class Replica {
         if (rows.length === 0 && !base) continue;
         const chain = effectiveChain(base ?? route.options.middlewares, rows, undefined);
         if (isDeepStrictEqual(chain, route.options.middlewares)) continue;
-        const injected = chain.filter(n => !route.options.middlewares.includes(n));
-        if (injected.some(n => !this.has(n))) {
-          ok = false;
-          continue;
-        }
         // updateStateForMiddlewarePatch: into the entry of the registration held, first
         const written = this.net.modify(this, `apply ${key}`, state => {
           state.routes = chainIntoEntry(
@@ -447,7 +433,7 @@ class Replica {
     }
   }
 
-  expected(forState: boolean) {
+  expected() {
     const expected = new Map<string, Map<string, string[]>>();
     for (const [url, routes] of Object.entries(this.routes)) {
       for (const route of routes) {
@@ -456,16 +442,7 @@ class Replica {
         if (!declared) continue;
         const rows = this.rowsFor(key);
         if (!expected.has(url)) expected.set(url, new Map());
-        expected
-          .get(url)!
-          .set(
-            key,
-            effectiveChain(
-              declared,
-              forState ? rows : rows.filter(r => this.has(r.middleware)),
-              undefined,
-            ),
-          );
+        expected.get(url)!.set(key, effectiveChain(declared, rows, undefined));
       }
     }
     return expected;
@@ -473,7 +450,7 @@ class Replica {
 
   private staleByUrl(state: { routes: Entry[]; highWater?: number }) {
     const byUrl = new Map<string, StateChain[]>();
-    const expected = this.expected(true);
+    const expected = this.expected();
     if (expected.size === 0) return byUrl;
     for (const entry of state.routes) {
       const held = this.routes[entry.url];
@@ -586,7 +563,7 @@ class Replica {
   /** reconcileChains */
   private reconcileChains() {
     const net = this.net;
-    const served = this.expected(false);
+    const served = this.expected();
     for (const [url, routes] of Object.entries(this.routes)) {
       for (const route of routes) {
         const chain = served
@@ -675,8 +652,7 @@ const maskedRoutes = (routes: Route[] | undefined) =>
 /**
  * The invariants once faults have stopped and three cycles passed:
  * (a) every replica's routes and declared chains are the state's
- * (c) no replica serves less than the declared chain plus the stored injections it has
- *     registered, and never less than the state's chain (what an older router served)
+ * (c) no replica serves less than the declared chain plus the stored injections, and never less than the state's chain (what an older router served)
  *     where the declared chain is unknown
  */
 function assertConverged(net: Net, where: string) {
@@ -707,11 +683,7 @@ function assertServesFloor(r: Replica, entry: Entry, route: Route, where: string
   const declared = r.registry.chainOf(entry.url, key);
   const served = route.options.middlewares;
   if (declared) {
-    const floor = effectiveChain(
-      declared,
-      r.rowsFor(key).filter(x => r.has(x.middleware)),
-      undefined,
-    );
+    const floor = effectiveChain(declared, r.rowsFor(key), undefined);
     for (const name of floor)
       assert.ok(
         served.includes(name),
@@ -731,7 +703,7 @@ function assertServesFloor(r: Replica, entry: Entry, route: Route, where: string
     x => routeKey(x.options.action, x.options.path) === key,
   );
   for (const name of inState?.options.middlewares ?? []) {
-    if (r.has(name) && r.rowsFor(key).some(x => x.middleware === name)) {
+    if (r.rowsFor(key).some(x => x.middleware === name)) {
       assert.ok(
         served.includes(name),
         `${where}: ${r.name} serves ${key} without stored ${name} (legacy): ${JSON.stringify(served)}`,
@@ -780,7 +752,7 @@ function assertIdle(net: Net, where: string, cycles = 10) {
 describe('route registration wiring', () => {
   it('a module release registered on a router of the previous release is served by the new one, and not undone in the state', () => {
     const net = new Net();
-    const old = new Replica('old', net, () => true, true);
+    const old = new Replica('old', net, true);
     const fresh = new Replica('new', net);
     net.state.routes.push({ url: 'm', routes: [R(['x'])] });
     old.routes['m'] = [R(['x'])];
@@ -798,7 +770,7 @@ describe('route registration wiring', () => {
 
   it('a release registered on a previous-release router is kept when the bus message to the new router is lost', () => {
     const net = new Net();
-    const old = new Replica('old', net, () => true, true);
+    const old = new Replica('old', net, true);
     const fresh = new Replica('new', net);
     fresh.grpcRegister('m', [R(['x'])]);
     old.routes['m'] = [R(['x'])];
@@ -816,7 +788,7 @@ describe('route registration wiring', () => {
   it('a release that removes a middleware, registered on an old router, is not undone', () => {
     for (const lost of [false, true]) {
       const net = new Net();
-      const old = new Replica('old', net, () => true, true);
+      const old = new Replica('old', net, true);
       const fresh = new Replica('new', net);
       fresh.grpcRegister('m', [R(['authMiddleware', 'x'])]);
       old.routes['m'] = [R(['authMiddleware', 'x'])];
@@ -866,33 +838,18 @@ describe('route registration wiring', () => {
     assertIdle(net, 'restarted replica');
   });
 
-  it('replicas that differ in what they registered write nothing while idle', () => {
+  it('a middleware stored after a registration reaches every replica and the state', () => {
     const net = new Net();
     const a = new Replica('a', net);
-    const b = new Replica('b', net, m => m !== 'm2');
+    const b = new Replica('b', net);
     a.grpcRegister('m', [R(['x'])]);
     net.rows.push(row('m2'));
     settle(net, 3);
     assert.deepEqual(stateChain(net), ['m2', 'x']);
-    assert.deepEqual(b.served('m'), [['x']]);
+    assert.deepEqual(b.served('m'), [['m2', 'x']]);
     assert.deepEqual(a.served('m'), [['m2', 'x']]);
     assertConverged(net, 'replicas differ');
     assertIdle(net, 'replicas differ');
-  });
-
-  it('registered through a replica without the middleware, the state chain is the same one', () => {
-    const net = new Net();
-    const a = new Replica('a', net);
-    const b = new Replica('b', net, m => m !== 'm2');
-    net.rows.push(row('m2'));
-    for (const r of net.replicas) r.refresh();
-    b.grpcRegister('m', [R(['x'])]);
-    settle(net, 3);
-    assert.deepEqual(a.served('m'), [['m2', 'x']]);
-    assert.deepEqual(b.served('m'), [['x']]);
-    assert.deepEqual(stateChain(net), ['m2', 'x']);
-    assertConverged(net, 'replica without the middleware');
-    assertIdle(net, 'replica without the middleware');
   });
 
   it('a replica that cannot read the stored rows writes no chain from its old copy', () => {
@@ -1127,16 +1084,16 @@ describe('route registration wiring', () => {
     assert.equal(a.registry.base.has(routeKey('GET', '/gone')), false);
   });
 
-  it('a registration is patched with the stored rows this replica has registered', () => {
+  it('a registration is patched with the stored rows on every replica', () => {
     const net = new Net();
     net.rows.push(row('m2'));
     const a = new Replica('a', net);
-    const b = new Replica('b', net, m => m !== 'm2');
+    const b = new Replica('b', net);
     a.grpcRegister('m', [R(['x'])]);
     b.grpcRegister('m', [R(['x'])]);
     settle(net, 3);
     assert.deepEqual(a.served('m'), [['m2', 'x']]);
-    assert.deepEqual(b.served('m'), [['x']]);
+    assert.deepEqual(b.served('m'), [['m2', 'x']]);
     assertConverged(net, 'patched registration');
     assertIdle(net, 'patched registration');
   });
@@ -1505,7 +1462,7 @@ describe('route registration wiring, announcements are rare', () => {
     for (const answers of [true, false]) {
       const net = new Net();
       net.answers = answers;
-      const old = new Replica('old', net, () => true, true);
+      const old = new Replica('old', net, true);
       const fresh = new Replica('new', net);
       const fresh2 = new Replica('new2', net);
       fresh.grpcRegister('m', [R(['x'])]);
@@ -1531,7 +1488,7 @@ describe('route registration wiring, announcements are rare', () => {
     const net = new Net();
     const a = new Replica('a', net);
     const b = new Replica('b', net);
-    const old = new Replica('old', net, () => true, true);
+    const old = new Replica('old', net, true);
     a.grpcRegister('m', [R(['x'])]);
     a.grpcRegister('m', [R(['y', 'x'])]);
     a.grpcRegister('m', [R(['z', 'x'])]);
@@ -1651,12 +1608,8 @@ describe('route registration wiring, random faults', () => {
     const pick = <T>(list: T[]) => list[Math.floor(rnd() * list.length)];
     const net = new Net();
     net.answers = answers;
-    const reps = [
-      new Replica('a', net),
-      new Replica('b', net, m => m !== 'm2'),
-      new Replica('c', net),
-    ];
-    if (legacy) reps.push(new Replica('old', net, () => true, true));
+    const reps = [new Replica('a', net), new Replica('b', net), new Replica('c', net)];
+    if (legacy) reps.push(new Replica('old', net, true));
     const current = reps.filter(r => !r.legacy);
     const fuzz: Fuzz = { net, reps, rnd, pick, stateLoss };
     let url = 'm';

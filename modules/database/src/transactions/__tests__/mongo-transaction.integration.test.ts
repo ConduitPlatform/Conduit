@@ -57,6 +57,41 @@ describeIntegration('MongoDB transactions', () => {
     await schema.deleteMany({});
   });
 
+  it('reads from the primary on request, whatever the connection string prefers', async () => {
+    const other = new Mongoose();
+    const separator = replicaSetUri!.includes('?') ? '&' : '?';
+    await other.connect(`${replicaSetUri}${separator}readPreference=secondaryPreferred`, {
+      monitorCommands: true,
+      dbName: mongoose.connection.db!.databaseName,
+    });
+    try {
+      const definition = {
+        ...{ name: 'Item', collectionName: 'items', modelOptions: {} },
+        fields: { name: { type: String }, stock: { type: Number } },
+      } as unknown as ConduitSchema;
+      const reader = new MongooseSchema(
+        {} as ConduitGrpcSdk,
+        other,
+        definition,
+        definition,
+        Object.assign(Object.create(MongooseAdapter.prototype), {
+          ...{ mongoose: other, models: {}, views: {}, queryDefaults: {} },
+        }),
+      );
+      const asked: string[] = [];
+      other.connection.getClient().on('commandStarted', ({ commandName, command }) => {
+        if (commandName !== 'find') return;
+        asked.push(command.$readPreference?.mode ?? 'primary');
+      });
+      await reader.findMany({});
+      await reader.findMany({}, { readPreference: 'primary' });
+      await reader.findOne({}, { readPreference: 'primary' });
+      expect(asked).toEqual(['secondaryPreferred', 'primary', 'primary']);
+    } finally {
+      await other.disconnect();
+    }
+  });
+
   it('reports transaction support on a replica set', async () => {
     expect(await adapter.getTransactionSupport()).toEqual({ supported: true });
   });

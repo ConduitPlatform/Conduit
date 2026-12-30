@@ -1,13 +1,13 @@
 import express, { NextFunction, Request, Response } from 'express';
-import { GraphQlParser, ParseResult } from './GraphQlParser.js';
+import { GraphQlParser, isEmptyType, ParseResult } from './GraphQlParser.js';
 import { findPopulation } from './utils/TypeUtils.js';
-import { GraphQLJSONObject } from 'graphql-type-json';
-import { GraphQLScalarType, Kind } from 'graphql';
+import { GraphQLJSON } from 'graphql-type-json';
+import { getNamedType, GraphQLScalarType, isObjectType, Kind, parse } from 'graphql';
 import { createHashKey, extractCachingGql } from '../cache.utils.js';
-import moment from 'moment';
 import { processParams } from './utils/SimpleTypeParamUtils.js';
 import { importDbTypes } from '../utils/types.js';
 import { ConduitRouter } from '../Router.js';
+import { withoutUnknownTypes } from './utils/unknownTypes.js';
 import { errorHandler } from './utils/Request.utils.js';
 import {
   ConduitGrpcSdk,
@@ -15,6 +15,7 @@ import {
   ConduitReturn,
   ConduitRouteActions,
   ConduitRouteOptions,
+  ConduitRouteParameters,
   Indexable,
   Params,
 } from '@conduitplatform/grpc-sdk';
@@ -23,24 +24,21 @@ import { extractClientIp } from '../utils/extractClientIp.js';
 import { ConduitRoute, TypeRegistry } from '../classes/index.js';
 import { ApolloServer } from '@apollo/server';
 import { expressMiddleware } from '@as-integrations/express5';
-import { isArray } from 'lodash-es';
+import { isArray, isEmpty } from 'lodash-es';
 
-import { parseResolveInfo } from 'graphql-parse-resolve-info';
+import { parseResolveInfo, ResolveTree } from 'graphql-parse-resolve-info';
 
 import cookiePlugin from './utils/cookie.plugin.js';
 import { extractResponseMeta, stripResponseMeta } from '../utils/responseMeta.js';
 import { GraphQLResolveInfo } from 'graphql/index.js';
 
-function mergeValidatedBucket(
-  bucket: Indexable,
-  def: Params | undefined,
-  unknownKeys: 'strict' | 'strip' | 'passthrough',
-  coerce: boolean,
-) {
-  if (!def) return;
-  const next = validateParams({ ...bucket } as Params, def, { unknownKeys, coerce });
-  for (const k of Object.keys(bucket)) delete bucket[k];
-  Object.assign(bucket, next);
+const APOLLO_REFRESH_DELAY_MS = 3000;
+
+/** A date as handlers get it from REST. Others stay as they are, to be refused like there. */
+function toIsoDate(value: unknown) {
+  if (typeof value !== 'string' && typeof value !== 'number') return value;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toISOString();
 }
 
 export class GraphQLController extends ConduitRouter {
@@ -51,9 +49,11 @@ export class GraphQLController extends ConduitRouter {
   resolvers: any;
   private _apollo?: express.RequestHandler;
   private _apolloServer?: ApolloServer;
-  private _relationTypes: string[] = [];
+  /** The fields of the types that are relations, as `Type.field`. */
+  private readonly _relationFields: Set<string> = new Set();
   private _apolloRefreshTimeout: NodeJS.Timeout | null = null;
   private readonly _parser: GraphQlParser;
+  private _removed = '';
 
   constructor(
     grpcSdk: ConduitGrpcSdk,
@@ -64,8 +64,8 @@ export class GraphQLController extends ConduitRouter {
     },
   ) {
     super(grpcSdk);
-    this.initialize();
     this._parser = new GraphQlParser();
+    this.initialize();
     TypeRegistry.getInstance(grpcSdk, {
       name: 'graphql',
       updateHandler: this.updateSchemaType.bind(this),
@@ -74,13 +74,32 @@ export class GraphQLController extends ConduitRouter {
 
   refreshGQLServer() {
     if (!this.typeDefs || this.typeDefs === ' ' || !this.resolvers) return;
-    this.importDbTypes();
+    const registry = TypeRegistry.getInstance();
+    if ([...this._parser.missingTypes].some(type => registry.getType(type))) {
+      this.addConduitRoutes();
+    }
+    const missing = importDbTypes(this._parser, this.updateSchemaType.bind(this));
+    if (missing.length > 0 && !registry.loaded) {
+      throw new Error(`Could not retrieve types yet: ${missing}`);
+    }
+    const { typeDefs, resolvers, removed } = withoutUnknownTypes(
+      this.typeDefs,
+      this.resolvers,
+    );
+    if (removed.join() !== this._removed) {
+      this._removed = removed.join();
+      if (removed.length > 0) {
+        ConduitGrpcSdk.Logger.warn(`Not available in GraphQL: ${removed.join(', ')}`);
+      }
+    }
 
     const prevServer = this._apolloServer;
     const server = new ApolloServer({
-      typeDefs: this.typeDefs,
-      resolvers: this.resolvers,
+      typeDefs,
+      resolvers,
       persistedQueries: false,
+      // on by default outside production, and starts with the original error's text
+      includeStacktraceInErrorResponses: false,
       //todo look into
       // @ts-ignore
       plugins: [cookiePlugin],
@@ -122,6 +141,11 @@ export class GraphQLController extends ConduitRouter {
     if (typeExists && !dbTypeRefresh) return;
     const self = this;
     const parseResult: ParseResult = this._parser.extractTypes(name, fields, false);
+    // a schema whose fields are all hidden: as unknown as one that does not exist
+    if (dbTypeRefresh && isEmptyType(parseResult.typeString)) {
+      parseResult.typeString = '';
+      delete this.resolvers[name];
+    }
     if (typeExists) {
       const start = this.types.indexOf(`type ${name} `);
       const end = this.types.indexOf('\n', start);
@@ -132,19 +156,7 @@ export class GraphQLController extends ConduitRouter {
     } else {
       this.types += parseResult.typeString;
     }
-    parseResult.relationTypes.forEach((type: string) => {
-      if (self._relationTypes.indexOf(type) === -1) {
-        self._relationTypes.push(type);
-      }
-    });
-
-    if (
-      this.types.includes('JSONObject') &&
-      this.types.indexOf('scalar JSONObject') === -1
-    ) {
-      this.types += '\n scalar JSONObject \n';
-      this.resolvers['JSONObject'] = GraphQLJSONObject;
-    }
+    parseResult.relationFields.forEach(field => this._relationFields.add(field));
 
     for (const resolveGroup in parseResult.parentResolve) {
       if (!parseResult.parentResolve.hasOwnProperty(resolveGroup)) continue;
@@ -188,10 +200,10 @@ export class GraphQLController extends ConduitRouter {
 
     let params = '';
     if (input.bodyParams || input.queryParams || input.urlParams) {
-      if (input.bodyParams) {
+      if (!isEmpty(input.bodyParams)) {
         const parseResult: ParseResult = this._parser.extractTypes(
           name + 'Request',
-          input.bodyParams,
+          input.bodyParams!,
           true,
         );
         this.types += parseResult.typeString;
@@ -206,7 +218,7 @@ export class GraphQLController extends ConduitRouter {
       if (input.urlParams) {
         params = processParams(input.urlParams, params);
       }
-      params = '(' + params + ')';
+      if (params) params = '(' + params + ')';
     }
 
     let description = '';
@@ -253,15 +265,13 @@ export class GraphQLController extends ConduitRouter {
       this.types + ' ' + this.generateQuerySchema() + ' ' + this.generateMutationSchema();
   }
 
-  shouldPopulate(args: Indexable, info: GraphQLResolveInfo) {
-    const resolveInfo = parseResolveInfo(info);
-    const objs = resolveInfo!.fieldsByTypeName;
-    const reqObjs = objs[Object.keys(objs)[0]];
-    const result = findPopulation(reqObjs, this._relationTypes);
-    if (result) {
-      args['populate'] = result;
-    }
-    return args;
+  /** The relations whose fields an operation asks for. */
+  private selectedPopulation(info: GraphQLResolveInfo) {
+    const selection = parseResolveInfo(info) as ResolveTree | null;
+    if (!selection) return undefined;
+    const type = getNamedType(info.returnType);
+    const isDocument = isObjectType(type) && '_id' in type.getFields();
+    return findPopulation(selection.fieldsByTypeName, this._relationFields, isDocument);
   }
 
   registerConduitRoute(route: ConduitRoute) {
@@ -280,6 +290,12 @@ export class GraphQLController extends ConduitRouter {
   }
 
   protected _refreshRouter() {
+    this.addConduitRoutes();
+    // GraphQL answers 404 until its first server runs
+    this.scheduleApolloRefresh(this._apollo ? undefined : 0);
+  }
+
+  private addConduitRoutes() {
     this.initialize();
     this._registeredRoutes.forEach(route => {
       // we should probably implement some kind of caching for this
@@ -287,29 +303,35 @@ export class GraphQLController extends ConduitRouter {
       // but it needs to be done carefully
       this.addConduitRoute(route);
     });
-    this.scheduleApolloRefresh();
   }
 
   private initialize() {
+    this._parser.reset();
+    this._relationFields.clear();
     this.createRouter();
     this.resolvers = {
       Date: new GraphQLScalarType({
         name: 'Date',
         description: 'Date custom scalar type',
-        parseValue(value) {
-          return new Date(value as any); // value from the client
-        },
+        parseValue: toIsoDate,
         serialize(value) {
           return value; // value sent to the client
         },
-        parseLiteral(ast) {
-          if (ast.kind === Kind.INT) {
-            return new Date(ast.value); // ast value is always in string format
-          } else if (ast.kind === Kind.STRING) {
-            return moment(ast.value).toDate();
-          }
-          return null;
-        },
+        parseLiteral: ast =>
+          toIsoDate(
+            ast.kind === Kind.INT
+              ? Number(ast.value)
+              : ast.kind === Kind.STRING
+                ? ast.value
+                : null,
+          ),
+      }),
+      JSON: GraphQLJSON,
+      // the name is historical: these fields can hold lists too, as over REST
+      JSONObject: new GraphQLScalarType({
+        ...GraphQLJSON.toConfig(),
+        name: 'JSONObject',
+        description: 'JSON object or list',
       }),
       Number: new GraphQLScalarType({
         name: 'Number',
@@ -352,7 +374,7 @@ export class GraphQLController extends ConduitRouter {
       }),
     };
     this.typeDefs = ` `;
-    this.types = 'scalar Date\nscalar Number\n';
+    this.types = 'scalar Date\nscalar Number\nscalar JSONObject\nscalar JSON\n';
     this.queries = '';
     this.mutations = '';
     const self = this;
@@ -367,181 +389,167 @@ export class GraphQLController extends ConduitRouter {
   }
 
   private constructQuery(actionName: string, route: ConduitRoute) {
-    if (!this.resolvers['Query']) {
-      this.resolvers['Query'] = {};
-    }
-    const self = this;
-    this.resolvers['Query'][actionName] = (
-      parent: Indexable,
+    (this.resolvers['Query'] ??= {})[actionName] = async (
+      _parent: Indexable,
       args: Indexable,
       context: any,
       info: GraphQLResolveInfo,
     ) => {
-      const { caching, cacheAge, scope } = extractCachingGql(
-        route,
-        context.headers['Cache-Control'] ?? context.headers['cache-control'],
-      );
-      if (caching) {
-        //@ts-ignore
-        info.cacheControl.setCacheHint({ maxAge: cacheAge, scope });
+      try {
+        const { caching, cacheAge, scope } = extractCachingGql(
+          route,
+          context.headers['cache-control'],
+        );
+        if (caching) {
+          //@ts-ignore
+          info.cacheControl.setCacheHint({ maxAge: cacheAge, scope });
+        }
+        const request = this.buildRequest(route, args, context, info);
+        await this.preHandle(route.input, request, request.clientIp);
+        if (!caching) {
+          return this.readResult(await route.executeRequest(request), route, context);
+        }
+        // apart from REST, whose lists have another shape
+        const hashKey = createHashKey(
+          `graphql:${route.input.path}`,
+          request.context!,
+          request.params!,
+        );
+        const cached = await this.findInCache(hashKey).catch(() => null);
+        if (cached) return JSON.parse(cached);
+        const response = await route.executeRequest(request);
+        const { statusCode, headers } = extractResponseMeta(response);
+        const result = this.readResult(response, route, context);
+        if ((statusCode ?? 200) < 300 && Object.keys(headers).length === 0) {
+          this.storeInCache(hashKey, result, cacheAge!);
+        }
+        return result;
+      } catch (err) {
+        return errorHandler(err);
       }
-      args = self.shouldPopulate(args, info);
-      context.path = route.input.path;
-      let hashKey: string;
-      const ip = extractClientIp(context.headers, context.remoteAddress);
-      return self
-        .preHandle(route.input, context, ip)
-        .then(() => {
-          const { urlParams, queryParams, bodyParams } =
-            this.splitParamsToPathAndUrlParams(args, route.input.urlParams);
-          const unknownKeys: 'strict' | 'strip' | 'passthrough' =
-            route.input.strictParams === true
-              ? 'strict'
-              : route.input.strictParams === false
-                ? 'passthrough'
-                : 'strip';
-          mergeValidatedBucket(bodyParams, route.input.bodyParams, unknownKeys, false);
-          mergeValidatedBucket(queryParams, route.input.queryParams, unknownKeys, true);
-          mergeValidatedBucket(urlParams, route.input.urlParams, unknownKeys, true);
-          const params = Object.assign(args, args.params);
-          delete params.params;
-          if (caching) {
-            hashKey = createHashKey(context.path, context.context, params);
-          }
-          if (caching) {
-            return self
-              .findInCache(hashKey)
-              .then((r: string | null) => {
-                if (r) {
-                  return { fromCache: true, data: JSON.parse(r) };
-                } else {
-                  return route.executeRequest.bind(route)({
-                    ...context,
-                    params,
-                    urlParams,
-                    queryParams,
-                    bodyParams,
-                  });
-                }
-              })
-              .catch(() => {
-                return route.executeRequest.bind(route)({
-                  ...context,
-                  params,
-                  urlParams,
-                  queryParams,
-                  bodyParams,
-                });
-              });
-          } else {
-            return route.executeRequest.bind(route)({
-              ...context,
-              params,
-              urlParams,
-              queryParams,
-              bodyParams,
-            });
-          }
-        })
-        .then(r => {
-          let result;
-          if (r.fromCache) {
-            return r.data;
-          } else {
-            result = r.result ?? r;
-            if (result === r) stripResponseMeta(result, extractResponseMeta(r));
-          }
-          try {
-            // Handle gRPC route responses
-            result = JSON.parse(result);
-          } catch {
-            if (typeof result === 'string') {
-              // Nest plain string responses
-              result = {
-                result: this.extractResult(route.returnTypeFields as string, result),
-              };
-            }
-          }
-          if (isArray(result)) {
-            result = { result };
-          }
-          if (caching) {
-            this.storeInCache(hashKey, result, cacheAge!);
-          }
-          return result;
-        })
-        .catch(errorHandler);
     };
   }
 
   private constructMutation(actionName: string, route: ConduitRoute) {
-    if (!this.resolvers['Mutation']) {
-      this.resolvers['Mutation'] = {};
-    }
-    const self = this;
-    this.resolvers['Mutation'][actionName] = (
-      parent: Indexable,
+    (this.resolvers['Mutation'] ??= {})[actionName] = async (
+      _parent: Indexable,
       args: Indexable,
       context: any,
       info: GraphQLResolveInfo,
     ) => {
-      args = self.shouldPopulate(args, info);
-      context.path = route.input.path;
-      const ip = extractClientIp(context.headers, context.remoteAddress);
-      return self
-        .preHandle(route.input, context, ip)
-        .then(() => {
-          const { urlParams, queryParams, bodyParams } =
-            this.splitParamsToPathAndUrlParams(args, route.input.urlParams);
-          const unknownKeys: 'strict' | 'strip' | 'passthrough' =
-            route.input.strictParams === true
-              ? 'strict'
-              : route.input.strictParams === false
-                ? 'passthrough'
-                : 'strip';
-          mergeValidatedBucket(bodyParams, route.input.bodyParams, unknownKeys, false);
-          mergeValidatedBucket(queryParams, route.input.queryParams, unknownKeys, true);
-          mergeValidatedBucket(urlParams, route.input.urlParams, unknownKeys, true);
-
-          return route.executeRequest.bind(route)({
-            ...context,
-            params: args,
-            urlParams,
-            queryParams,
-            bodyParams,
-          });
-        })
-        .then(r => {
-          let result = r.result ? r.result : r;
-          if (result === r) stripResponseMeta(result, extractResponseMeta(r));
-          if (r.setCookies) {
-            context.setCookie = r.setCookies;
-          }
-          if (r.removeCookies) {
-            context.removeCookie = r.removeCookies;
-          }
-
-          try {
-            // Handle gRPC route responses
-            result = JSON.parse(result);
-          } catch {
-            if (typeof result === 'string') {
-              // Nest plain string responses
-              result = {
-                result: this.extractResult(route.returnTypeFields as string, result),
-              };
-            }
-          }
-
-          return isArray(result) ? { result } : result;
-        })
-        .catch(errorHandler);
+      try {
+        const request = this.buildRequest(route, args, context, info);
+        await this.preHandle(route.input, request, request.clientIp);
+        return this.readResult(await route.executeRequest(request), route, context);
+      } catch (err) {
+        return errorHandler(err);
+      }
     };
   }
 
+  /**
+   * The request of one operation as REST builds it: validated before the middlewares run,
+   * which get its parameters too, and apart from the other operations of the document.
+   */
+  private buildRequest(
+    route: ConduitRoute,
+    args: Indexable,
+    shared: Indexable,
+    info: GraphQLResolveInfo,
+  ): ConduitRouteParameters {
+    const { input } = route;
+    const { params: body, ...others } = args;
+    const populate = this.selectedPopulation(info);
+    if (populate && input.queryParams?.populate) others.populate = populate;
+    const queryParams: Indexable = {};
+    const urlParams: Indexable = {};
+    for (const [name, value] of Object.entries(others)) {
+      (input.urlParams?.[name] ? urlParams : queryParams)[name] = value;
+    }
+    const unknownKeys =
+      input.strictParams === true
+        ? 'strict'
+        : input.strictParams === false
+          ? 'passthrough'
+          : 'strip';
+    const validate = (
+      values: Indexable,
+      definition: Params | undefined,
+      coerce: boolean,
+    ) =>
+      definition ? validateParams(values, definition, { unknownKeys, coerce }) : values;
+    const bodyParams = validate(body ?? {}, input.bodyParams, false);
+    const validQuery = validate(queryParams, input.queryParams, true);
+    const validUrl = validate(urlParams, input.urlParams, true);
+    return {
+      ...shared,
+      context: { ...shared.context },
+      path: input.path,
+      // the fields of the body stand next to the others, as in REST
+      params: {
+        ...(populate ? { populate } : {}),
+        ...bodyParams,
+        ...validQuery,
+        ...validUrl,
+      },
+      urlParams: validUrl,
+      queryParams: validQuery,
+      bodyParams,
+      clientIp: extractClientIp(shared.headers, shared.remoteAddress),
+    } as unknown as ConduitRouteParameters;
+  }
+
+  /** What a handler answered, as the resolvers of the fields expect it. */
+  private readResult(response: any, route: ConduitRoute, shared: Indexable) {
+    shared.setCookie.push(...(response.setCookies ?? []));
+    shared.removeCookie.push(...(response.removeCookies ?? []));
+    let result = response.result ? response.result : response;
+    if (result === response) stripResponseMeta(result, extractResponseMeta(response));
+    if (typeof result === 'string') {
+      try {
+        // Handle gRPC route responses
+        result = JSON.parse(result);
+      } catch {
+        // Nest plain string responses
+        result = { result: this.extractResult(route.returnTypeFields as string, result) };
+      }
+    }
+    return isArray(result) ? { result } : result;
+  }
+
+  /** Parses what was added to the given types, queries and mutations. */
+  private assertValidSyntax(types: string, queries: string, mutations: string) {
+    const added = (now: string, before: string) => now.slice(before.length).trim();
+    const fields = added(this.queries, queries) + ' ' + added(this.mutations, mutations);
+    const source =
+      added(this.types, types) + (fields.trim() ? ` type Query { ${fields} }` : '');
+    if (source.trim()) parse(source, { noLocation: true });
+  }
+
   private addConduitRoute(route: ConduitRoute) {
-    this.generateType(route.returnTypeName, route.returnTypeFields);
-    const actionName = this.generateAction(route.input, route.returnTypeName);
+    const { types, queries, mutations } = this;
+    const resolvers = new Set(Object.keys(this.resolvers));
+    let actionName: string;
+    try {
+      this.generateType(route.returnTypeName, route.returnTypeFields);
+      actionName = this.generateAction(route.input, route.returnTypeName);
+      const operation =
+        route.input.action === ConduitRouteActions.GET ? 'Query' : 'Mutation';
+      if (this.resolvers[operation]?.[actionName]) {
+        throw new Error(`another route is called ${actionName} too`);
+      }
+      this.assertValidSyntax(types, queries, mutations);
+    } catch (err) {
+      // one route that GraphQL cannot express would fail the schema of all the others
+      ConduitGrpcSdk.Logger.warn(
+        `${route.input.action} ${route.input.path} is not available in GraphQL: ${(err as Error).message}`,
+      );
+      Object.assign(this, { types, queries, mutations });
+      for (const name of Object.keys(this.resolvers)) {
+        if (!resolvers.has(name)) delete this.resolvers[name];
+      }
+      return;
+    }
     this.generateSchema();
 
     if (route.input.action === ConduitRouteActions.GET) {
@@ -551,19 +559,23 @@ export class GraphQLController extends ConduitRouter {
     }
   }
 
-  private scheduleApolloRefresh() {
+  private scheduleApolloRefresh(delayMs = APOLLO_REFRESH_DELAY_MS) {
     if (this._apolloRefreshTimeout) {
       clearTimeout(this._apolloRefreshTimeout);
       this._apolloRefreshTimeout = null;
     }
     this._apolloRefreshTimeout = setTimeout(() => {
+      this._apolloRefreshTimeout = null;
       try {
         this.refreshGQLServer();
       } catch (err) {
         ConduitGrpcSdk.Logger.error(err as Error);
+        // the database schemas may not be loaded yet, which nothing announces
+        this.scheduleApolloRefresh(
+          Math.min(Math.max(delayMs * 2, APOLLO_REFRESH_DELAY_MS), 60_000),
+        );
       }
-      this._apolloRefreshTimeout = null;
-    }, 3000);
+    }, delayMs);
   }
 
   shutDown() {
@@ -577,35 +589,13 @@ export class GraphQLController extends ConduitRouter {
     delete this._apollo;
   }
 
-  private importDbTypes() {
-    importDbTypes(this._parser, this.updateSchemaType.bind(this));
-  }
-
   updateSchemaType(typeName: string, typeFields: ConduitModel, refresh = true) {
     this.generateType(typeName, typeFields, true);
     this.generateSchema();
     if (refresh) {
       // refresh on schema type update (TypeRegistry)
-      // false on this.refreshGQLServer() -> importDbTypes() -> updateSchemaType()
+      // false on refreshGQLServer() -> importDbTypes() -> updateSchemaType()
       this.scheduleApolloRefresh();
     }
-  }
-
-  private splitParamsToPathAndUrlParams(params: Indexable, urlParameters?: Indexable) {
-    const queryParams: Indexable = {};
-    const urlParams: Indexable = {};
-    const bodyParams: Indexable = {};
-    Object.assign(bodyParams, params.params);
-    for (const key in params) {
-      if (key === 'params') {
-        continue;
-      }
-      if (!urlParameters?.[key]) {
-        queryParams[key] = params[key];
-      } else {
-        urlParams[key] = params[key];
-      }
-    }
-    return { urlParams, queryParams, bodyParams };
   }
 }

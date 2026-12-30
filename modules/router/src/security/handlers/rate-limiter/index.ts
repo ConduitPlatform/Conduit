@@ -1,9 +1,12 @@
 import { Cluster, Redis } from 'ioredis';
 import { ConduitGrpcSdk, ConduitError } from '@conduitplatform/grpc-sdk';
-import { extractClientIp, HermesErrorCodes } from '@conduitplatform/hermes';
+import {
+  extractClientIp,
+  HermesErrorCodes,
+  incrementRateLimit,
+} from '@conduitplatform/hermes';
 import { ConfigController } from '@conduitplatform/module-tools';
 import { isNil } from 'lodash-es';
-import { incrementRateLimit } from '../../rateLimit.logic.js';
 
 export class RateLimiter {
   private redisClient: Redis | Cluster;

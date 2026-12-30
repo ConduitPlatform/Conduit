@@ -347,6 +347,7 @@ export class ConfigStorage {
       () => {
         if (
           !this.stopped &&
+          !this.localReconciling &&
           this.grpcSdk.isAvailable('database') &&
           this.toBeReconciled.length > 0
         ) {
@@ -365,7 +366,10 @@ export class ConfigStorage {
   reconcile() {
     if (this.stopped) return;
     this.changeState(true);
-    const promises = this.toBeReconciled.map(moduleName => {
+    // a config that is saved from here on stays listed for the next reconcile
+    const names = this.toBeReconciled;
+    this.toBeReconciled = [];
+    const promises = names.map(moduleName => {
       return Promise.all([
         this.getConfig(moduleName, false),
         this.getConfigVersion(moduleName),
@@ -398,10 +402,10 @@ export class ConfigStorage {
     Promise.all(promises)
       .then(() => {
         ConduitGrpcSdk.Logger.log('Module configurations reconciled!');
-        this.toBeReconciled = [];
         this.changeState(false);
       })
       .catch(e => {
+        this.toBeReconciled = [...new Set([...names, ...this.toBeReconciled])];
         ConduitGrpcSdk.Logger.error('Module configurations failed to reconcile!');
         ConduitGrpcSdk.Logger.error(e);
         this.changeState(false);

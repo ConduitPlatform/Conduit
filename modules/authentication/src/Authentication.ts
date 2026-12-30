@@ -135,6 +135,7 @@ import {
   accountLinkOffered,
   countIdentifierCollisions,
   deleteUserRealmMemberships,
+  deleteUserRelations,
   getRealmSlugById,
   identityMode,
   identityModeConfigError,
@@ -224,7 +225,6 @@ export default class Authentication extends ManagedModule<Config> {
   private tokenCleanupInterval: ReturnType<typeof setInterval> | null = null;
   private monitorsActive = false;
   private realmBusSubscribed = false;
-  private _authzUserResourceDispose: (() => void) | null = null;
 
   constructor(peerManifestRoot?: string) {
     super('authentication', peerManifestRoot);
@@ -233,13 +233,7 @@ export default class Authentication extends ManagedModule<Config> {
 
   async onServerStart() {
     await this.awaitPeersFromManifest();
-    this._authzUserResourceDispose = this.grpcSdk.oncePeerUp(
-      'authorization',
-      async () => {
-        this._authzUserResourceDispose = null;
-        await this.grpcSdk.authorization!.defineResource(UserAuthz);
-      },
-    );
+    this.defineUserResource();
     this.database = this.grpcSdk.database!;
     TokenProvider.getInstance(this.grpcSdk);
     // session registry, user cache and team claim cache (lazy: Redis may not be up yet)
@@ -248,7 +242,7 @@ export default class Authentication extends ManagedModule<Config> {
     RoutingManager.setUserResolver(resolveUserById);
     await this.registerSchemas();
     this.subscribeToRealmUpdates();
-    await runMigrations(this.grpcSdk);
+    // before the migrations, which clear columns that used to be required
     for (const model of Object.values(models)) {
       const modelInstance = model.getInstance();
       if (
@@ -258,6 +252,7 @@ export default class Authentication extends ManagedModule<Config> {
         continue;
       await this.database.migrate(modelInstance.name);
     }
+    await runMigrations(this.grpcSdk);
   }
 
   // Framework export/import (GitOps)
@@ -851,6 +846,25 @@ export default class Authentication extends ManagedModule<Config> {
     });
   }
 
+  /** Nothing can be owned by or granted to a user before the resource is defined. */
+  private defineUserResource() {
+    let failed = false;
+    this.grpcSdk.oncePeerUp(
+      'authorization',
+      async () => {
+        await this.grpcSdk.authorization!.defineResource(UserAuthz).catch(err => {
+          failed = true;
+          throw err;
+        });
+        // the routes of teams need a definition as well, which may have failed with this one
+        if (failed && ConfigController.getInstance().config?.active) {
+          this.refreshAppRoutes();
+        }
+      },
+      { retry: true },
+    );
+  }
+
   initMonitors() {
     if (this.monitorsActive) return;
     this.monitorsActive = true;
@@ -861,8 +875,6 @@ export default class Authentication extends ManagedModule<Config> {
     if (!this.monitorsActive) return;
     this.monitorsActive = false;
     this.disposeDeclaredPeerWatches();
-    this._authzUserResourceDispose?.();
-    this._authzUserResourceDispose = null;
   }
 
   protected override onDeclaredPeerConnectionUpdate(
@@ -1204,6 +1216,8 @@ export default class Authentication extends ManagedModule<Config> {
   ) {
     const { userId } = call.request;
     try {
+      // before the user goes, so that a failure leaves a user who can be deleted again
+      await deleteUserRelations(this.grpcSdk, userId);
       // no membership row or session may outlive its user
       await this.database.withOptionalTransaction(async db => {
         await models.User.getInstance().deleteOne({ _id: userId }, { transaction: db });
@@ -1689,9 +1703,9 @@ export default class Authentication extends ManagedModule<Config> {
           resource: 'Team:' + teamId,
         });
       } catch (e) {
-        ConduitGrpcSdk.Logger.warn(
-          `Failed to delete old parent relation: ${parseErrorPayload(e).message}`,
-        );
+        // The old parent would keep its access: once the team has its new parent, no other
+        // call removes that. A new attempt does not find what an earlier one removed.
+        if (!hasConduitCode(e, 'RELATION_NOT_FOUND')) throw e;
       }
     }
 

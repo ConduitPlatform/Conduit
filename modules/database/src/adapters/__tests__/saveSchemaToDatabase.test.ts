@@ -74,6 +74,23 @@ describe('saveSchemaToDatabase against concurrent replicas', () => {
     expect(updates).toEqual([['r1', 'Client']]);
   });
 
+  it('updates again after a peer changed the row at the same time', async () => {
+    let conflicts = 1;
+    const { adapter, calls } = fakeAdapter({
+      findOne: async () => ({ _id: 'r1', ownerModule: 'm' }),
+      findByIdAndUpdate: async id => {
+        if (conflicts-- > 0) {
+          throw Object.assign(new Error('Record has changed since last read'), {
+            original: { code: 'ER_CHECKREAD', errno: 1020 },
+          });
+        }
+        return { _id: id };
+      },
+    });
+    await save(adapter, schema());
+    expect(calls).toEqual({ findOne: 2, create: 0, update: 2 });
+  });
+
   it('a unique violation with no row under this name (another schema owns the collection) stays an error', async () => {
     const error = duplicateKey();
     const { adapter, calls } = fakeAdapter({

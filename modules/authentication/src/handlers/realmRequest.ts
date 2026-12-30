@@ -343,13 +343,8 @@ export async function rollbackRegisteredUser(
   const steps: (() => Promise<unknown>)[] = [
     () => deleteUserRealmMemberships(userId),
     () => deleteUserExternalIdentities(userId),
-    async () => {
-      try {
-        await grpcSdk.authorization!.deleteAllRelations({ subject: 'User:' + userId });
-      } catch {
-        // authorization is not available (teams off) or the user has no relations
-      }
-    },
+    // authorization may not be there (teams off)
+    async () => grpcSdk.authorization?.deleteAllRelations({ subject: 'User:' + userId }),
     () => User.getInstance().deleteOne({ _id: userId }),
   ];
   for (const step of steps) {

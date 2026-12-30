@@ -14,6 +14,10 @@ message UserLoginRequest {
 message UserCreateRequest {
   string email = 1;
   optional string password = 2;
+  // Whether the user still has to verify the email address, not whether it is verified.
+  // true: the user is created unverified and gets the verification email. Refused with
+  // VERIFICATION_DISABLED unless local.verification.required and send_email are on.
+  // false (default): the user is created verified, and no email is sent.
   bool verify = 3;
   optional string anonymousId = 4;
   optional string userData = 5;

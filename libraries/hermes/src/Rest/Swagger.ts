@@ -1,8 +1,13 @@
 import { SwaggerParser } from './SwaggerParser.js';
 import { cloneDeep, isNil } from 'lodash-es';
-import { ConduitModel, ConduitRouteActions, Indexable } from '@conduitplatform/grpc-sdk';
+import {
+  ConduitGrpcSdk,
+  ConduitModel,
+  ConduitRouteActions,
+  Indexable,
+} from '@conduitplatform/grpc-sdk';
 import { SwaggerRouterMetadata } from '../types/index.js';
-import { ConduitRoute } from '../classes/index.js';
+import { ConduitRoute, TypeRegistry } from '../classes/index.js';
 import { importDbTypes } from '../utils/types.js';
 import { processSwaggerParams } from './SimpleTypeParamUtils.js';
 import { mapGrpcErrorToHttp } from './util.js';
@@ -24,13 +29,15 @@ export class SwaggerGenerator {
   private _swaggerDoc: Indexable;
   private _routerMetadata: SwaggerRouterMetadata;
   private readonly _parser: SwaggerParser;
+  private _missingTypes = '';
 
   constructor(readonly getSwaggerRouterMetadata: () => SwaggerRouterMetadata) {
-    this.cleanup();
     this._parser = new SwaggerParser();
+    this.cleanup();
   }
 
   cleanup() {
+    this._parser.reset();
     this._routerMetadata = this.getSwaggerRouterMetadata();
     this._swaggerDoc = {
       openapi: '3.0.0',
@@ -284,10 +291,31 @@ export class SwaggerGenerator {
   }
 
   importDbTypes() {
-    importDbTypes(this._parser, this.updateSchemaType.bind(this));
+    const missing = importDbTypes(this._parser, this.setSchemaType.bind(this));
+    for (const name of missing) {
+      // replaced once the database has the type
+      this._swaggerDoc.components.schemas[name] = {
+        type: 'object',
+        description: `The type ${name} does not exist`,
+      };
+    }
+    const missingTypes = missing.join(', ');
+    if (!TypeRegistry.getInstance().loaded || missingTypes === this._missingTypes) return;
+    this._missingTypes = missingTypes;
+    if (missingTypes) {
+      ConduitGrpcSdk.Logger.warn(
+        `Routes are documented without the types that do not exist: ${missingTypes}`,
+      );
+    }
   }
 
   updateSchemaType(schemaName: string, schemaFields: ConduitModel) {
+    this.setSchemaType(schemaName, schemaFields);
+    // it may have new relations
+    this.importDbTypes();
+  }
+
+  private setSchemaType(schemaName: string, schemaFields: ConduitModel) {
     this._swaggerDoc.components.schemas[schemaName] = this._parser.extractTypes(
       schemaName,
       schemaFields,

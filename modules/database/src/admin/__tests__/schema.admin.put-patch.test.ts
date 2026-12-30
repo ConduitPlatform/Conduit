@@ -1,6 +1,8 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { status } from '@grpc/grpc-js';
 import { ConduitGrpcSdk, ParsedRouterRequest } from '@conduitplatform/grpc-sdk';
+import { RoutingManager } from '@conduitplatform/module-tools';
+import { AdminHandlers } from '../index.js';
 import { SchemaAdmin } from '../schema.admin.js';
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
@@ -38,13 +40,19 @@ function setup(requestedSchema: ReturnType<typeof makeRequestedSchema>) {
   const deleteMany = jest.fn().mockResolvedValue(undefined);
   const getSchemaModel = jest.fn().mockReturnValue({ model: { findOne, deleteMany } });
   const isAvailable = jest.fn().mockReturnValue(true);
-  const createSchema = jest
-    .fn()
-    .mockImplementation((schema: unknown) => Promise.resolve(schema));
+  // runs what the adapter runs once it has accepted the schema
+  const createSchema = jest.fn(
+    async (schema: any, _operation: string, _imported: boolean, beforeStore?: any) => {
+      await beforeStore?.();
+      return schema;
+    },
+  );
 
-  const database = { getSchemaModel } as unknown as DatabaseAdapter<
-    MongooseSchema | SequelizeSchema
-  >;
+  const missingRelatedSchemas = async () => [];
+  const database = {
+    getSchemaModel,
+    missingRelatedSchemas,
+  } as unknown as DatabaseAdapter<MongooseSchema | SequelizeSchema>;
   const grpcSdk = { isAvailable } as unknown as ConduitGrpcSdk;
   const schemaController = { createSchema } as unknown as SchemaController;
   const customEndpointController = {} as unknown as CustomEndpointController;
@@ -124,7 +132,7 @@ describe('SchemaAdmin PUT/PATCH split', () => {
     });
 
     it('throws FAILED_PRECONDITION when enabling authorization without the service available', async () => {
-      const { admin, isAvailable } = setup(makeRequestedSchema());
+      const { admin, isAvailable, deleteMany } = setup(makeRequestedSchema());
       isAvailable.mockReturnValue(false);
 
       await expect(
@@ -136,6 +144,7 @@ describe('SchemaAdmin PUT/PATCH split', () => {
           }),
         ),
       ).rejects.toMatchObject({ code: status.FAILED_PRECONDITION });
+      expect(deleteMany).not.toHaveBeenCalled();
     });
   });
 
@@ -186,6 +195,22 @@ describe('SchemaAdmin PUT/PATCH split', () => {
       expect(writtenSchema.fields).toEqual({ name: 'String' });
 
       warnSpy.mockRestore();
+    });
+
+    it('declares the deprecated fields in its route, or they would be left out', () => {
+      const route = jest.spyOn(RoutingManager.prototype, 'route');
+      route.mockImplementation(() => {});
+      const register = jest.spyOn(RoutingManager.prototype, 'registerRoutes');
+      register.mockImplementation(async () => {});
+      const realtime = { registerAdmin: () => {} } as any;
+      const none = {} as any;
+      new AdminHandlers(none, none, none, none, none, realtime);
+      const [patch] = route.mock.calls
+        .map(([input]) => input)
+        .filter(({ path, action }) => path === '/schemas/:id' && action === 'PATCH');
+      expect(Object.keys(patch.bodyParams!)).toEqual(['fields', 'conduitOptions']);
+      route.mockRestore();
+      register.mockRestore();
     });
 
     it('persists realtime conduitOptions used by live document updates', async () => {

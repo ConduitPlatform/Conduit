@@ -1,4 +1,11 @@
-import { ModelStatic, QueryTypes, Sequelize, Transaction } from 'sequelize';
+import {
+  DataTypes,
+  ModelStatic,
+  QueryOptions,
+  QueryTypes,
+  Sequelize,
+  Transaction,
+} from 'sequelize';
 import {
   ConduitGrpcSdk,
   ConduitModel,
@@ -25,7 +32,9 @@ import {
   compileSchema,
   resolveRelatedSchemas,
   tableFetch,
+  selfJoinTablePrefix,
 } from './utils/index.js';
+import { relatedSchemaNames } from './utils/extractors/index.js';
 import { createSequelize } from './utils/sqlite.js';
 import { sqlIntroSchemaConverter } from '../../introspection/sequelize/utils.js';
 import {
@@ -158,11 +167,12 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       query,
     );
     const dialect = this.sequelize.getDialect();
-    const queryViewName = dialect === 'postgres' ? `"${viewName}"` : viewName;
+    // unquoted, MySQL and MariaDB can read the generated name as a number
+    const queryViewName = this.quoteColumn(viewName);
     const viewQuery =
       dialect !== 'sqlite'
         ? `CREATE OR REPLACE VIEW ${queryViewName} AS ${query.sqlQuery}`
-        : `CREATE VIEW IF NOT EXISTS" ${queryViewName} AS ${query.sqlQuery}`;
+        : `CREATE VIEW IF NOT EXISTS ${queryViewName} AS ${query.sqlQuery}`;
     await this.sequelize.query(viewQuery).catch(err => {
       if (
         err.name !== 'SequelizeUniqueConstraintError' &&
@@ -203,7 +213,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
 
   async deleteView(viewName: string, instanceSync = false): Promise<void> {
     if (this.views[viewName]) {
-      await this.sequelize.query(`DROP VIEW IF EXISTS "${viewName}"`);
+      await this.sequelize.query(`DROP VIEW IF EXISTS ${this.quoteColumn(viewName)}`);
     }
     await this.models['Views'].deleteOne({ name: viewName });
     delete this.views[viewName];
@@ -220,8 +230,21 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     const tableNames: string[] = await tableFetch(this.sequelize, sqlSchemaName);
     const declaredSchemaTableName =
       this.models['_DeclaredSchema'].originalSchema.collectionName;
+    // the tables behind array relations, see joinTable
+    const joinTables = new Set(
+      declaredSchemas.flatMap((owner: ConduitSchema) =>
+        declaredSchemas.map(
+          (related: ConduitSchema) => `${owner.collectionName}_${related.name}`,
+        ),
+      ),
+    );
+    const isJoinTable = (table: string) =>
+      joinTables.has(table) ||
+      declaredSchemas.some((schema: ConduitSchema) =>
+        table.startsWith(selfJoinTablePrefix(schema.collectionName, schema.name)),
+      );
     for (const table of tableNames) {
-      if (table === declaredSchemaTableName) continue;
+      if (table === declaredSchemaTableName || isJoinTable(table)) continue;
       if (table.startsWith('_cnd_')) continue;
       const tableInDeclaredSchemas = declaredSchemas.some(
         (declaredSchema: ConduitSchema) => {
@@ -239,6 +262,9 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
   }
 
   async introspectDatabase(): Promise<ConduitSchema[]> {
+    const isPostgres = this.sequelize.getDialect() === 'postgres';
+    // of the names it finds; MariaDB calls the database a schema
+    const prefix = `${isPostgres ? sqlSchemaName : this.sequelize.getDatabaseName()}.`;
     const options = {
       directory: '',
       additional: {
@@ -247,7 +273,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       singularize: true,
       useDefine: true,
       closeConnectionAutomatically: false,
-      schema: sqlSchemaName,
+      schema: isPostgres ? sqlSchemaName : undefined,
     };
     const introspectedSchemas: ConduitSchema[] = [];
     const declaredSchemas = await this.getSchemaModel('_DeclaredSchema').model.findMany(
@@ -273,12 +299,12 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     const data = await auto.run();
     const tables = Object.fromEntries(
       Object.entries(data.tables).filter(([key]) =>
-        introspectableSchemas.includes(key.replace(`${sqlSchemaName}.`, '')),
+        introspectableSchemas.includes(key.replace(prefix, '')),
       ),
     );
     for (const tableName of Object.keys(tables)) {
       const table = tables[tableName];
-      const originalName = tableName.split('.')[1];
+      const originalName = tableName.replace(prefix, '');
       const schema = await this.introspectSchema(table, originalName);
       introspectedSchemas.push(schema);
       ConduitGrpcSdk.Logger.log(`Introspected schema ${originalName}`);
@@ -333,16 +359,23 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       : schema.name;
   }
 
+  async missingRelatedSchemas(schemaName: string, fields: ConduitModel) {
+    const missing: string[] = [];
+    for (const related of relatedSchemaNames(fields)) {
+      if (related === schemaName || this.models[related]) continue;
+      // another replica can have created it a moment ago
+      if (!(await this.isSchemaDeclared(related))) missing.push(related);
+    }
+    return missing;
+  }
+
   protected async _createSchemaFromAdapter(
     schema: ConduitDatabaseSchema,
     saveToDb: boolean = true,
     isInstanceSync: boolean = false,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<SequelizeSchema> {
-    for (const [key, value] of Object.entries(this.views)) {
-      if (value.originalSchema.name === schema.name) {
-        await this.deleteView(key);
-      }
-    }
+    await this.deleteViewsOf(schema.name);
     const compiledSchema = compileSchema(
       schema,
       this.registeredSchemas,
@@ -393,8 +426,10 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       await resolveRelatedSchemas(schema, extractedRelations, this.models),
     );
     this.models[schema.name].bindExtractedRelations();
+    this.warnOnSharedLists(schema.name);
 
     try {
+      await beforeStore?.();
       const noSync =
         this.models[schema.name].originalSchema.modelOptions.conduit!.noSync ||
         isInstanceSync;
@@ -452,8 +487,9 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     if (this.models[schemaName].originalSchema.ownerModule !== callerModule) {
       throw new ModuleError(errors.SCHEMA_NOT_OWNED);
     }
+    await this.deleteViewsOf(schemaName);
     if (deleteData) {
-      await this.models[schemaName].model.drop();
+      await this.models[schemaName].drop();
     }
     const model = await this.models['_DeclaredSchema'].findOne(
       JSON.stringify({ name: schemaName }),
@@ -850,17 +886,16 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     });
   }
 
-  async execRawQuery(schemaName: string, rawQuery: RawSQLQuery) {
-    return await this.sequelize
-      .query(rawQuery.query, rawQuery.options)
-      .catch((e: Error) => {
-        throw new ModuleError(errors.DATABASE_OPERATION_FAILED, e.message);
-      });
+  async execRawQuery(schemaName: string, rawQuery: RawSQLQuery): Promise<any> {
+    const { query, options } = rawQuery as { query: string; options?: QueryOptions };
+    return await this.sequelize.query(query, options).catch((e: Error) => {
+      throw new ModuleError(errors.DATABASE_OPERATION_FAILED, e.message);
+    });
   }
 
   /** `alter: true`: drops and re-types columns. For schemas edited through the admin API. */
   async syncSchema(name: string) {
-    await this.ddlRetrying(name, () => this.models[name].model.sync({ alter: true }));
+    await this.ddlRetrying(name, () => this.models[name].alterTable());
   }
 
   /**
@@ -877,11 +912,9 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     await this.ddlRetrying(name, () => schema.sync());
     try {
       const models = [schema.model];
-      for (const value of Object.values(schema.extractedRelations)) {
+      for (const [relation, value] of Object.entries(schema.extractedRelations)) {
         if (!Array.isArray(value)) continue;
-        const junction =
-          this.sequelize.models[`${schema.model.name}_${value[0].originalSchema.name}`];
-        if (junction) models.push(junction);
+        models.push((schema.model.associations[relation] as any).through.model);
       }
       for (const model of models) await this.tidyTable(name, model);
     } catch (e) {
@@ -1053,6 +1086,25 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       );
     }
     return undefined;
+  }
+
+  /** Two lists of the same model share one join table, see joinTable. */
+  private warnOnSharedLists(schemaName: string) {
+    const { extractedRelations } = this.models[schemaName];
+    const lists: Record<string, string[]> = {};
+    for (const [relation, value] of Object.entries(extractedRelations)) {
+      if (!Array.isArray(value)) continue;
+      const related = value[0].originalSchema.name;
+      if (related !== schemaName) (lists[related] ??= []).push(relation);
+    }
+    for (const [related, relations] of Object.entries(lists)) {
+      if (relations.length < 2) continue;
+      const fields = relations.sort().join(', ');
+      if (!this.firstTime(`shared.${schemaName}.${fields}`)) continue;
+      ConduitGrpcSdk.Logger.warn(
+        `The lists ${fields} of schema "${schemaName}" all relate to "${related}". On SQL databases they share one table: writing one of them replaces the others. Keep one list per related schema, or use a schema of its own for each.`,
+      );
+    }
   }
 
   /** A column name quoted for the dialect in use. */
@@ -1374,6 +1426,36 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
 
   protected connect() {
     this.sequelize = createSequelize(this.connectionUri);
+    if (!['mysql', 'mariadb'].includes(this.sequelize.getDialect())) return;
+    // Dates have whole seconds there unless the column says otherwise. This covers the
+    // timestamps and the join tables, which Sequelize defines itself. Existing columns
+    // stay: given milliseconds, MySQL rounds up, and no date is equal to the stored one.
+    this.sequelize.addHook('afterDefine', (model: any) => {
+      const table = model.getTableName();
+      for (const attribute of Object.values<any>(model.rawAttributes)) {
+        if (
+          !(attribute.type instanceof DataTypes.DATE) ||
+          (attribute.type as any)._length
+        )
+          continue;
+        const column = `${table.tableName ?? table}.${attribute.field}`.toLowerCase();
+        if (!this.wholeSecondColumns.has(column)) attribute.type = new DataTypes.DATE(3);
+      }
+      model.refreshAttributes();
+    });
+  }
+
+  /** Lower-case `table.column` of the dates that are stored without milliseconds. */
+  private wholeSecondColumns = new Set<string>();
+
+  private async findWholeSecondColumns() {
+    if (!['mysql', 'mariadb'].includes(this.sequelize.getDialect())) return;
+    const columns = await this.sequelize.query<{ name: string }>(
+      `SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS name FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND DATA_TYPE = 'datetime' AND DATETIME_PRECISION = 0`,
+      { type: QueryTypes.SELECT },
+    );
+    this.wholeSecondColumns = new Set(columns.map(({ name }) => name.toLowerCase()));
   }
 
   protected async ensureConnected() {
@@ -1387,6 +1469,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
           process.exit(1);
         }
         ConduitGrpcSdk.Logger.log('Sequelize connection established successfully');
+        await this.findWholeSecondColumns();
         return;
       } catch (err: any) {
         error = err;

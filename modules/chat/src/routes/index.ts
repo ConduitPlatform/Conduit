@@ -357,6 +357,7 @@ export class ChatRoutes {
       const rooms = await ChatRoom.getInstance()
         .findMany({ participants: user._id, deleted: false })
         .catch(ModuleError.rethrow(errors.CHAT_DATABASE_ERROR));
+      if (rooms.length === 0) return { messages: [], count: 0 };
       const query = {
         room: { $in: rooms.map((room: ChatRoom) => room._id) },
         deleted: false,

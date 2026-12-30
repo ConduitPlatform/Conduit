@@ -13,13 +13,13 @@ import { status } from '@grpc/grpc-js';
 import path from 'path';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  ConduitMiddleware,
   ConduitRequest,
   ConduitRoute,
   ConduitRoutingController,
   ConduitSocket,
   grpcToConduitRoute,
   RouteT,
+  setServedPaths,
   SocketPush,
 } from '@conduitplatform/hermes';
 import { isNaN } from 'lodash-es';
@@ -93,7 +93,6 @@ import {
   StoredChainIndex,
   StoredMiddleware,
   StoredPatchIndex,
-  unregisteredStored,
 } from './middlewarePatch.logic.js';
 import { createSingleFlight } from './singleFlight.js';
 import { socketSettingsFromConfig } from './config/socketSettings.js';
@@ -113,6 +112,10 @@ const MIDDLEWARE_APPLY_MAX_RETRIES = 20;
 const BUS_APPLY_DELAY_MS = 3000;
 const STATE_WRITE_BOUND_MS = 5000;
 export const MIDDLEWARE_PATCHED_EVENT = 'router:middleware-patched';
+
+/** Middlewares have no action, so their function names them. */
+const servingKey = (route: RouteT) =>
+  [route.options?.action, route.options?.path, route.grpcFunction].join(' ');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -135,14 +138,12 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private adminRouter: AdminHandlers;
   private readonly _routes: string[];
   private readonly _globalMiddlewares: string[];
-  private readonly _socketGlobalMiddlewareHandlers: ((
-    req: ConduitRequest,
-    res: Response,
-    next: NextFunction,
-  ) => void)[];
   private _grpcRoutes: {
     [field: string]: RouteT[];
   } = {};
+  // Which url answers each route, as instances of a module register the same routes.
+  private readonly _servingUrls = new Map<string, string>();
+  private readonly _urlModules = new Map<string, string>();
   private _sdkRoutes: { path: string; action: string }[] = [];
   private database: DatabaseProvider;
   private hasAppliedMiddleware: string[] = [];
@@ -164,15 +165,12 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   private _haInitialized = false;
   private eventRelayManager: EventRelayManager;
   private eventsSocket?: ConduitSocket;
-  private socketsPreviouslyStopped = false;
-  private securityMiddlewareInitialized = false;
 
   constructor(peerManifestRoot?: string) {
     super('router', peerManifestRoot);
     this.updateHealth(HealthCheckStatus.UNKNOWN, true);
     this._routes = [];
     this._globalMiddlewares = [];
-    this._socketGlobalMiddlewareHandlers = [];
   }
 
   async onServerStart() {
@@ -250,20 +248,16 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
 
   async onConfig() {
     const config = ConfigController.getInstance().config;
-    const shouldRebindSocketGlobals =
-      config.transports.sockets &&
-      this.socketsPreviouslyStopped &&
-      this.securityMiddlewareInitialized;
-    let atLeastOne = false;
+    // Before any transport starts: sockets accept connections right away. Sockets that are
+    // enabled later get the same middlewares, once, from the routing controller.
+    this._security.setupMiddlewares();
     if (config.transports.graphql) {
       this._internalRouter.initGraphQL();
-      atLeastOne = true;
     } else {
       this._internalRouter.stopGraphQL();
     }
     if (config.transports.rest) {
       this._internalRouter.initRest();
-      atLeastOne = true;
     } else {
       this._internalRouter.stopRest();
     }
@@ -271,22 +265,12 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       this._internalRouter.setSocketSettings(socketSettingsFromConfig(config));
       this._internalRouter.initSockets();
       await this.eventRelayManager.start();
-      atLeastOne = true;
     } else {
       await this.eventRelayManager?.stop();
       this._internalRouter.stopSockets();
-      this.socketsPreviouslyStopped = true;
     }
 
-    if (atLeastOne && !this.securityMiddlewareInitialized) {
-      this._security.setupMiddlewares();
-      this.securityMiddlewareInitialized = true;
-    }
     if (config.transports.sockets) {
-      if (shouldRebindSocketGlobals) {
-        this.rebindSocketGlobalMiddlewares();
-      }
-      this.socketsPreviouslyStopped = false;
       this.registerEventsNamespace();
     }
     if (!this._sdkRoutes.some(r => r.path === '/ready')) {
@@ -544,11 +528,10 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   }
 
   /**
-   * The chain each held route should have: its declared chain plus the stored patches.
-   * With `forState`, middlewares not registered on this replica are kept, so the shared
-   * chain is the same on every replica.
+   * The chain each held route should have, the same on every replica: its declared chain
+   * plus the stored patches.
    */
-  private expectedChains(forState: boolean) {
+  private expectedChains() {
     // Keyed by url: two modules may register the same action and path.
     const expected = new Map<string, Map<string, string[]>>();
     if (!this._storedMiddleware || !this._storedChains) return expected;
@@ -563,37 +546,28 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         if (!expected.has(url)) expected.set(url, new Map());
         expected
           .get(url)!
-          .set(
-            key,
-            effectiveChain(
-              declared,
-              forState
-                ? rows
-                : rows.filter(row => this._internalRouter.hasMiddleware(row.middleware)),
-              this._storedChains.get(key),
-            ),
-          );
+          .set(key, effectiveChain(declared, rows, this._storedChains.get(key)));
       }
     }
     return expected;
   }
 
-  private async reconcileChains(stateRaw: RouterState | null, refreshed: boolean) {
-    // A stale copy may predate another replica's patch, so only a fresh one is used.
-    if (this._patchesInFlight > 0 || !refreshed) return;
-    const served = this.expectedChains(false);
-    if (served.size === 0) return;
+  /** Gives every held route its expected chain, in memory; returns the changed routes. */
+  private correctChains(): string[] {
+    const corrected: string[] = [];
+    const expected = this.expectedChains();
     for (const [url, routes] of Object.entries(this._grpcRoutes)) {
       for (const route of routes) {
         const options = route.options;
         if (!options?.path || !options.action) continue;
-        const chain = served.get(url)?.get(routeKey(options.action, options.path));
+        const key = routeKey(options.action, options.path);
+        const chain = expected.get(url)?.get(key);
         if (!chain || isDeepStrictEqual(options.middlewares ?? [], chain)) continue;
         try {
-          ConduitGrpcSdk.Logger.warn(
-            `Chain of ${options.action} ${options.path} corrected to what its module declared and the stored patches give`,
-          );
           this.setGrpcRouteMiddleware(url, routes.indexOf(route), chain);
+          corrected.push(key);
+          // Another instance answers it, with its own chain.
+          if (this.findGrpcRoute(options.path, options.action).url !== url) continue;
           this._internalRouter.patchRouteMiddlewares({
             path: options.path,
             action: options.action as ConduitRouteActions,
@@ -604,6 +578,17 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           ConduitGrpcSdk.Logger.error(err as Error);
         }
       }
+    }
+    return corrected;
+  }
+
+  private async reconcileChains(stateRaw: RouterState | null, refreshed: boolean) {
+    // A stale copy may predate another replica's patch, so only a fresh one is used.
+    if (this._patchesInFlight > 0 || !refreshed) return;
+    for (const key of this.correctChains()) {
+      ConduitGrpcSdk.Logger.warn(
+        `Chain of ${key} corrected to what its module declared and the stored patches give`,
+      );
     }
     if (this.staleStateByUrl(stateRaw).size === 0) return;
     await this.writeBounded(live =>
@@ -623,7 +608,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   /** The state chains that differ from the expected ones, for this replica's own entries. */
   private staleStateByUrl(state: RouterState | null) {
     const byUrl = new Map<string, StateChain[]>();
-    const expected = this.expectedChains(true);
+    const expected = this.expectedChains();
     if (expected.size === 0) return byUrl;
     for (const entry of state?.routes ?? []) {
       const url = entry?.url;
@@ -709,6 +694,12 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     this.writeBounded(live =>
       this.grpcSdk.state!.modifyState(
         unlessExpired(live, async (existingState: Indexable) => {
+          if (
+            origin.token !== undefined &&
+            this._registry.superseded(url, origin.token)
+          ) {
+            return existingState;
+          }
           const stored = (
             existingState?.routes as { url?: string; generation?: number }[] | undefined
           )?.find(e => e?.url === url);
@@ -839,11 +830,15 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     // Generation of the state entry or bus message the routes came with.
     token?: EntryToken,
   ): RegistrationPlan<RouteT> {
+    if (!trusted) {
+      // Patches are stored for the paths served, but modules send paths without their name.
+      setServedPaths(incoming, moduleName === 'core' ? undefined : moduleName);
+    }
     const plan = trusted
       ? planTrustedRegistration(this._grpcRoutes[url], incoming)
       : planRegistration(this._grpcRoutes[url], incoming, this._storedMiddleware, {
           isRegistered: name => this._internalRouter.hasMiddleware(name),
-          onSkipped: name => this.warnSkippedMiddleware(name),
+          onUnregistered: (name, route) => this.warnUnregisteredMiddleware(name, route),
           chains: this._storedChains,
         });
     // Keeps the unpatched routes to tell declared middlewares from injected ones.
@@ -854,32 +849,49 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       declared,
       token,
     });
-    if (!plan.changed) return plan;
+    if (moduleName) this._urlModules.set(url, moduleName);
+    if (!plan.changed) {
+      // The module is back at an address it had: another one answers its routes since.
+      if (moduleName && this.servedByOtherInstance(url, moduleName)) {
+        this.serveRoutes(url);
+      }
+      return plan;
+    }
     const routes = plan.routes;
     // Stored patches could not be applied to these routes; the next apply retries the url.
     if (plan.needsApply) {
       this.markUnapplied(url);
     }
-    const regularRoutes: RouteT[] = [];
-    for (const route of routes) {
-      regularRoutes.push(route as RouteT);
-    }
-    let processedRoutes: (ConduitRoute | ConduitMiddleware | ConduitSocket)[] = [];
-    if (regularRoutes.length > 0) {
-      processedRoutes = grpcToConduitRoute(
-        'Router',
-        {
-          routes: regularRoutes as RouteT[],
-          routerUrl: url,
-        },
-        moduleName === 'core' ? undefined : moduleName,
-        this.grpcSdk.grpcToken,
-      );
+    if (routes.length > 0) {
       this._grpcRoutes[url] = routes;
+      this.serveRoutes(url);
     }
-    this._internalRouter.registerRoutes(processedRoutes, url);
     this.cleanupRoutes();
     return plan;
+  }
+
+  /** Sends the requests of the routes held for a url to that url. */
+  private serveRoutes(url: string) {
+    const routes = this._grpcRoutes[url];
+    const processedRoutes = grpcToConduitRoute(
+      'Router',
+      { routes: [...routes], routerUrl: url },
+      undefined,
+      this.grpcSdk.grpcToken,
+    );
+    this._internalRouter.registerRoutes(processedRoutes, url);
+    for (const route of routes) this._servingUrls.set(servingKey(route), url);
+  }
+
+  private servedByOtherInstance(url: string, moduleName: string) {
+    return this._grpcRoutes[url].some(route => {
+      const serving = this._servingUrls.get(servingKey(route));
+      return (
+        serving !== undefined &&
+        serving !== url &&
+        (this._urlModules.get(serving) ?? moduleName) === moduleName
+      );
+    });
   }
 
   /**
@@ -902,6 +914,16 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         this._registry.forget(url);
       } else this._grpcRoutes[url] = kept;
       this.markUnapplied(url);
+    }
+    // The left url may still answer routes that a registered url holds, too.
+    const left = new Set(lost.map(entry => entry.url));
+    for (const [url, routes] of Object.entries(this._grpcRoutes)) {
+      if (!registered.has(url)) continue;
+      if (
+        routes.some(route => left.has(this._servingUrls.get(servingKey(route)) ?? ''))
+      ) {
+        this.serveRoutes(url);
+      }
     }
     this.cleanupRoutes();
   }
@@ -949,16 +971,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     socketMiddleware: boolean = false,
   ) {
     this._globalMiddlewares.push(name);
-    if (socketMiddleware) {
-      this._socketGlobalMiddlewareHandlers.push(middleware);
-    }
     this._internalRouter.registerMiddleware(middleware, socketMiddleware);
-  }
-
-  private rebindSocketGlobalMiddlewares() {
-    for (const middleware of this._socketGlobalMiddlewareHandlers) {
-      this._internalRouter.registerSocketGlobalMiddleware(middleware);
-    }
   }
 
   // Runs after module-tools stopped the gRPC server: stop accepting connections, let
@@ -1053,6 +1066,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     const state = parseRouterState(r);
     const entries = Array.isArray(state?.routes) ? state!.routes! : [];
     entries.forEach(entry => {
+      // Registered here before this ran: the state sync settles it.
+      if (this._registry.isPending(entry.url)) return;
       try {
         this.internalRegisterRoute(
           entry.routes as RouteT[],
@@ -1066,6 +1081,13 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     });
+    // The state may have missed a patch, or be a restored backup: the rows win over it.
+    // Read after it, so that they are not older than what it holds.
+    await this.refreshStoredMiddleware().catch(err =>
+      ConduitGrpcSdk.Logger.warn(
+        `Refreshing stored middleware failed: ${(err as Error)?.message}`,
+      ),
+    );
     ConduitGrpcSdk.Logger.log('Recovered routes');
   }
 
@@ -1098,6 +1120,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
   ) {
     /* When moduleUrl is missing, the function is triggered by the router's patchRouteMiddlewares endpoint handler
      moduleUrl is used for permission checks when removing a middleware that belongs to another module from a route */
+    const byAdmin = !moduleUrl;
     if (!moduleUrl) {
       moduleUrl = await this.grpcSdk.config.getModuleUrlByName('router').then(r => r.url);
     }
@@ -1106,13 +1129,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     }
     const { url, routeIndex } = this.findGrpcRoute(path, action);
     if (persist) {
-      return this.storeAndApplyPatch(path, action, middlewares, moduleUrl!);
+      return this.storeAndApplyPatch(path, action, middlewares, moduleUrl!, byAdmin);
     }
-    const route = this.getGrpcRoute(url, routeIndex);
-    // Only middlewares the chain adds need to be registered.
-    this.assertRegistered(
-      middlewares.filter(m => !(route.options!.middlewares ?? []).includes(m)),
-    );
     await this.writeBounded(live =>
       this.updateStateForMiddlewarePatch(middlewares, path, action, live),
     );
@@ -1141,6 +1159,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     action: string,
     middlewares: string[],
     moduleUrl: string,
+    byAdmin: boolean,
   ) {
     const key = routeKey(action, path);
     // Makes a refresh that read the rows before this write discard its result.
@@ -1149,7 +1168,13 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     let failure: unknown;
     let patchResult!: { patched: string[]; kept: string[] };
     try {
-      const plan = await this.storeMiddlewarePatch(path, action, middlewares, moduleUrl);
+      const plan = await this.storeMiddlewarePatch(
+        path,
+        action,
+        middlewares,
+        moduleUrl,
+        byAdmin,
+      );
       patchResult = plan;
       this._storedMiddleware?.set(key, plan.rows);
       if (plan.chain) this._storedChains?.set(key, plan.chain);
@@ -1163,6 +1188,8 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           middlewares: plan.patched,
         });
       }
+      // The other instances of the module hold the route, too.
+      this.correctChains();
     } catch (e) {
       failure = e;
     } finally {
@@ -1281,7 +1308,6 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       );
       if (isDeepStrictEqual(latest, written)) return written;
       try {
-        this.assertRegistered(latest.filter(name => !held.includes(name)));
         await this.updateStateForMiddlewarePatch(latest, path, action);
         written = latest;
       } catch (err) {
@@ -1309,6 +1335,7 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     action: string,
     middlewares: string[],
     moduleUrl: string,
+    byAdmin: boolean,
   ) {
     const key = routeKey(action, path);
     // Read after the last await; a refresh may have replaced them.
@@ -1342,7 +1369,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           record: indexStoredChains(recordDocs as unknown as StoredChain[]).get(key),
         },
         declared,
-        isRegistered: name => this._internalRouter.hasMiddleware(name),
+        // Its module may be gone for good, with a route that answers 500 until then.
+        mayDeleteRow: row =>
+          byAdmin && !this._internalRouter.hasMiddleware(row.middleware),
         check: (route, patch, caller) =>
           this._internalRouter.filterMiddlewaresPatch(route, patch, caller) as [
             string[],
@@ -1418,16 +1447,11 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
           { transaction: db },
         )) as unknown as StoredChain[],
       ).get(key);
-      // Compare all stored rows, since rows of modules not registered here are no race.
       const written = effectiveChain(plan.base, plan.rows, plan.chain ?? undefined);
       if (isDeepStrictEqual(effectiveChain(plan.base, rowsAfter, recordAfter), written)) {
         return plan;
       }
-      const settled = effectiveChain(
-        plan.base,
-        rowsAfter.filter(row => this._internalRouter.hasMiddleware(row.middleware)),
-        recordAfter,
-      );
+      const settled = effectiveChain(plan.base, rowsAfter, recordAfter);
       ConduitGrpcSdk.Logger.warn(
         `Middleware patch of ${action} ${path} raced another one: the stored chain is served`,
       );
@@ -1465,13 +1489,14 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     this._refreshTimeout.unref();
   }
 
-  private readonly _skippedMiddlewareWarned = new Set<string>();
+  private readonly _unregisteredWarned = new Set<string>();
 
-  private warnSkippedMiddleware(name: string) {
-    if (this._skippedMiddlewareWarned.has(name)) return;
-    this._skippedMiddlewareWarned.add(name);
+  private warnUnregisteredMiddleware(name: string, route: string) {
+    const warning = `${name} ${route}`;
+    if (this._unregisteredWarned.has(warning)) return;
+    this._unregisteredWarned.add(warning);
     ConduitGrpcSdk.Logger.warn(
-      `Stored middleware "${name}" is not registered: left out of re-registered routes until it is`,
+      `Stored middleware "${name}" is not registered: route ${route} answers 500 until it is, or until an admin removes it from the route`,
     );
   }
 
@@ -1510,6 +1535,9 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
         nextChains.get(key),
       );
     }
+    // Also what registered before the first load, was recovered from the state or is
+    // held for another instance of its module.
+    this.correctChains();
     return true;
   }
 
@@ -1525,20 +1553,13 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
     const path = key.slice(split + 1);
     try {
       const { url, routeIndex } = this.findGrpcRoute(path, action);
-      const isRegistered = (name: string) => this._internalRouter.hasMiddleware(name);
       const chain = reappliedChain(
         this.getGrpcRoute(url, routeIndex).options!.middlewares,
         previous,
         next,
-        isRegistered,
         { previous: previousChain, next: nextChain },
         this._registeredBase.get(key),
       );
-      // Rows of a middleware not registered yet are applied by the retrying apply run.
-      if (unregisteredStored(next, isRegistered).length > 0) {
-        this.markUnapplied(url);
-        this.scheduleMiddlewareApply();
-      }
       if (!chain) return;
       this.setGrpcRouteMiddleware(url, routeIndex, chain);
       this._internalRouter.patchRouteMiddlewares({
@@ -1682,15 +1703,20 @@ export default class ConduitDefaultRouter extends ManagedModule<Config> {
       });
   }
 
+  /** The route as held for the instance that answers it, else for the first that has it. */
   findGrpcRoute(path: string, action: string) {
-    for (const key of Object.keys(this._grpcRoutes)) {
-      const routeArray = this._grpcRoutes[key];
-      for (const r of routeArray) {
-        if (r.options.path === path && r.options.action === action) {
-          return { url: key, routeIndex: routeArray.indexOf(r as RouteT) };
-        }
+    let found: { url: string; routeIndex: number } | undefined;
+    for (const [url, routes] of Object.entries(this._grpcRoutes)) {
+      const routeIndex = routes.findIndex(
+        r => r.options.path === path && r.options.action === action,
+      );
+      if (routeIndex === -1) continue;
+      if (this._servingUrls.get(servingKey(routes[routeIndex])) === url) {
+        return { url, routeIndex };
       }
+      found ??= { url, routeIndex };
     }
+    if (found) return found;
     throw new ModuleError(
       errors.GRPC_ROUTE_NOT_FOUND,
       `Grpc route ${action} ${path} not found`,

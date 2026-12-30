@@ -1,6 +1,6 @@
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
-import { isPlainObject } from '../utils.js';
+import { isHidden, isPlainObject } from '../utils.js';
 
 export interface PopulateSchemaInfo {
   name: string;
@@ -73,6 +73,7 @@ export function assertPopulateAllowed(
       if (!Object.prototype.hasOwnProperty.call(fields, segment)) {
         invalid(`Failed populating '${path}'`);
       }
+      if (isHidden(fields[segment])) invalid(`Failed populating '${path}'`);
       const field = describeField(fields[segment]);
       if (field.kind === 'nested') {
         fields = field.fields;

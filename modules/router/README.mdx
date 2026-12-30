@@ -79,6 +79,22 @@ The number that you specify also sets the expiry time of conduit's cache. All ca
 AFTER middleware execution
 - cacheControl?: string;
 
+## Security clients
+
+With `security.clientValidation` enabled, every client request must come from a registered
+security client, whose id is sent in the `clientid` header:
+
+- Web clients are checked by their domain, against the `Origin` header or, without one, the
+  host name of the request. Callers other than browsers can send any `Origin`, so this
+  does not authenticate them.
+- Other clients also send their secret, in the `clientsecret` header.
+
+A deleted client, or one whose domain was changed, is checked anew from its next request on.
+
+Browser apps need `clientid` in `cors.allowedHeaders`, which the default list lacks. Browsers
+cannot add headers to a WebSocket connection, so with validation on they connect to sockets
+by long polling only.
+
 ## Event Relays
 
 Event Relays map an **exact** Redis bus channel to a Socket.io event on the dedicated `/events/` namespace.

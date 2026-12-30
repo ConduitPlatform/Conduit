@@ -7,13 +7,13 @@ import {
 } from '@conduitplatform/grpc-sdk';
 import { ModuleError, RouteBuilder } from '@conduitplatform/module-tools';
 import { FunctionExecutions, Functions } from '../models/index.js';
-import { isNil } from 'lodash-es';
 import { errors } from '../errors.js';
 import type { CompiledUserFunction } from '../sandbox/functionSandbox.js';
 import {
   compileUserFunctionScript,
   runUserFunctionInSandbox,
 } from '../sandbox/functionSandbox.js';
+import { readParams, readReturns } from './definition.utils.js';
 import {
   getCronPatternFromInputs,
   getCronTimezone,
@@ -35,6 +35,22 @@ function getOperation(op: string) {
       return ConduitRouteActions.PATCH;
     default:
       return ConduitRouteActions.GET;
+  }
+}
+
+/** A function that ran keeps its answer, whatever happens to its metrics. */
+function recordMetrics(name: string, duration: number, success: boolean) {
+  try {
+    ConduitGrpcSdk.Metrics?.increment(
+      success ? 'executed_functions_total' : 'failed_functions_total',
+    );
+    ConduitGrpcSdk.Metrics?.observe('function_execution_time', duration, {
+      function_name: name,
+    });
+  } catch (err) {
+    ConduitGrpcSdk.Logger.warn(
+      `Could not record the metrics of ${name}: ${(err as Error)?.message ?? err}`,
+    );
   }
 }
 
@@ -69,10 +85,7 @@ async function executeFunction(
                 `Could not record the function execution: ${(err as Error)?.message ?? err}`,
               ),
             );
-            ConduitGrpcSdk.Metrics?.increment('executed_functions_total');
-            ConduitGrpcSdk.Metrics?.observe('function_execution_time', duration, {
-              function_name: name,
-            });
+            recordMetrics(name, duration, true);
             if (func.returns === 'String') {
               resolve({ result: data });
             } else {
@@ -95,10 +108,7 @@ async function executeFunction(
     const end = process.hrtime(start);
     duration = end[0] * 1e3 + end[1] / 1e6;
     await addFunctionExecutions(func._id, duration, false, e, logs);
-    ConduitGrpcSdk.Metrics?.increment('failed_functions_total');
-    ConduitGrpcSdk.Metrics?.observe('function_execution_time', duration, {
-      function_name: name,
-    });
+    recordMetrics(name, duration, false);
     if ((e as { code?: string })?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
       throw new ModuleError(errors.FUNCTION_EXECUTION_TIMEOUT, (e as Error).message);
     }
@@ -114,13 +124,15 @@ export function createRequestOrWebhookFunction(func: Functions, grpcSdk: Conduit
     throw new ModuleError(errors.FUNCTION_METHOD_REQUIRED);
   }
   const compiledFunctionCode = compileFunctionCode(func.functionCode);
+  const returns = readReturns(func.returns);
+  const served = { ...func, returns } as Functions;
   const route = new RouteBuilder()
     .path(`${func.functionType !== 'request' ? '/hook' : ''}/${func.name}`)
     .method(getOperation(func.inputs?.method))
     .errors(errors.FUNCTION_EXECUTION_TIMEOUT, errors.FUNCTION_EXECUTION_FAILED)
     .handler((call: ParsedRouterRequest) => {
       return executeFunction(
-        func,
+        served,
         call,
         compiledFunctionCode,
         func.timeout,
@@ -131,25 +143,19 @@ export function createRequestOrWebhookFunction(func: Functions, grpcSdk: Conduit
   if (func.inputs?.auth && func.functionType === 'request') {
     route.middleware('authMiddleware');
   }
-  const returns = !isNil(func.returns) ? func.returns : 'String';
-  const inputsParams =
-    func.inputs?.bodyParams || func.inputs?.queryParams || func.inputs?.urlParams;
-  if (!isNil(inputsParams)) {
-    if (!isNil(func.inputs?.bodyParams)) {
-      route.bodyParams(func.inputs.bodyParams);
-    }
-    if (!isNil(func.inputs?.urlParams)) {
-      route.urlParams(func.inputs.urlParams);
-      let pathPostFix = '';
-      Object.keys(func.inputs.urlParams).forEach(key => {
-        pathPostFix += `/:${key}`;
-      });
-      route.path(`/${func.name}` + pathPostFix);
-    }
-    if (!isNil(func.inputs?.queryParams)) {
-      route.queryParams(func.inputs.queryParams);
-    }
+  const bodyParams = readParams(func.inputs.bodyParams);
+  const urlParams = readParams(func.inputs.urlParams);
+  const queryParams = readParams(func.inputs.queryParams);
+  if (bodyParams) route.bodyParams(bodyParams);
+  if (urlParams) {
+    route.urlParams(urlParams);
+    let pathPostFix = '';
+    Object.keys(urlParams).forEach(key => {
+      pathPostFix += `/:${key}`;
+    });
+    route.path(`/${func.name}` + pathPostFix);
   }
+  if (queryParams) route.queryParams(queryParams);
   route.return(getOperation(func.inputs?.method) + func.name, returns);
   return route.build();
 }

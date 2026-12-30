@@ -5,7 +5,7 @@ import {
   UntypedArray,
 } from '@conduitplatform/grpc-sdk';
 import { DataTypes } from 'sequelize';
-import { cloneDeep, isArray, isObject } from 'lodash-es';
+import { cloneDeep, isArray, isNil, isObject } from 'lodash-es';
 import {
   checkDefaultValue,
   convertModelOptionsIndexes,
@@ -13,6 +13,7 @@ import {
   extractFieldProperties,
   liftSqlScalarRelationFieldIndexes,
 } from '../../utils/index.js';
+import { decodeList, encodeList } from '../utils/textList.js';
 import { sqlDataTypeMap } from '../utils/sqlTypeMap.js';
 import {
   convertObjectToDotNotation,
@@ -49,7 +50,14 @@ export function sqlSchemaConverter(
   const secondaryCopy = cloneDeep(copy.fields);
   const extractedRelations = extractRelations(secondaryCopy, copy.fields);
   copy = convertSchemaFieldIndexes(copy, dialect);
-  iterDeep(secondaryCopy, copy.fields);
+  const indexed = new Set(
+    (copy.modelOptions.indexes ?? []).flatMap(index =>
+      (index.fields as (string | { name: string })[]).map(field =>
+        typeof field === 'string' ? field : field.name,
+      ),
+    ),
+  );
+  iterDeep(secondaryCopy, copy.fields, indexed);
   return [copy, objectPaths, extractedRelations];
 }
 
@@ -110,14 +118,14 @@ function extractType(type: string, sqlType?: SQLDataType) {
   return DataTypes.JSON;
 }
 
-function iterDeep(schema: any, resSchema: any) {
+function iterDeep(schema: any, resSchema: any, indexed: Set<string>) {
   for (const key of Object.keys(schema)) {
     if (isArray(schema[key])) {
-      resSchema[key] = extractArrayType(schema[key], key);
+      resSchema[key] = extractArrayType(schema[key], key, indexed);
     } else if (isObject(schema[key])) {
-      resSchema[key] = extractObjectType(schema[key], key);
+      resSchema[key] = extractObjectType(schema[key]);
       if (!resSchema[key].hasOwnProperty('type')) {
-        iterDeep(schema[key], resSchema[key]);
+        iterDeep(schema[key], resSchema[key], indexed);
       }
     } else {
       resSchema[key] = extractType(schema[key]);
@@ -125,7 +133,14 @@ function iterDeep(schema: any, resSchema: any) {
   }
 }
 
-function extractArrayType(arrayField: UntypedArray, field: string) {
+/** The items of these are kept as text and read as numbers. */
+const NUMBER_TYPES = new Set<unknown>([
+  DataTypes.FLOAT,
+  DataTypes.DOUBLE,
+  DataTypes.INTEGER,
+]);
+
+function extractArrayType(arrayField: UntypedArray, field: string, indexed: Set<string>) {
   let arrayElementType;
   if (arrayField[0] !== null && typeof arrayField[0] === 'object') {
     if (arrayField[0].hasOwnProperty('type')) {
@@ -140,20 +155,26 @@ function extractArrayType(arrayField: UntypedArray, field: string) {
     return { type: DataTypes.JSON };
   } else {
     return {
-      type: DataTypes.STRING,
+      // MySQL and MariaDB cannot index a text of any length
+      type: indexed.has(field) ? DataTypes.STRING : DataTypes.TEXT,
       get(): any {
         // @ts-ignore
-        return this.getDataValue(field).split(';');
+        const list: string | null | undefined = this.getDataValue(field);
+        if (isNil(list)) return list;
+        const items = decodeList(list);
+        if (NUMBER_TYPES.has(arrayElementType)) return items.map(Number);
+        if (arrayElementType === DataTypes.BOOLEAN) return items.map(i => i === 'true');
+        return items;
       },
       set(val: any): any {
         // @ts-ignore
-        this.setDataValue(field, val.join(';'));
+        this.setDataValue(field, isNil(val) ? val : encodeList(val));
       },
     };
   }
 }
 
-function extractObjectType(objectField: Indexable, field: string) {
+function extractObjectType(objectField: Indexable) {
   const res: {
     type: any;
     defaultValue?: any;
@@ -163,13 +184,10 @@ function extractObjectType(objectField: Indexable, field: string) {
   } = { type: null };
 
   if (objectField.hasOwnProperty('type')) {
-    if (isArray(objectField.type)) {
-      res.type = extractArrayType(objectField.type, field).type;
-    } else if (isObject(objectField.type)) {
+    if (isObject(objectField.type) && !isArray(objectField.type)) {
       return objectField.type;
-    } else {
-      res.type = extractType(objectField.type, objectField.sqlType);
     }
+    // a list declared like this is JSON
     res.type = extractType(objectField.type, objectField.sqlType);
     if (objectField.hasOwnProperty('default')) {
       res.defaultValue = checkDefaultValue(objectField.type, objectField.default);

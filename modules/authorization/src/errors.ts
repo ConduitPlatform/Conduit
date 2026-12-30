@@ -101,6 +101,15 @@ export const errors = defineErrors({
       'Provide at least one of subject, relation, resource, subjectType or resourceType.',
   },
 
+  // Redis
+  REDIS_TIMEOUT: {
+    // not UNAVAILABLE, with which gRPC clients would repeat the call on their own
+    grpcCode: status.DEADLINE_EXCEEDED,
+    message: 'Redis did not answer in time',
+    description:
+      'A change needs a job in Redis before it is stored, and Redis did not answer. Nothing was changed. Try again when Redis is available.',
+  },
+
   // Scope
   SCOPE_ACCESS_DENIED: {
     grpcCode: status.PERMISSION_DENIED,

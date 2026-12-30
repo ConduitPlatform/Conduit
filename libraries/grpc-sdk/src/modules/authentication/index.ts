@@ -87,6 +87,15 @@ export class Authentication extends ConduitModule<typeof AuthenticationDefinitio
     return this.client!.userDelete({ userId });
   }
 
+  /**
+   * Creates a user with an email address.
+   *
+   * @param verify Whether the user still has to verify the address, not whether it is
+   * verified. `true` creates an unverified user and sends the verification email; it is
+   * refused with `VERIFICATION_DISABLED` unless `local.verification.required` and
+   * `local.verification.send_email` are on. `false` creates a verified user and sends
+   * nothing.
+   */
   userCreate(
     email: string,
     verify: boolean = false,

@@ -1,15 +1,11 @@
+import { isHidden } from '../../handlers/utils.js';
+
 export function hiddenSelectFalseFields(
   schemaFields: Record<string, unknown>,
 ): Set<string> {
   return new Set(
     Object.entries(schemaFields)
-      .filter(([, field]) => {
-        return (
-          typeof field === 'object' &&
-          field !== null &&
-          (field as { select?: boolean }).select === false
-        );
-      })
+      .filter(([, field]) => isHidden(field))
       .map(([field]) => field),
   );
 }

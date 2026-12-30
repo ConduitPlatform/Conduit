@@ -103,6 +103,8 @@ export class ConduitModule<T extends CompatServiceDefinition> {
       'grpc.dns_min_time_between_resolutions_ms': 5000,
       // keepalive pings to detect dead connections (10s idle)
       'grpc.keepalive_time_ms': 10000,
+      // reach a restarted module soon (the default backoff grows to 2 minutes)
+      'grpc.max_reconnect_backoff_ms': 5000,
     });
     let clientFactory = createClientFactory()
       .use(

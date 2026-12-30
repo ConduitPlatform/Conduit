@@ -2,6 +2,7 @@ import {
   CompatibleIndexType,
   ConduitModel,
   DatabaseProvider,
+  SQLDataType,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
@@ -29,8 +30,10 @@ const schema: ConduitModel = {
     type: TYPE.ObjectId,
     required: false,
   },
+  // a signed JWT: its length depends on the claims
   token: {
     type: TYPE.String,
+    sqlType: SQLDataType.TEXT,
     required: true,
   },
   expiresOn: {

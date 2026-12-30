@@ -1,10 +1,13 @@
 import {
   FindAttributeOptions,
   FindOptions,
+  Model,
+  ModelAttributeColumnOptions,
   ModelStatic,
   Op,
   Order,
   OrderItem,
+  QueryTypes,
   Sequelize,
   Transaction,
   WhereOptions,
@@ -29,14 +32,22 @@ import { parseQuery, parseCreateRelations } from './parser/index.js';
 import { isNil } from 'lodash-es';
 import { processCreateQuery, unwrap } from './utils/pathUtils.js';
 import {
-  constructRelationInclusion,
+  addRelatedIds,
   createWithPopulation,
   extractRelationsModification,
   includeRelations,
+  omitUnchangedLists,
   parseQueryFilter,
+  unpopulatedArrayRelations,
 } from './utils/query.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { DOCUMENT_NOT_MODIFIABLE, errors } from '../../errors.js';
+import type { ResponseCollector } from '../utils/responseSize.js';
+import {
+  changesHiddenValues,
+  isHiddenPath,
+  keepHiddenValues,
+} from '../../utils/hiddenFields.js';
 
 const incrementDbQueries = () =>
   ConduitGrpcSdk.Metrics?.increment('database_queries_total');
@@ -128,6 +139,7 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       this.originalSchema,
       this.model,
       this.extractedRelations,
+      this.isView,
     );
   }
 
@@ -135,6 +147,21 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
     transaction?: DatabaseTransaction;
   }): Transaction | undefined {
     return options?.transaction?.native as Transaction | undefined;
+  }
+
+  /**
+   * The lock for the first read of a row that is updated next. With a plain read, a
+   * concurrent change in between is lost, or fails the update (MariaDB since 11.6).
+   */
+  private updateLock(t: Transaction) {
+    switch (this.sequelize.getDialect()) {
+      case 'sqlite':
+        return undefined;
+      case 'postgres':
+        return t.LOCK.NO_KEY_UPDATE;
+      default:
+        return t.LOCK.UPDATE;
+    }
   }
 
   async findByIdAndUpdate(
@@ -145,43 +172,55 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       scope?: string;
       populate?: string[];
       transaction?: DatabaseTransaction;
+      keepHidden?: boolean;
     },
     predicate?: WhereOptions,
-  ): Promise<Indexable> {
-    const { t, parsedQuery, transactionProvided } = await getTransactionAndParsedQuery(
+  ): Promise<any> {
+    // Before the transaction: this can create the view of the user, which needs one too,
+    // and SQLite has a single one at a time.
+    const authorized = await this.getAuthorizedQuery(
+      'edit',
+      { _id: id },
+      false,
+      options?.userId,
+      options?.scope,
+      options?.transaction,
+    );
+    if (!authorized) throw new ModuleError(DOCUMENT_NOT_MODIFIABLE);
+    const parsedId = authorized._id;
+    const { t, transactionProvided, ...parsed } = await getTransactionAndParsedQuery(
       this.nativeTransaction(options),
       query,
       this.sequelize,
     );
+    let { parsedQuery } = parsed;
     // Every path ends in one commit (or one rollback) when this function owns t.
     try {
-      const parsedId = await this.getAuthorizedQuery(
-        'edit',
-        { _id: id },
-        false,
-        options?.userId,
-        options?.scope,
-        options?.transaction,
-      ).then(r => {
-        if (!r) {
-          throw new ModuleError(DOCUMENT_NOT_MODIFIABLE);
-        }
-        return r._id;
-      });
       if (predicate) {
         // Check (and lock, where the dialect supports it) the row before anything
         // is written, so a stale predicate leaves no partial $push behind.
         const matching = await this.model.findOne({
           where: { [Op.and]: [{ _id: parsedId }, predicate] },
           transaction: t,
-          lock: this.sequelize.getDialect() === 'sqlite' ? undefined : t.LOCK.UPDATE,
+          lock: this.updateLock(t),
         });
         if (!matching) throw new ModuleError(errors.DOCUMENT_NOT_FOUND);
       }
       const parentDoc = await this.model.findByPk(parsedId, {
         nest: true,
         transaction: t,
+        lock: this.updateLock(t),
       });
+      if (!parentDoc) {
+        if (!transactionProvided) await t.rollback();
+        return parentDoc;
+      }
+      const fields = this.originalSchema.compiledFields;
+      if (options?.keepHidden && changesHiddenValues(parsedQuery, fields)) {
+        const stored = parentDoc.toJSON();
+        unwrap(stored, this.objectPaths);
+        parsedQuery = keepHiddenValues(parsedQuery, stored, fields, true);
+      }
       if (parsedQuery.hasOwnProperty('$inc')) {
         const inc = parsedQuery['$inc'];
         for (const key in inc) {
@@ -226,9 +265,9 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
             continue;
           }
           if (push[key]['$each']) {
-            parentDoc[key] = [...parentDoc[key], ...push[key]['$each']];
+            parentDoc[key] = [...(parentDoc[key] ?? []), ...push[key]['$each']];
           } else {
-            parentDoc[key] = [...parentDoc[key], push[key]];
+            parentDoc[key] = [...(parentDoc[key] ?? []), push[key]];
           }
         }
         await parentDoc.save({ transaction: t });
@@ -240,6 +279,7 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         processCreateQuery(parsedQuery, this.objectPaths);
         incrementDbQueries();
         const relationObjects = extractRelationsModification(this, parsedQuery);
+        await omitUnchangedLists(this, parentDoc, relationObjects, t);
         const [affected] = await this.model.update(
           { ...parsedQuery },
           {
@@ -266,12 +306,11 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       }
 
       if (!transactionProvided) await t.commit();
-      const data = await this.model.findByPk(parsedId, {
-        nest: true,
-        include: constructRelationInclusion(this, options?.populate),
-        transaction: transactionProvided ? t : undefined,
-      });
-      return data ? data.toJSON() : data;
+      // what a read returns: without unselected fields, and relations under their names
+      return await this.findOne(
+        { _id: parsedId },
+        { populate: options?.populate, transaction: options?.transaction },
+      );
     } catch (e) {
       if (!transactionProvided && !(t as any).finished) {
         await t.rollback();
@@ -310,9 +349,7 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         }
         return doc;
       })
-      .then(doc =>
-        doc ? parseCreateRelations(doc.toJSON(), this.extractedRelations) : doc,
-      )
+      .then(doc => (doc ? this.createdDocument(doc, relationObjects) : doc))
       .catch(async err => {
         if (!transactionProvided && !(t as any).finished) {
           await t!.rollback();
@@ -322,6 +359,15 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
     unwrap(obj, this.objectPaths);
     await this.addPermissionToData(obj, options);
     return obj;
+  }
+
+  /** A created document as a read returns it, given the ids of its array relations. */
+  private createdDocument(doc: Model, relationObjects: Indexable) {
+    const document = parseCreateRelations(doc.toJSON(), this.extractedRelations);
+    for (const relation of unpopulatedArrayRelations(this)) {
+      document[relation] = relationObjects[relation] ?? [];
+    }
+    return document;
   }
 
   async createMany(
@@ -338,24 +384,25 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
     const t =
       provided ??
       (await this.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }));
-    for (let i = 0; i < parsedQuery.length; i++) {
-      processCreateQuery(parsedQuery[i], this.objectPaths);
-      extractRelationsModification(this, parsedQuery[i]);
-    }
+    const relationObjects: Indexable[] = parsedQuery.map(document => {
+      processCreateQuery(document, this.objectPaths);
+      return extractRelationsModification(this, document);
+    });
     const docs = await this.model
       .bulkCreate(parsedQuery, { transaction: t })
       .then(async docs => {
+        for (const [i, doc] of docs.entries()) {
+          await createWithPopulation(this, doc, relationObjects[i], t);
+        }
         if (!provided) await t.commit();
         return docs;
       })
       .then(docs => {
-        const parsedDocs: Indexable[] = [];
-        for (const doc of docs) {
-          const document = parseCreateRelations(doc.toJSON(), this.extractedRelations);
+        return docs.map((doc, i) => {
+          const document = this.createdDocument(doc, relationObjects[i]);
           unwrap(document, this.objectPaths);
-          parsedDocs.push(document);
-        }
-        return parsedDocs;
+          return document;
+        });
       })
       .catch(async err => {
         if (!provided && !(t as any).finished) await t.rollback();
@@ -363,6 +410,15 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       });
     await this.addPermissionToData(docs, options);
     return docs;
+  }
+
+  /** Array relations are looked up by the primary key, whatever fields were selected. */
+  private withPrimaryKey(attributes: unknown, arrayRelations: string[]) {
+    const key = this.model.primaryKeyAttribute;
+    if (arrayRelations.length > 0 && Array.isArray(attributes)) {
+      if (!attributes.includes(key)) attributes.push(key);
+    }
+    return attributes as FindAttributeOptions;
   }
 
   async findOne(
@@ -395,11 +451,12 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         select: options?.select,
       },
     );
+    const arrayRelations = unpopulatedArrayRelations(this, options);
     const findOptions: FindOptions = {
       where: parsedFilter!,
       nest: true,
       transaction: this.nativeTransaction(options),
-      attributes: parsingResult.attributes! as FindAttributeOptions,
+      attributes: this.withPrimaryKey(parsingResult.attributes, arrayRelations),
       include: includeRelations(
         this,
         parsingResult.requiredRelations,
@@ -408,31 +465,95 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
     };
 
     incrementDbQueries();
-    return this.model.findOne(findOptions).then(doc => {
-      if (!doc) return doc;
-      const document = doc.toJSON();
-      unwrap(document, this.objectPaths, this.extractedRelations);
-      return document;
-    });
+    const doc = await this.model.findOne(findOptions);
+    if (!doc) return doc;
+    const document = doc.toJSON();
+    await addRelatedIds(this, [document], options, findOptions.transaction);
+    unwrap(document, this.objectPaths, this.extractedRelations);
+    return document;
   }
 
-  sync() {
-    if (this.isView) return Promise.resolve();
-    const syncOptions = { alter: { drop: false } };
-    let promiseChain: Promise<any> = this.model.sync(syncOptions);
+  async sync() {
+    if (this.isView) return;
+    await this.syncTable();
     for (const relation in this.extractedRelations) {
       if (!this.extractedRelations.hasOwnProperty(relation)) continue;
       const value = this.extractedRelations[relation];
       // many-to-many relations cannot be null
       if (!Array.isArray(value)) continue;
       const item = value[0];
-      const name = this.model.name + '_' + item.originalSchema.name;
-      promiseChain = promiseChain.then(() =>
-        this.sequelize.models[name].sync({ alter: { drop: false } }),
-      );
+      // The join table references the table of the related schema, which may still be on
+      // its way: schemas that relate to each other are registered together.
+      if (!item.synced && !item.originalSchema.modelOptions.conduit?.noSync) {
+        await item.syncTable();
+      }
+      const { through } = this.model.associations[relation] as any;
+      await through.model.sync({ alter: { drop: false } });
     }
-    promiseChain = promiseChain.then(() => (this.synced = true));
-    return promiseChain;
+    this.synced = true;
+  }
+
+  private tableSync?: Promise<unknown>;
+
+  /**
+   * Creates or extends the table, without the join tables. Callers that overlap share one
+   * run: two at once create the same table or index twice, and one of them fails.
+   */
+  private syncTable() {
+    this.tableSync ??= this.addRequiredColumns()
+      .then(() => this.model.sync({ alter: { drop: false } }))
+      .finally(() => (this.tableSync = undefined));
+    return this.tableSync;
+  }
+
+  /**
+   * Adds the columns of new required fields without NOT NULL if the table has rows, which
+   * have no value yet: the database refuses the column otherwise. New documents need one.
+   */
+  private async addRequiredColumns() {
+    const queryInterface = this.sequelize.getQueryInterface();
+    const table = this.model.getTableName();
+    if (!(await queryInterface.tableExists(table))) return;
+    const columns = await queryInterface.describeTable(table);
+    const added = Object.values(this.model.getAttributes()).filter(
+      ({ field, allowNull, primaryKey, defaultValue }) =>
+        !columns[field!] && allowNull === false && !primaryKey && isNil(defaultValue),
+    );
+    if (
+      added.length === 0 ||
+      !(await this.model.findOne({ attributes: [this.model.primaryKeyAttribute] }))
+    )
+      return;
+    for (const attribute of added) {
+      await queryInterface.addColumn(table, attribute.field!, {
+        ...attribute,
+        allowNull: true,
+      } as ModelAttributeColumnOptions);
+    }
+  }
+
+  /**
+   * Drops and re-types columns too. As in addRequiredColumns(), a required column stays
+   * nullable while there are rows without a value.
+   */
+  async alterTable() {
+    const table = this.model.getTableName();
+    const columns = await this.sequelize.getQueryInterface().describeTable(table);
+    // what sync() reads the definitions from; missing in the types of Sequelize
+    const attributes = { ...(this.model as Indexable).fieldRawAttributesMap };
+    for (const [column, attribute] of Object.entries<Indexable>(attributes)) {
+      if (attribute.allowNull !== false || !columns[column]?.allowNull) continue;
+      const withoutValue = await this.model.findOne({
+        attributes: [this.model.primaryKeyAttribute],
+        where: { [attribute.fieldName]: null },
+      });
+      if (withoutValue) attributes[column] = { ...attribute, allowNull: true };
+    }
+    // only for this sync: new documents still need the value
+    const model: ModelStatic<any> = Object.create(this.model, {
+      fieldRawAttributesMap: { value: attributes },
+    });
+    await model.sync({ alter: true });
   }
 
   async findMany(
@@ -446,6 +567,7 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       populate?: string[];
       userId?: string;
       scope?: string;
+      response?: ResponseCollector;
     },
   ) {
     const { query: filter, modified } = await this.getPaginatedAuthorizedQuery(
@@ -469,11 +591,12 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         select: options?.select,
       },
     );
+    const arrayRelations = unpopulatedArrayRelations(this, options);
     const findOptions: FindOptions = {
       where: parsedFilter,
       nest: true,
       transaction: this.nativeTransaction(options),
-      attributes: parsingResult.attributes as FindAttributeOptions,
+      attributes: this.withPrimaryKey(parsingResult.attributes, arrayRelations),
       include: includeRelations(
         this,
         parsingResult.requiredRelations,
@@ -490,14 +613,15 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       findOptions.order = this.parseSort(options!.sort);
     }
 
-    return this.model.findAll(findOptions).then(docs => {
-      if (!docs.length) return docs;
-      return docs.map(doc => {
-        const document = doc.toJSON();
-        unwrap(document, this.objectPaths, this.extractedRelations);
-        return document;
-      });
-    });
+    const docs = await this.model.findAll(findOptions);
+    const documents: any[] = docs.map(doc => doc.toJSON());
+    await addRelatedIds(this, documents, options, findOptions.transaction);
+    for (const document of documents) {
+      unwrap(document, this.objectPaths, this.extractedRelations);
+    }
+    if (!options?.response) return documents;
+    options.response.addAll(documents);
+    return options.response.end();
   }
 
   async deleteMany(
@@ -508,21 +632,18 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       scope?: string;
     },
   ) {
-    const { filter, parsingResult } = parseQueryFilter(
-      this,
-      this.parseStringToQuery(query),
-    );
-    const parsedFilter = await this.getAuthorizedQuery(
+    const authorized = await this.getAuthorizedQuery(
       'delete',
-      filter,
+      this.parseStringToQuery(query),
       true,
       options?.userId,
       options?.scope,
       options?.transaction,
     );
-    if (isNil(parsedFilter)) {
+    if (isNil(authorized)) {
       return { deletedCount: 0 };
     }
+    const { filter: parsedFilter, parsingResult } = parseQueryFilter(this, authorized);
     const transaction = this.nativeTransaction(options);
     const docs = await this.model.findAll({
       where: parsedFilter,
@@ -548,21 +669,18 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       scope?: string;
     },
   ) {
-    const { filter, parsingResult } = parseQueryFilter(
-      this,
-      this.parseStringToQuery(query),
-    );
-    const parsedFilter = await this.getAuthorizedQuery(
+    const authorized = await this.getAuthorizedQuery(
       'delete',
-      filter,
+      this.parseStringToQuery(query),
       false,
       options?.userId,
       options?.scope,
       options?.transaction,
     );
-    if (isNil(parsedFilter)) {
+    if (isNil(authorized)) {
       return { deletedCount: 0 };
     }
+    const { filter: parsedFilter, parsingResult } = parseQueryFilter(this, authorized);
     const transaction = this.nativeTransaction(options);
     const doc = await this.model.findOne({
       where: parsedFilter!,
@@ -664,6 +782,17 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       (await this.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }));
     const transaction = options?.transaction ?? new DatabaseTransaction(t);
     try {
+      if (!provided && docs.length > 1) {
+        // All at once, and always in the same order: a row that is locked after another
+        // one was read can have changed in between, see updateLock.
+        await this.model.findAll({
+          where: { _id: docs.map(doc => doc._id) },
+          attributes: ['_id'],
+          order: [['_id', 'ASC']],
+          transaction: t,
+          lock: this.updateLock(t),
+        });
+      }
       const data = await Promise.all(
         docs.map(doc =>
           this.findByIdAndUpdate(doc._id, parsedQuery, {
@@ -680,6 +809,15 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
     }
   }
 
+  /** Drops the table, after the join tables that refer to it. */
+  async drop() {
+    for (const relation of Object.keys(this.extractedRelations)) {
+      if (!Array.isArray(this.extractedRelations[relation])) continue;
+      await (this.model.associations[relation] as any).through.model.drop();
+    }
+    await this.model.drop();
+  }
+
   async columnExistence(columns: string[]): Promise<boolean> {
     const dialect = this.adapter.sequelize.getDialect();
     let result: string[];
@@ -688,12 +826,14 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         .sequelize!.query(`PRAGMA table_info(${this.originalSchema.collectionName});`)
         .then(r => r[0].map((obj: any) => obj.name));
     } else {
-      result = await this.model
-        .sequelize!.query(
-          `SELECT column_name FROM information_schema.columns
-                WHERE table_name = '${this.originalSchema.collectionName}';`,
-        )
-        .then(r => r[0].map((obj: any) => obj.column_name));
+      // MySQL 8 returns the columns of information_schema in upper case, hence the alias
+      const database = dialect === 'postgres' ? '' : 'AND table_schema = DATABASE()';
+      const found = await this.sequelize.query<{ column_name: string }>(
+        `SELECT column_name AS column_name FROM information_schema.columns
+              WHERE table_name = '${this.originalSchema.collectionName}' ${database};`,
+        { type: QueryTypes.SELECT },
+      );
+      result = found.map(column => column.column_name);
     }
     return columns.every(column => result.includes(column));
   }
@@ -714,6 +854,7 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
       userId?: string;
       scope?: string;
       populate?: string[];
+      keepHidden?: boolean;
     },
   ): Promise<any> {
     const completeDoc: ParsedQuery = { ...this.parseStringToQuery(query) };
@@ -723,7 +864,10 @@ export class SequelizeSchema extends SchemaAdapter<ModelStatic<any>> {
         delete completeDoc[key];
       }
     }
+    const fields = this.originalSchema.compiledFields;
     for (const key of Object.keys(this.schema.fields)) {
+      const path = this.objectDotPathMapping[key] ?? key;
+      if (options?.keepHidden && isHiddenPath(fields, path)) continue;
       if (!completeDoc.hasOwnProperty(key)) {
         completeDoc[key] = null;
       }

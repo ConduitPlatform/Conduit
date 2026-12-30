@@ -13,6 +13,7 @@ import { errors } from '../errors.js';
 import { isEmpty } from 'lodash-es';
 import { Permission, Relationship } from '../models/index.js';
 import { PermissionsController } from '../controllers/index.js';
+import { computeRelationTuple, splitEntity } from '../utils/index.js';
 
 export class PermissionsAdminHandler {
   constructor(private readonly grpcSdk: ConduitGrpcSdk) {}
@@ -126,7 +127,11 @@ export class PermissionsAdminHandler {
     }
     if (subjectIndex) {
       paths.push(
-        `${subjectIndex.subject}#${subjectIndex.relation}@${subjectIndex.entityType}:${subjectIndex.entityId}`,
+        computeRelationTuple(
+          subjectIndex.subject,
+          subjectIndex.relation,
+          splitEntity(subjectIndex.entity)[0],
+        ),
       );
     } else {
       paths.push('*');

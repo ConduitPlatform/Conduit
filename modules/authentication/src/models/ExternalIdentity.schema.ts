@@ -2,6 +2,7 @@ import {
   CompatibleIndexType,
   ConduitModel,
   DatabaseProvider,
+  SQLDataType,
   TYPE,
 } from '@conduitplatform/grpc-sdk';
 import { ConduitActiveSchema } from '@conduitplatform/module-tools';
@@ -13,7 +14,7 @@ import { ConduitActiveSchema } from '@conduitplatform/module-tools';
 const schema: ConduitModel = {
   _id: TYPE.ObjectId,
   connection: { type: TYPE.ObjectId, required: true },
-  issuer: { type: TYPE.String, required: true },
+  issuer: { type: TYPE.String, sqlType: SQLDataType.TEXT, required: true },
   sub: { type: TYPE.String, required: true },
   user: { type: TYPE.ObjectId, required: true },
   // realm the identity was established at; set only in isolated identity mode, where each

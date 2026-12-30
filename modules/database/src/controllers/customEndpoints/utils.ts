@@ -89,6 +89,7 @@ export function createCustomEndpointRoute(
       errors.DOCUMENT_UPDATE_INVALID,
       errors.DOCUMENT_UNIQUE_CONFLICT,
       errors.DOCUMENT_VALIDATION_FAILED,
+      errors.RESPONSE_TOO_LARGE,
       errors.DATABASE_OPERATION_FAILED,
     )
     .handler(handler);

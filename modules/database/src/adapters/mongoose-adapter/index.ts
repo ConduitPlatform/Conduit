@@ -64,6 +64,7 @@ import { isArray, isEqual } from 'lodash-es';
 import { parseSchema } from 'mongodb-schema';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
+import type { ResponseCollector } from '../utils/responseSize.js';
 import { isStaleSchemaSync } from '../../utils/schemaPublishing.js';
 
 const VIEW_LOCK_TTL_MS = 60_000;
@@ -668,6 +669,7 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     if (this.models[schemaName].originalSchema.ownerModule !== callerModule) {
       throw new ModuleError(errors.SCHEMA_NOT_OWNED);
     }
+    await this.deleteViewsOf(schemaName);
     if (deleteData) {
       await this.models[schemaName].model.collection.drop().catch((e: Error) => {
         throw new ModuleError(errors.SCHEMA_OPERATION_FAILED, e.message);
@@ -1123,7 +1125,12 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     });
   }
 
-  async execRawQuery(schemaName: string, rawQuery: RawMongoQuery) {
+  /** With `response`, the documents of an aggregate or find go there while they are read. */
+  async execRawQuery(
+    schemaName: string,
+    rawQuery: RawMongoQuery,
+    response?: ResponseCollector,
+  ) {
     let collection = this.models[schemaName]?.model.collection;
     if (!collection) {
       collection = this.views[schemaName]?.model.collection;
@@ -1141,8 +1148,10 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
           : [queryObjects]), // spread if array
         rawQuery.options,
       );
-      if (queryOperation === 'aggregate') {
-        result = await result.toArray();
+      if (queryOperation === 'aggregate' || queryOperation === 'find') {
+        if (!response) return await result.toArray();
+        for await (const document of result) response.add(document);
+        return response.end();
       }
     } catch (e) {
       throw ModuleError.from(e, errors.DATABASE_OPERATION_FAILED);
@@ -1211,10 +1220,15 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     );
   }
 
+  async missingRelatedSchemas(): Promise<string[]> {
+    return []; // MongoDB does not wait for them
+  }
+
   protected async _createSchemaFromAdapter(
     schema: ConduitDatabaseSchema,
     saveToDb: boolean = true,
     isInstanceSync: boolean = false,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<MongooseSchema> {
     let compiledSchema = JSON.parse(JSON.stringify(schema));
     validateFieldConstraints(compiledSchema, 'mongodb');
@@ -1247,6 +1261,11 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
           live,
           indexNameCollection(schema),
         );
+      }
+      if (beforeStore) {
+        // they are created last, when it is too late to refuse them
+        this.checkIndexes(schema.name, indexes ?? [], schema.ownerModule);
+        await beforeStore();
       }
       if (saveToDb) {
         await this.compareAndStoreMigratedSchema(schema);

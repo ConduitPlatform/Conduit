@@ -33,3 +33,17 @@ TwoFactor authentication is also provided.
 |     `SERVICE_URL`    | This should be where this service listens on. If behind a LB it should point to the LB's IP/DNS  |   False   |  `0.0.0.0:55190`   |
 |     `GRPC_PORT`      | The port number the gRPC server will listen to                      |  False   |  `55190`           |
 |     `GRPC_KEY`       | Shared secret used to sign module gRPC calls (**use across modules**). Required for modules to work; startup is refused without it when `NODE_ENV=production` |   True   | `someRandomSecret` |
+
+## Creating users from other modules
+
+Modules create users with the `UserCreate` RPC, or `grpcSdk.authentication.userCreate(email, verify, password)`.
+`verify` says whether the user **still has to verify** the email address, not whether it is verified:
+
+| `verify`          | New user   | Verification email |
+|:------------------|:-----------|:-------------------|
+| `false` (default) | verified   | not sent           |
+| `true`            | unverified | sent               |
+
+Send `true` only when `local.verification.required` and `local.verification.send_email` are on. The call
+fails with `VERIFICATION_DISABLED` otherwise, and no user is created. If the email cannot be sent the user
+exists all the same, and the answer has `verificationEmailSent: false`.

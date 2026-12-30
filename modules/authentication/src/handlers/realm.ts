@@ -20,8 +20,7 @@ import { isNil } from 'lodash-es';
 import { AUTH_CREDENTIALS, OAUTH_CALLBACK, TokenType } from '../constants/index.js';
 import { errors } from '../errors.js';
 import { OAuthConnection, RealmMembership, Token, User } from '../models/index.js';
-import { collectTeamSubtreeIds, requireAuthorization } from '../utils/teamRealm.js';
-import { invalidateTeamClaims } from '../utils/teamClaims.js';
+import { collectTeamSubtreeIds } from '../utils/teamRealm.js';
 import {
   evaluateLinkEligibility,
   getRealmSlugById,
@@ -34,6 +33,7 @@ import {
   RealmPolicies,
   resolveRealmById,
   resolveTeamRealm,
+  deleteUserTeamRelations,
   revokeRealmMembership,
   tokenAssurance,
 } from '../utils/realm.js';
@@ -540,20 +540,11 @@ export class RealmHandlers {
       realmTeamId: targetId,
       removeRelations: true,
     });
-    for (const teamId of subteamIdsOnLeave(
-      targetId,
-      await collectTeamSubtreeIds(targetId),
-    )) {
-      try {
-        await requireAuthorization(this.grpcSdk).deleteAllRelations({
-          subject: 'User:' + userId,
-          resource: 'Team:' + teamId,
-        });
-      } catch {
-        // authorization throws when no relation exists (or is not available): best effort
-      }
-    }
-    await invalidateTeamClaims([userId]);
+    await deleteUserTeamRelations(
+      this.grpcSdk,
+      userId,
+      subteamIdsOnLeave(targetId, await collectTeamSubtreeIds(targetId)),
+    );
     return 'OK';
   }
 

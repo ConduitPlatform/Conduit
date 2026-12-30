@@ -4,6 +4,7 @@ import { DatabaseAdapter } from '../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../adapters/mongoose-adapter/MongooseSchema.js';
 import { SequelizeSchema } from '../adapters/sequelize-adapter/SequelizeSchema.js';
 import { ConduitSchemaOptions } from '@conduitplatform/grpc-sdk';
+import { isNil } from 'lodash-es';
 
 // @dirty-type-cast - Input is never technically ConduitDatabaseSchema yet
 
@@ -30,7 +31,11 @@ export namespace SchemaConverter {
       enabled?: boolean;
       crudOperations?: {
         create?: { enabled?: boolean; authenticated?: boolean };
-        read?: { enabled?: boolean; authenticated?: boolean };
+        read?: {
+          enabled?: boolean;
+          authenticated?: boolean;
+          filterableFields?: string[] | null;
+        };
         update?: { enabled?: boolean; authenticated?: boolean };
         delete?: { enabled?: boolean; authenticated?: boolean };
       };
@@ -59,6 +64,11 @@ export namespace SchemaConverter {
     const explicit = { cms: opts.cms, permissions: opts.permissions };
     // Grab first source available: explicit -> existing -> default
     if (opts.cmsSchema) {
+      const sentFilterable = explicit.cms?.crudOperations?.read?.filterableFields;
+      const filterableFields =
+        sentFilterable !== undefined
+          ? sentFilterable
+          : existing?.cms?.crudOperations?.read?.filterableFields;
       modelOptions.conduit.cms = {
         enabled:
           explicit.cms?.enabled !== undefined
@@ -94,6 +104,8 @@ export namespace SchemaConverter {
                 : existing?.cms?.crudOperations?.read?.authenticated !== undefined
                   ? existing.cms.crudOperations.read.authenticated
                   : defaults.conduit!.cms.crudOperations.read.authenticated,
+            // null turns filtering off, an empty list does not
+            ...(isNil(filterableFields) ? {} : { filterableFields }),
           },
           update: {
             enabled:

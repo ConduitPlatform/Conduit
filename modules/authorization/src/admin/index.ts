@@ -49,12 +49,15 @@ export class AdminHandlers {
       ConduitGrpcSdk.Logger.warn('Wiping index data...');
       await Promise.all([
         ActorIndex.getInstance().deleteMany({}),
-        ObjectIndex.getInstance().deleteMany({}),
+        // Not the public access: nothing else tells of resources that have no relations. The
+        // row check removes what no definition gives.
+        ObjectIndex.getInstance().deleteMany({ entity: { $ne: '*' } }),
       ]);
     }
 
     callback('ok');
     ConduitGrpcSdk.Logger.warn('Beginning index reconstruction...');
+    await QueueController.getInstance().addRowCheck('now');
     const resources = await ResourceDefinition.getInstance().findMany({});
     ConduitGrpcSdk.Logger.info(`Found ${resources.length} resources...`);
     for (const resource of resources) {
@@ -66,25 +69,24 @@ export class AdminHandlers {
       ConduitGrpcSdk.Logger.info(
         `Found ${relationsCount} relations for ${resource.name}...`,
       );
-      let processed = 0;
-      let relations = await Relationship.getInstance().findMany(query, {
-        skip: processed,
-        limit: 1000,
-      });
-      while (relations.length > 0) {
+      let remaining = relationsCount;
+      let lastId: string | undefined;
+      for (;;) {
+        const relations = await Relationship.getInstance().findMany(
+          { ...query, ...(lastId ? { _id: { $gt: lastId } } : {}) },
+          { sort: { _id: 1 }, limit: 1000, readPreference: 'primary' },
+        );
+        if (relations.length === 0) break;
         ConduitGrpcSdk.Logger.info(
-          `Reconstructing index for ${resource.name}... ${relations.length} remaining`,
+          `Reconstructing index for ${resource.name}... ${remaining} remaining`,
         );
         await QueueController.getInstance().addRelationIndexJob(
           relations.map(r => {
             return { subject: r.subject, relation: r.relation, object: r.resource };
           }),
         );
-        processed += relations.length;
-        relations = await Relationship.getInstance().findMany(query, {
-          skip: processed,
-          limit: 1000,
-        });
+        remaining -= relations.length;
+        lastId = relations[relations.length - 1]._id;
       }
     }
   }
@@ -98,7 +100,7 @@ export class AdminHandlers {
         bodyParams: {
           soft: ConduitBoolean.Optional,
         },
-        description: `Rebuilds relation indexes. Body: soft (optional boolean, default false). soft=true skips wipe and only enqueues missing index jobs; soft=false deletes all ActorIndex and ObjectIndex documents first, then re-enqueues jobs for every relation. Returns "ok" immediately; work runs in background. Use only after index corruption or bulk imports — try soft=true first; require explicit user confirmation before soft=false.`,
+        description: `Rebuilds relation indexes. Body: soft (optional boolean, default false). soft=true keeps the indexes, adds what is missing and removes what no stored relation or resource definition gives; soft=false deletes all ActorIndex and ObjectIndex documents first, except those of public access, which interrupts the other access until the jobs have run. Returns "ok" immediately; work runs in background. Use only after index corruption or bulk imports — try soft=true first; require explicit user confirmation before soft=false.`,
       },
       new ConduitRouteReturnDefinition('IndexReconstruct', 'String'),
       this.reconstructIndices.bind(this),

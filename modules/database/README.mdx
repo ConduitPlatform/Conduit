@@ -108,6 +108,16 @@ The cleanup never prevents the module from starting, runs under the startup lock
 nothing when there are no duplicates, so the variable can stay set. Edits of CMS schemas
 through the admin API can still create a new duplicate each time.
 
+## Turning authorization on for a schema
+
+**Turning `authorization.enabled` on deletes all documents of the schema**, with `PATCH` or
+`PUT /database/schemas/:id`. The answer does not mention it, so back them up first if you need
+them. Turning it off, or sending it again while it is on, deletes nothing.
+
+A request that Conduit refuses deletes nothing. If the database itself refuses the change, for
+example because it cannot convert a column to another type, the documents are already deleted.
+So change the fields first, in a request of its own.
+
 ## Replica Set Configuration
 
 When using MongoDB with a replica set (e.g., MongoDB Atlas), the database module supports configuring read preference, write concern, and read concern through the admin panel at `PATCH /config/database`.
@@ -175,6 +185,137 @@ const doc = await MySchema.getInstance().findOne(
 
 All defaults match the MongoDB driver defaults.<br />
 Standalone deployments (without replicas) work identically regardless of these settings — `secondaryPreferred` gracefully falls back to `primary` when no secondaries are available.
+
+## Filters on the list routes <a name="list-filters"></a>
+
+`GET /{schema}` of a CMS schema takes no filters by default, and ignores parameters that it
+does not know. List the fields that clients may filter by to turn filters on:
+
+```json
+PATCH /database/schemas/:id
+{
+  "conduitOptions": {
+    "cms": {
+      "crudOperations": { "read": { "filterableFields": ["status", "views", "authorId"] } }
+    }
+  }
+}
+```
+
+```
+GET /database/Post?status=published&views_gte=100&authorId_in=ID1,ID2&sort=-createdAt
+```
+
+A **filter is not access control**. Clients can leave it out, so it hides nothing. Use
+authorization, or a custom endpoint with a fixed condition, for what a user must not see.
+
+| `filterableFields` | Effect                                                                |
+| :----------------- | :-------------------------------------------------------------------- |
+| a list, at most 20 | Clients can filter by these fields                                    |
+| `[]`               | On, but no field is allowed: a filter is an error                     |
+| `null`             | Off: unknown parameters are ignored, so a filter returns **all** rows |
+| not sent           | Stays as it is                                                        |
+
+Once there is a list, also an empty one, every unknown parameter is an error (HTTP 400), so
+that a mistyped filter cannot return everything. That includes parameters like `?_t=123`.
+
+| Parameter                                      | Matches              | Types                                              |
+| :--------------------------------------------- | :------------------- | :------------------------------------------------- |
+| `field`                                        | equal                | String, Number, Boolean, Date, ObjectId, Relation  |
+| `field_in`                                     | one of up to 100     | the same without Boolean                           |
+| `field_gt`, `field_gte`, `field_lt`, `field_lte` | a range              | Number, Date                                       |
+
+All filters must match, at most 8 in a request. `count` is the number of documents that match.
+`_id`, `createdAt` and `updatedAt` can be listed too. These cannot: fields with
+`select: false`, nested fields, lists, JSON, vectors and their `*SourceHash`, SQL `TIME` columns,
+and `_id` of a SQL table that has a primary key of its own. Neither can a field whose parameter
+is taken, by the route (`skip`, `limit`, `sort`, `populate`, `scope`, `params`) or by another field.
+
+**Values**
+
+- Dates are `2026-01-31`, which is midnight UTC and not the whole day, or
+  `2026-01-31T09:30:00Z`. For one day use `at_gte=2026-01-31&at_lt=2026-02-01`. A `+` in a URL is
+  a space, so send the offset of a time as `%2B`: `2026-01-31T09:30:00%2B02:00`.
+- REST splits values at commas. A text with a comma works in GraphQL, or in REST with
+  `field_in` sent twice: `name_in=Doe, John&name_in=Doe, John`.
+- In GraphQL all values are strings: `getDatabasePost(views_gte: "100")`.
+- Documents without a value never match, and `null` cannot be asked for.
+- On MySQL and MariaDB texts are compared by the collation of the column. The default one
+  ignores case, and MariaDB also ignores spaces at the end. DATETIME columns from before 0.17
+  can have whole seconds only.
+
+A bad value fails with `LIST_FILTER_INVALID` and names the filter.
+
+**When you turn it on**
+
+- Upgrade all replicas of the module first. An older one can register the route without the
+  filters, or drop the list when it saves the schema.
+- Until the router has the new route, it ignores the filters and answers with all rows. That takes
+  about 7 seconds over REST and 10 over GraphQL, longer when other schemas change meanwhile. Let
+  clients use the filters after that. A browser or proxy can keep an answer for 10 seconds more.
+- Both the documents and `count` are read with the filter, so index the fields of large tables.
+- When a field is removed or can no longer be used, it leaves the list and a warning is logged. An
+  empty list stays on.
+- An import creates the list with new schemas. It does not change the options of existing
+  ones, and its answer has a warning when their list differs. An export does not have the extensions
+  of CMS schemas. Their fields leave the list of a new schema, which stays on, and the answer names
+  them: add the extension again, then send the list.
+
+For anything else, like OR, text search or nested fields, use a custom endpoint.
+
+**Custom endpoints and hidden fields**
+
+You decide what a custom endpoint looks up and writes, and that can be a field with `select: false`,
+for example to find a document by a secret code. Its answers never contain hidden fields, and clients
+cannot sort by them or populate them. But a condition on a hidden field tells clients whether a value
+matches: do not use one with a "like" or range comparison on something they must not find out.
+
+## Size of one response <a name="response-size"></a>
+
+A read fails when its result is larger than `reads.maxResponseBytes`, measured in bytes of
+JSON. The default is 104857600 (100 MiB). That is also the most that modules can send each
+other over gRPC, so larger results failed before too, but only after everything was loaded,
+which could exhaust the memory of the module.
+
+| `reads.maxResponseBytes` | Effect                                                      |
+| :----------------------- | :---------------------------------------------------------- |
+| not set, or not a number | 100 MiB                                                     |
+| `0`                      | No check, and MongoDB loads every result at once as before  |
+| up to 1 MiB              | 1 MiB, so that the modules can still read their own settings |
+| above 100 MiB            | 100 MiB                                                     |
+
+Set it with `PATCH /config/database`. A change applies to the next request.
+
+The read fails with `RESPONSE_TOO_LARGE` (gRPC `OUT_OF_RANGE`, HTTP 400). Nothing is cut off.
+Repeating it does not help: request pages with `limit` and `skip` and a `sort`, select fewer
+fields, populate less, or narrow the filter. An aggregate needs a `$limit` or a `$project`.
+In a transaction the failed read rolls everything back, like any other failed operation.
+
+|                                                                  | MongoDB                           | SQL                |
+| :--------------------------------------------------------------- | :-------------------------------- | :----------------- |
+| `findMany`, and the lists of CMS, custom endpoints and admin API | stops reading at the limit        | checked afterwards |
+| ... with a `limit` of at most 1000                               | checked afterwards                | checked afterwards |
+| `rawQuery`                                                       | `aggregate` and `find` stop at the limit | logged only        |
+| `findOne` and `vectorSearch` over gRPC                           | checked afterwards                | checked afterwards |
+| Writes                                                           | never fail because of their size  | the same           |
+
+**What it does not do**
+
+- On SQL the whole result is loaded before it is checked. A very large read can still exhaust
+  the memory of the module, so give reads of large tables a `limit`.
+- The limit is for one request. Several large reads at once add up. For a container of about
+  1 GiB, set 32 to 64 MiB once the metric below shows that no regular read needs more, or give
+  the module 2 GiB.
+- On MongoDB, reads with `populate` load the relations in batches of 100 documents. Without a
+  `limit` of at most 1000 they take longer than before, about twice as long for 20,000 documents
+  in a local database. Use pages, or `0`, which gives up the protection.
+- The other modules read through this one. A lower limit can break the ones that read large
+  collections as a whole, such as the authorization module when it rebuilds its index, and
+  the export of a module's state.
+
+Results over 16 MiB are logged with the schema, the calling module and the size, and counted in
+`database_oversized_responses_total` (`outcome="warned"`). Reads that failed count as
+`outcome="rejected"`.
 
 ## Transactions
 

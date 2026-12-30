@@ -5,6 +5,7 @@ import { ConfigController } from '@conduitplatform/module-tools';
 import { TeamsHandler } from './team.js';
 import { Team, Token, User } from '../models/index.js';
 import { createFakeDatabase } from '../utils/fakeDatabase.testutil.js';
+import { deleteUserTeamRelations } from '../utils/realm.js';
 
 const { table, tables, database } = createFakeDatabase();
 Team.getInstance(database);
@@ -618,5 +619,21 @@ describe('team list paging', () => {
       { skip: 0, limit: 25 },
       { skip: 3, limit: 40 },
     ]);
+  });
+});
+
+describe('deleteUserTeamRelations', () => {
+  it('tries every team and then reports the failure', async () => {
+    setAuthorization(grpcSdk, []);
+    const tried: string[] = [];
+    (grpcSdk.authorization as any).deleteAllRelations = async (sides: any) => {
+      tried.push(sides.resource);
+      if (sides.resource === 'Team:t1') throw new Error('authorization failed');
+    };
+    await assert.rejects(
+      deleteUserTeamRelations(grpcSdk, 'member', ['t1', 't2']),
+      /authorization failed/,
+    );
+    assert.deepEqual(tried, ['Team:t1', 'Team:t2']);
   });
 });

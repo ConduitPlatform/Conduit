@@ -366,7 +366,7 @@ export class MCPController extends ConduitRouter {
           id: message?.id || null,
           error: {
             code: MCP_ERROR_CODES.INTERNAL_ERROR,
-            message: err.message,
+            message: 'Internal server error',
           },
         });
       }

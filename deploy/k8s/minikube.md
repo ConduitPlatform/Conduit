@@ -11,7 +11,8 @@
     - You can use either the `values.yaml` or the `values.dev.yaml` file. The difference is that .dev uses dev images,
 while the other uses the latest stable images.
     - Make sure to change ingress hostnames if you want something different
-5. `helm install -f values.yaml conduit conduit-platform/conduit`
+5. With `values.yaml`, create the Secret described in it first. Then run
+   `helm install -f values.yaml conduit conduit-platform/conduit`
 6. Once the pods are healthy add to your hostsfile:
     ```
     # change to your defined hostnames if not using the default
@@ -21,5 +22,8 @@ while the other uses the latest stable images.
     127.0.0.1 admin.conduit
     ```
 7. `minikube tunnel` (might request root access) (this step is optional if minikube already has a host ip)
-8. You can now access the [admin panel](http://admin.conduit) and the [router](http://router.conduit) in your browser.
+8. You can now access the [router](http://router.conduit) in your browser.
+9. The login of the admin panel works over HTTPS or on `localhost` only. Without TLS on the ingress, run
+   `kubectl port-forward svc/conduit-admin 8000:80` and open http://localhost:8000. Log in as `admin` with the password
+   that `kubectl logs deploy/conduit-core | grep Password:` prints.
 

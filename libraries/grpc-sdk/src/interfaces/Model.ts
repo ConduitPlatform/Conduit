@@ -130,6 +130,8 @@ type BaseConduitModelField = {
   default?: any;
   description?: string;
   required?: boolean;
+  /** Route params: accepts null too (REST/GraphQL/MCP). */
+  nullable?: boolean;
   select?: boolean;
   validate?: ConduitValidationRules;
 };

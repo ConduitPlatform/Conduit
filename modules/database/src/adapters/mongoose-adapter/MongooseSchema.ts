@@ -29,6 +29,18 @@ import { cloneDeep, isNil } from 'lodash-es';
 import { parseQuery } from './parser/index.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { DOCUMENT_NOT_MODIFIABLE, errors } from '../../errors.js';
+import type { ResponseCollector } from '../utils/responseSize.js';
+import {
+  changesHiddenValues,
+  hasHiddenFields,
+  keepHiddenValues,
+} from '../../utils/hiddenFields.js';
+
+const READ_BATCH_SIZE = 1000;
+/** The related documents of a whole batch are loaded before their size is known. */
+const POPULATED_READ_BATCH_SIZE = 100;
+/** The last one writes in any case, so that constant changes cannot block a client. */
+const KEEP_HIDDEN_ATTEMPTS = 5;
 
 export class MongooseSchema extends SchemaAdapter<Model<any>> {
   model: Model<any>;
@@ -112,7 +124,8 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
     const effectiveReadPref =
       readPreference ?? this.schemaLevelReadPreference ?? d.readPreference;
     let out = q;
-    if (effectiveReadPref && effectiveReadPref !== 'primary') {
+    // One that was asked for replaces that of the connection string, also if it is primary.
+    if (readPreference || (effectiveReadPref && effectiveReadPref !== 'primary')) {
       out = out.read(effectiveReadPref as ReadPreferenceMode);
     }
     const rc = d.readConcern;
@@ -169,6 +182,7 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
       userId?: string;
       scope?: string;
       populate?: string[];
+      keepHidden?: boolean;
     },
   ) {
     return this.updateOne({ _id: id }, query, options);
@@ -182,9 +196,44 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
       userId?: string;
       scope?: string;
       populate?: string[];
+      keepHidden?: boolean;
     },
   ) {
     return this.replaceOne({ _id: id }, query, options);
+  }
+
+  /** Reads what the write would erase, and writes only if nobody changed it in between. */
+  private async writeKeepingHidden(
+    filter: Indexable,
+    query: ParsedQuery,
+    partial: boolean,
+    write: (filter: Indexable, query: ParsedQuery) => Promise<any>,
+    options: { transaction?: DatabaseTransaction },
+  ) {
+    const fields = this.originalSchema.compiledFields;
+    const erases = partial ? changesHiddenValues(query, fields) : hasHiddenFields(fields);
+    if (!erases) return write(filter, query);
+    const session = this.sessionOf(options);
+    for (let attempt = 1; ; attempt++) {
+      const found = await this.model
+        .findOne(filter, '_id', { session, readPreference: 'primary' })
+        .lean()
+        .exec();
+      if (!found) return null;
+      // from the driver, because Mongoose leaves out hidden fields
+      const stored = await this.model.collection.findOne(
+        { _id: (found as Indexable)._id },
+        { session, readPreference: 'primary' },
+      );
+      if (!stored) return null;
+      const { updatedAt } = stored;
+      const last = !updatedAt || attempt === KEEP_HIDDEN_ATTEMPTS;
+      const written = await write(
+        last ? filter : { $and: [filter, { updatedAt }] },
+        keepHiddenValues(query, stored, fields, partial),
+      );
+      if (written || last) return written;
+    }
   }
 
   async replaceOne(
@@ -195,6 +244,7 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
       userId?: string;
       scope?: string;
       populate?: string[];
+      keepHidden?: boolean;
     },
   ): Promise<any> {
     let parsedFilter: Indexable | null = parseQuery(this.parseStringToQuery(filterQuery));
@@ -213,14 +263,18 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
     if (parsedQuery.hasOwnProperty('$set')) {
       parsedQuery = parsedQuery['$set'];
     }
-    let finalQuery = this.model.findOneAndReplace(parsedFilter!, parsedQuery, {
-      returnDocument: 'after',
-      ...this.writeOptions(this.sessionOf(options)),
-    });
-    if (options?.populate !== undefined && options?.populate !== null) {
-      finalQuery = this.populate(finalQuery, options?.populate);
-    }
-    return finalQuery.lean().exec();
+    const write = (filter: Indexable, query: ParsedQuery) => {
+      let finalQuery = this.model.findOneAndReplace(filter, query, {
+        returnDocument: 'after',
+        ...this.writeOptions(this.sessionOf(options)),
+      });
+      if (options?.populate !== undefined && options?.populate !== null) {
+        finalQuery = this.populate(finalQuery, options?.populate);
+      }
+      return finalQuery.lean().exec();
+    };
+    if (!options?.keepHidden) return write(parsedFilter!, parsedQuery);
+    return this.writeKeepingHidden(parsedFilter!, parsedQuery, false, write, options);
   }
 
   async updateOne(
@@ -231,6 +285,7 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
       userId?: string;
       scope?: string;
       populate?: string[];
+      keepHidden?: boolean;
     },
   ): Promise<any> {
     let parsedFilter: Indexable | null = parseQuery(this.parseStringToQuery(filterQuery));
@@ -249,14 +304,18 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
     if (parsedQuery.hasOwnProperty('$set')) {
       parsedQuery = parsedQuery['$set'];
     }
-    let finalQuery = this.model.findOneAndUpdate(parsedFilter!, parsedQuery, {
-      returnDocument: 'after',
-      ...this.writeOptions(this.sessionOf(options)),
-    });
-    if (options?.populate !== undefined && options?.populate !== null) {
-      finalQuery = this.populate(finalQuery, options?.populate);
-    }
-    return finalQuery.lean().exec();
+    const write = (filter: Indexable, query: ParsedQuery) => {
+      let finalQuery = this.model.findOneAndUpdate(filter, query, {
+        returnDocument: 'after',
+        ...this.writeOptions(this.sessionOf(options)),
+      });
+      if (options?.populate !== undefined && options?.populate !== null) {
+        finalQuery = this.populate(finalQuery, options?.populate);
+      }
+      return finalQuery.lean().exec();
+    };
+    if (!options?.keepHidden) return write(parsedFilter!, parsedQuery);
+    return this.writeKeepingHidden(parsedFilter!, parsedQuery, true, write, options);
   }
 
   async updateMany(
@@ -354,6 +413,7 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
       userId?: string;
       scope?: string;
       readPreference?: string;
+      response?: ResponseCollector;
     },
   ): Promise<any> {
     const { query: filter, modified } = await this.getPaginatedAuthorizedQuery(
@@ -365,6 +425,7 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
       options?.limit,
       options?.sort,
       options?.transaction,
+      options?.response,
     );
     if (isNil(filter)) {
       return [];
@@ -386,8 +447,25 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
       finalQuery,
       options?.readPreference,
       this.sessionOf(options),
-    );
-    return finalQuery.lean().exec();
+    ).lean();
+    const response = options?.response;
+    if (!response) return finalQuery.exec();
+    if (response.readsInBatches(options.limit)) {
+      const batchSize = options.populate?.length
+        ? POPULATED_READ_BATCH_SIZE
+        : READ_BATCH_SIZE;
+      const cursor = finalQuery.cursor({ batchSize });
+      try {
+        let document;
+        while ((document = await cursor.next())) response.add(document);
+      } finally {
+        // it has no driver cursor to close when the query was refused
+        await cursor.close().catch(() => undefined);
+      }
+    } else {
+      response.addAll(await finalQuery.exec());
+    }
+    return response.end();
   }
 
   async findOne(
@@ -465,36 +543,26 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
     return result !== null;
   }
 
+  /** The longest beginning of a dotted path that the schema has. */
+  private closestPath(path: string): { processing: string; validPath: any } {
+    const schema = this.model.schema as any;
+    for (let processing = path; processing;) {
+      const validPath = schema.paths[processing] || schema.subpaths[processing];
+      if (validPath) return { processing, validPath };
+      processing = processing.split('.').slice(0, -1).join('.');
+    }
+    throw new ModuleError({
+      ...errors.POPULATE_INVALID,
+      message: "Failed populating '" + path + "'",
+    });
+  }
+
   public calculatePopulates(population: string[]) {
     const populates: (string | PopulateOptions)[] = [];
     population.forEach((r: string | string[], index: number) => {
       const final = r.toString().trim();
       if (final.indexOf('.') !== -1) {
-        let controlBool = true;
-        let processing = cloneDeep(final);
-        let validPath;
-        while (controlBool) {
-          if (this.model.schema.paths[processing]) {
-            validPath = this.model.schema.paths[processing];
-            controlBool = false;
-          } else if ((this.model.schema as any).subpaths[processing]) {
-            validPath = (this.model.schema as any).subpaths[processing];
-            controlBool = false;
-          } else if (
-            processing === undefined ||
-            processing.length === 0 ||
-            processing === ''
-          ) {
-            throw new ModuleError({
-              ...errors.POPULATE_INVALID,
-              message: "Failed populating '" + final + "'",
-            });
-          } else {
-            const split = processing.split('.');
-            split.splice(split.length - 1, 1);
-            processing = split.join('.');
-          }
-        }
+        const { processing, validPath } = this.closestPath(final);
         if (processing === final) {
           populates.push(processing);
         } else if (

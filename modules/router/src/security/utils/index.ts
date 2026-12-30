@@ -13,7 +13,8 @@ export async function validateClient(
   fromRedis: boolean,
 ) {
   if (client.platform === PlatformTypesEnum.WEB && client.domain) {
-    const sendDomain = req.get('origin') ?? req.hostname;
+    // works for Express requests and raw engine requests
+    const sendDomain = req.headers.origin ?? req.hostname ?? req.headers.host ?? '';
     return domainMatches(client.domain, sendDomain);
   }
   const clientsecret = req.headers.clientsecret;

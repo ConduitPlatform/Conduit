@@ -14,12 +14,18 @@ export function sqlIntroSchemaConverter(sqlSchema: Indexable) {
 }
 
 function extractType(type: string) {
-  switch (type) {
+  // how MySQL and MariaDB store a boolean
+  if (/^TINYINT\(1\)/.test(type)) return TYPE.Boolean;
+  // they also add a length, as in INT(11) UNSIGNED
+  switch (type.replace(/\(.*|\s+UNSIGNED.*/, '')) {
     case 'TEXT':
     case type.match(/^CHARACTER VARYING/)?.input:
     case 'ENUM':
       return TYPE.String;
     case 'INTEGER':
+    case 'INT':
+    case 'TINYINT':
+    case 'MEDIUMINT':
     case 'SMALLINT':
     case 'BIGINT':
     case 'FLOAT':
@@ -34,6 +40,7 @@ function extractType(type: string) {
     case 'TIME':
     case 'TIME WITH TIME ZONE':
     case 'TIME WITHOUT TIME ZONE':
+    case 'DATETIME':
     case 'TIMESTAMP':
     case 'TIMESTAMP WITHOUT TIME ZONE':
     case 'TIMESTAMP WITH TIME ZONE':

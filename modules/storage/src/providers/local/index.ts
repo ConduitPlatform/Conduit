@@ -490,7 +490,7 @@ export class LocalStorage implements IStorageProvider {
     const self = this;
     return new Promise(function (res, reject) {
       try {
-        rmSync(self.resolvePath(name), { recursive: true });
+        rmSync(self.resolvePath(name), { recursive: true, force: true });
         ConduitGrpcSdk.Metrics?.decrement('folders_total');
         ConduitGrpcSdk.Metrics?.decrement('containers_total');
         res(true);
@@ -556,7 +556,8 @@ export class LocalStorage implements IStorageProvider {
     const self = this;
     return new Promise(function (res, reject) {
       unlink(self.resolvePath(fileName), function (err) {
-        if (err) reject(err);
+        // already gone is deleted, as with the other providers
+        if (err && err.code !== 'ENOENT') reject(err);
         else {
           res(true);
         }

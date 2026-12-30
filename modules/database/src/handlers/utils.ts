@@ -24,12 +24,19 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Whether a field is left out of reads, which lists can declare on their items. */
+export function isHidden(field: unknown): boolean {
+  if (Array.isArray(field)) return isHidden(field[0]);
+  if (!isPlainObject(field)) return false;
+  return field.select === false || (Array.isArray(field.type) && isHidden(field.type));
+}
+
 function resolveSortField(fields: Record<string, unknown>, path: string[]): boolean {
   const [head, ...rest] = path;
   if (!Object.prototype.hasOwnProperty.call(fields, head)) return false;
   let field: unknown = fields[head];
+  if (isHidden(field)) return false;
   if (Array.isArray(field)) field = field[0];
-  if (isPlainObject(field) && field.select === false) return false;
   if (rest.length === 0) return true;
   if (!isPlainObject(field)) return false;
   // a bare sub-field map or `{ type: { ...subFields } }`

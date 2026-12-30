@@ -40,6 +40,7 @@ import {
   ConduitSocket,
   grpcToConduitRoute,
   RouteT,
+  setServedPaths,
   SocketPush,
 } from '@conduitplatform/hermes';
 import convict from 'convict';
@@ -108,7 +109,6 @@ import {
   StoredChainIndex,
   StoredMiddleware,
   StoredPatchIndex,
-  unregisteredStored,
 } from './middlewarePatch.js';
 import { createSingleFlight } from '../utils/singleFlight.js';
 import { createReplayRequester } from '../utils/replayRequest.js';
@@ -431,11 +431,15 @@ export default class AdminModule {
       moduleName === undefined || this._moduleUrls.get(moduleName) === url;
     const held = sameModule ? this._grpcRoutes[url] : undefined;
     const originalRoutes = routes;
+    if (!trusted) {
+      // Patches are stored for the paths served, but modules send paths without their name.
+      setServedPaths(routes as RouteT[], moduleName);
+    }
     const plan = trusted
       ? planTrustedRegistration(held, routes)
       : planRegistration(held, routes, this._storedMiddleware, {
           isRegistered: name => this._router.hasMiddleware(name),
-          onSkipped: name => this.warnSkippedMiddleware(name),
+          onUnregistered: (name, route) => this.warnUnregisteredMiddleware(name, route),
           chains: this._storedChains,
         });
     // Keeps the unpatched routes to tell declared middlewares from injected ones.
@@ -464,7 +468,7 @@ export default class AdminModule {
           routes: regularRoutes as RouteT[],
           routerUrl: url,
         },
-        moduleName,
+        undefined,
         this.grpcSdk.grpcToken,
       );
     }
@@ -735,11 +739,10 @@ export default class AdminModule {
   }
 
   /**
-   * The chain each held route should have: its declared chain plus the stored patches.
-   * With `forState`, middlewares not registered on this core are kept, so the shared
-   * chain is the same on every core.
+   * The chain each held route should have, the same on every core: its declared chain plus
+   * the stored patches.
    */
-  private expectedChains(forState: boolean) {
+  private expectedChains() {
     // Keyed by url: two modules may register the same action and path.
     const expected = new Map<string, Map<string, string[]>>();
     if (!this._storedMiddleware || !this._storedChains) return expected;
@@ -754,37 +757,26 @@ export default class AdminModule {
         if (!expected.has(url)) expected.set(url, new Map());
         expected
           .get(url)!
-          .set(
-            key,
-            effectiveChain(
-              declared,
-              forState
-                ? rows
-                : rows.filter(row => this._router.hasMiddleware(row.middleware)),
-              this._storedChains.get(key),
-            ),
-          );
+          .set(key, effectiveChain(declared, rows, this._storedChains.get(key)));
       }
     }
     return expected;
   }
 
-  private async reconcileChains(state: unknown, refreshed: boolean) {
-    // A stale copy may predate another core's patch, so only a fresh one is used.
-    if (this._patchesInFlight > 0 || !refreshed) return;
-    const served = this.expectedChains(false);
-    if (served.size === 0) return;
+  /** Gives every held route its expected chain, in memory; returns the changed routes. */
+  private correctChains(): string[] {
+    const corrected: string[] = [];
+    const expected = this.expectedChains();
     for (const [url, routes] of Object.entries(this._grpcRoutes)) {
       for (const route of routes) {
         const options = route.options;
         if (route.isMiddleware || !options?.path || !options.action) continue;
-        const chain = served.get(url)?.get(routeKey(options.action, options.path));
+        const key = routeKey(options.action, options.path);
+        const chain = expected.get(url)?.get(key);
         if (!chain || isDeepStrictEqual(options.middlewares ?? [], chain)) continue;
         try {
-          ConduitGrpcSdk.Logger.warn(
-            `Chain of ${options.action} ${options.path} corrected to what its module declared and the stored patches give`,
-          );
           this.setGrpcRouteMiddleware(url, routes.indexOf(route), chain);
+          corrected.push(key);
           this._router.patchRouteMiddlewares({
             path: options.path,
             action: options.action as ConduitRouteActions,
@@ -795,6 +787,17 @@ export default class AdminModule {
           ConduitGrpcSdk.Logger.error(err as Error);
         }
       }
+    }
+    return corrected;
+  }
+
+  private async reconcileChains(state: unknown, refreshed: boolean) {
+    // A stale copy may predate another core's patch, so only a fresh one is used.
+    if (this._patchesInFlight > 0 || !refreshed) return;
+    for (const key of this.correctChains()) {
+      ConduitGrpcSdk.Logger.warn(
+        `Chain of ${key} corrected to what its module declared and the stored patches give`,
+      );
     }
     if (this.staleStateByUrl(state).size === 0) return;
     await this.writeBounded(live =>
@@ -814,7 +817,7 @@ export default class AdminModule {
   /** The state chains that differ from the expected ones, for this core's own entries. */
   private staleStateByUrl(state: unknown) {
     const byUrl = new Map<string, StateChain[]>();
-    const expected = this.expectedChains(true);
+    const expected = this.expectedChains();
     if (expected.size === 0) return byUrl;
     for (const entry of adminRoutesFromState(state)) {
       const url = entry.url;
@@ -980,6 +983,8 @@ export default class AdminModule {
     }
     const entries = adminRoutesFromState<RegisterAdminRouteRequest_PathDefinition>(state);
     for (const entry of entries) {
+      // Registered here before this ran: the state sync settles it.
+      if (this._registry.isPending(entry.url)) continue;
       try {
         this.internalRegisterRoute(
           entry.routes,
@@ -994,6 +999,9 @@ export default class AdminModule {
         ConduitGrpcSdk.Logger.error(err as Error);
       }
     }
+    // The state may have missed a patch, or be a restored backup: the rows win over it.
+    // Read after it, so that they are not older than what it holds.
+    await this.refreshStoredMiddlewareCopy();
     if (entries.length > 0 && this.databaseHandled) {
       this.scheduleMiddlewareApply(BUS_APPLY_DELAY_MS);
     }
@@ -1048,6 +1056,12 @@ export default class AdminModule {
     this.writeBounded(live =>
       this.grpcSdk.state!.modifyState(
         unlessExpired(live, async (existingState: Indexable) => {
+          if (
+            origin.token !== undefined &&
+            this._registry.superseded(url, origin.token)
+          ) {
+            return existingState;
+          }
           const entries = adminRoutesFromState(existingState);
           const stored = entries.find(e => e.url === url);
           // Only the first write records the generation the registration was made on.
@@ -1230,6 +1244,7 @@ export default class AdminModule {
   ) {
     /* When moduleUrl is missing, the function is triggered by the admin patchRouteMiddlewares endpoint handler
      moduleUrl is used for permission checks when removing a middleware that belongs to another module from a route */
+    const byAdmin = !moduleUrl;
     if (!moduleUrl) {
       moduleUrl = await this.grpcSdk.config.getModuleUrlByName('core').then(r => r.url);
     }
@@ -1238,13 +1253,8 @@ export default class AdminModule {
     }
     const { url, routeIndex } = this.findGrpcRoute(path, action);
     if (persist) {
-      return this.storeAndApplyPatch(path, action, middlewares, moduleUrl!);
+      return this.storeAndApplyPatch(path, action, middlewares, moduleUrl!, byAdmin);
     }
-    const route = this.getGrpcRoute(url, routeIndex)!;
-    // Only middlewares the chain adds need to be registered.
-    this.assertRegistered(
-      middlewares.filter(m => !(route.options!.middlewares ?? []).includes(m)),
-    );
     await this.writeBounded(live =>
       this.updateStateForMiddlewarePatch(middlewares, path, action, live),
     );
@@ -1273,6 +1283,7 @@ export default class AdminModule {
     action: string,
     middlewares: string[],
     moduleUrl: string,
+    byAdmin: boolean,
   ) {
     const key = routeKey(action, path);
     // Makes a refresh that read the rows before this write discard its result.
@@ -1281,7 +1292,13 @@ export default class AdminModule {
     let failure: unknown;
     let patchResult!: { patched: string[]; kept: string[] };
     try {
-      const plan = await this.storeMiddlewarePatch(path, action, middlewares, moduleUrl);
+      const plan = await this.storeMiddlewarePatch(
+        path,
+        action,
+        middlewares,
+        moduleUrl,
+        byAdmin,
+      );
       patchResult = plan;
       this._storedMiddleware?.set(key, plan.rows);
       if (plan.chain) this._storedChains?.set(key, plan.chain);
@@ -1413,7 +1430,6 @@ export default class AdminModule {
       );
       if (isDeepStrictEqual(latest, written)) return written;
       try {
-        this.assertRegistered(latest.filter(name => !held.includes(name)));
         await this.updateStateForMiddlewarePatch(latest, path, action);
         written = latest;
       } catch (err) {
@@ -1441,6 +1457,7 @@ export default class AdminModule {
     action: string,
     middlewares: string[],
     moduleUrl: string,
+    byAdmin: boolean,
   ) {
     const key = routeKey(action, path);
     // Read after the last await; a refresh may have replaced them.
@@ -1474,7 +1491,8 @@ export default class AdminModule {
           record: indexStoredChains(recordDocs as unknown as StoredChain[]).get(key),
         },
         declared,
-        isRegistered: name => this._router.hasMiddleware(name),
+        // Its module may be gone for good, with a route that answers 500 until then.
+        mayDeleteRow: row => byAdmin && !this._router.hasMiddleware(row.middleware),
         check: (route, patch, caller) =>
           this._router.filterMiddlewaresPatch(route, patch, caller) as [
             string[],
@@ -1550,16 +1568,11 @@ export default class AdminModule {
           { transaction: db },
         )) as unknown as StoredChain[],
       ).get(key);
-      // Compare all stored rows, since rows of modules not registered here are no race.
       const written = effectiveChain(plan.base, plan.rows, plan.chain ?? undefined);
       if (isDeepStrictEqual(effectiveChain(plan.base, rowsAfter, recordAfter), written)) {
         return plan;
       }
-      const settled = effectiveChain(
-        plan.base,
-        rowsAfter.filter(row => this._router.hasMiddleware(row.middleware)),
-        recordAfter,
-      );
+      const settled = effectiveChain(plan.base, rowsAfter, recordAfter);
       ConduitGrpcSdk.Logger.warn(
         `Middleware patch of ${action} ${path} raced another one: the stored chain is served`,
       );
@@ -1625,13 +1638,14 @@ export default class AdminModule {
     this._refreshTimeout.unref();
   }
 
-  private readonly _skippedMiddlewareWarned = new Set<string>();
+  private readonly _unregisteredWarned = new Set<string>();
 
-  private warnSkippedMiddleware(name: string) {
-    if (this._skippedMiddlewareWarned.has(name)) return;
-    this._skippedMiddlewareWarned.add(name);
+  private warnUnregisteredMiddleware(name: string, route: string) {
+    const warning = `${name} ${route}`;
+    if (this._unregisteredWarned.has(warning)) return;
+    this._unregisteredWarned.add(warning);
     ConduitGrpcSdk.Logger.warn(
-      `Stored middleware "${name}" is not registered: left out of re-registered admin routes until it is`,
+      `Stored middleware "${name}" is not registered: admin route ${route} answers 500 until it is, or until an admin removes it from the route`,
     );
   }
 
@@ -1684,6 +1698,8 @@ export default class AdminModule {
         nextChains.get(key),
       );
     }
+    // Also what registered before the first load, or was recovered from the state.
+    this.correctChains();
     return true;
   }
 
@@ -1699,20 +1715,13 @@ export default class AdminModule {
     const path = key.slice(split + 1);
     try {
       const { url, routeIndex } = this.findGrpcRoute(path, action);
-      const isRegistered = (name: string) => this._router.hasMiddleware(name);
       const chain = reappliedChain(
         this.getGrpcRoute(url, routeIndex).options!.middlewares,
         previous,
         next,
-        isRegistered,
         { previous: previousChain, next: nextChain },
         this._registeredBase.get(key),
       );
-      // Rows of a middleware not registered yet are applied when it registers.
-      if (unregisteredStored(next, isRegistered).length > 0) {
-        this.markUnapplied(url);
-        if (this.databaseHandled) this.scheduleMiddlewareApply();
-      }
       if (!chain) return;
       this.setGrpcRouteMiddleware(url, routeIndex, chain);
       this._router.patchRouteMiddlewares({

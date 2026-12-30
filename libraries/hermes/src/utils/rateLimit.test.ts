@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { incrementRateLimit, RATE_LIMIT_INCR_SCRIPT } from './rateLimit.logic.js';
+import { incrementRateLimit, RATE_LIMIT_INCR_SCRIPT } from './rateLimit.js';
 
 describe('incrementRateLimit', () => {
   it('sends one atomic eval with the key and window', async () => {

@@ -1,3 +1,5 @@
+import { STORAGE_WRITE } from '../constants/routeRateLimits.js';
+
 export default {
   active: {
     format: 'Boolean',
@@ -118,6 +120,18 @@ export default {
     format: 'Number',
     default: 52428800,
     doc: 'Maximum size of an uploaded file, in bytes. Cloud upload URLs require a declared size',
+  },
+  uploadRateLimit: {
+    maxRequests: {
+      format: 'Number',
+      default: STORAGE_WRITE.maxRequests,
+      doc: 'Uploads that one client IP can make per window, counted for each upload route',
+    },
+    resetInterval: {
+      format: 'Number',
+      default: STORAGE_WRITE.resetInterval,
+      doc: 'Window in seconds. Changes apply as existing windows expire',
+    },
   },
   suffixOnNameConflict: {
     format: 'Boolean',

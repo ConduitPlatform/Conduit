@@ -63,8 +63,8 @@ export interface ConduitSocketEvent {
 }
 
 export class ConduitSocket {
-  private readonly _input: ConduitSocketOptions;
-  private readonly _events: Map<string, ConduitSocketEvent>;
+  private _input: ConduitSocketOptions;
+  private _events: Map<string, ConduitSocketEvent>;
 
   constructor(input: ConduitSocketOptions, events: Map<string, ConduitSocketEvent>) {
     this._input = input;
@@ -77,6 +77,12 @@ export class ConduitSocket {
 
   get input(): ConduitSocketOptions {
     return this._input;
+  }
+
+  /** Handles events like the given socket, e.g. the same one at another module address. */
+  useHandlersOf(socket: ConduitSocket) {
+    this._input = socket._input;
+    this._events = socket._events;
   }
 
   executeRequest(request: ConduitSocketParameters): ConduitSocketHandlerResponse {

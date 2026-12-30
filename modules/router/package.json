@@ -26,7 +26,7 @@
     "test": "npx tsc -p tsconfig.test.json && node --test dist-test/event-relays/*.test.js dist-test/security/*.test.js dist-test/*.test.js",
     "build:docker": "docker build -t ghcr.io/conduitplatform/router:latest -f ./Dockerfile ../../ && docker push ghcr.io/conduitplatform/router:latest"
   },
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@bufbuild/protobuf": "^2.12.0",
     "@conduitplatform/grpc-sdk": "workspace:*",

@@ -11,7 +11,6 @@ import {
   sameStoredRows,
   type StoredMiddleware,
   type StoredPatchIndex,
-  unregisteredStored,
   storedAfterPatch,
   withStoredPatch,
 } from '../src/admin/middlewarePatch.ts';
@@ -184,41 +183,19 @@ describe('storedAfterPatch removal and reorder', () => {
 
 describe('unregistered stored middleware', () => {
   const index = indexStoredMiddleware([row('/x', 'm', 1), row('/x', 'gone', 0)]);
-  const filter = (skipped: string[] = []) => ({
-    isRegistered: (name: string) => name !== 'gone',
-    onSkipped: (name: string) => skipped.push(name),
-  });
 
-  it('leaves out a middleware that is not registered, keeps the others', () => {
-    const skipped: string[] = [];
-    const plan = planRegistration(
-      undefined,
-      [route('/x', ['a'])],
-      index,
-      filter(skipped),
-    );
-    assert.deepEqual(plan.routes[0].options.middlewares, ['a', 'm']);
-    assert.deepEqual(skipped, ['gone']);
-    assert.equal(plan.needsApply, true);
-  });
-
-  it('a replay stays a no-op while the middleware is missing', () => {
-    const held = planRegistration(
-      undefined,
-      [route('/x', ['a'])],
-      index,
-      filter(),
-    ).routes;
-    const again = planRegistration(held, [route('/x', ['a'])], index, filter());
-    assert.equal(again.changed, false);
-  });
-
-  it('is taken once it is registered', () => {
-    const plan = planRegistration(undefined, [route('/x', ['a'])], index, {
-      isRegistered: () => true,
-    });
+  it('stays in the chain and is reported: the route must not be served without it', () => {
+    const unregistered: string[][] = [];
+    const filter = {
+      isRegistered: (name: string) => name !== 'gone',
+      onUnregistered: (...missing: string[]) => unregistered.push(missing),
+    };
+    const plan = planRegistration(undefined, [route('/x', ['a'])], index, filter);
     assert.deepEqual(plan.routes[0].options.middlewares, ['gone', 'm', 'a']);
+    assert.deepEqual(unregistered, [['gone', 'GET /x']]);
     assert.equal(plan.needsApply, false);
+    const again = planRegistration(plan.routes, [route('/x', ['a'])], index, filter);
+    assert.equal(again.changed, false);
   });
 });
 
@@ -258,23 +235,6 @@ describe('reappliedChain', () => {
   it('moves a changed row', () => {
     assert.deepEqual(reappliedChain(['m', 'a'], m, [row('/x', 'm', 1)]), ['a', 'm']);
   });
-
-  it('leaves out stored middleware that is not registered', () => {
-    assert.equal(
-      reappliedChain(['a'], undefined, m, () => false),
-      null,
-    );
-    // still stored, not registered: what is in the chain stays
-    assert.equal(
-      reappliedChain(['m', 'a'], m, m, () => false),
-      null,
-    );
-    // the row is gone: cleaned off even though its middleware is not registered
-    assert.deepEqual(
-      reappliedChain(['m', 'a'], m, undefined, () => false),
-      ['a'],
-    );
-  });
 });
 
 describe('parseMiddlewarePatchedEvent', () => {
@@ -288,7 +248,7 @@ describe('parseMiddlewarePatchedEvent', () => {
   });
 });
 
-describe('sameStoredRows and unregisteredStored', () => {
+describe('sameStoredRows', () => {
   it('compares rows regardless of order', () => {
     assert.equal(
       sameStoredRows(
@@ -300,40 +260,11 @@ describe('sameStoredRows and unregisteredStored', () => {
     assert.equal(sameStoredRows([row('/x', 'm', 0)], [row('/x', 'm', 1)]), false);
     assert.equal(sameStoredRows(undefined, []), true);
   });
-
-  it('names the stored middlewares that are not registered', () => {
-    assert.deepEqual(
-      unregisteredStored([row('/x', 'm', 0), row('/x', 'q', 1)], name => name === 'm'),
-      ['q'],
-    );
-    assert.deepEqual(
-      unregisteredStored(undefined, () => false),
-      [],
-    );
-  });
-});
-
-describe('reappliedChain with a name that is also in the module chain', () => {
-  it('keeps an own middleware that the previous rows did not inject', () => {
-    // "q" is in the module's own chain and not registered here: the row was never applied
-    const stored = [row('/x', 'q', 0)];
-    assert.equal(
-      reappliedChain(['q', 'a'], stored, stored, name => name !== 'q'),
-      null,
-    );
-  });
-
-  it('still reverts a row that was injected', () => {
-    assert.deepEqual(
-      reappliedChain(['m', 'a'], [row('/x', 'm', 0)], [], name => name === 'm'),
-      ['a'],
-    );
-  });
 });
 
 describe('refreshing the copy through a single flight', () => {
   // Model of a receiving replica: findMany answers are controlled by the test.
-  function replica(read: () => Promise<StoredMiddleware[]>, registered: Set<string>) {
+  function replica(read: () => Promise<StoredMiddleware[]>) {
     let copy: StoredPatchIndex | null = null;
     const chains: Record<string, string[]> = { 'GET /x': ['a'], 'GET /y': ['a'] };
     const refresh = createSingleFlight(async () => {
@@ -342,9 +273,7 @@ describe('refreshing the copy through a single flight', () => {
       const next = indexStoredMiddleware(rows);
       copy = next;
       for (const key of changedStoredKeys(previous, next)) {
-        const chain = reappliedChain(chains[key], previous?.get(key), next.get(key), n =>
-          registered.has(n),
-        );
+        const chain = reappliedChain(chains[key], previous?.get(key), next.get(key));
         if (chain) chains[key] = chain;
       }
     });
@@ -356,13 +285,10 @@ describe('refreshing the copy through a single flight', () => {
     const afterY = [row('/x', 'm', 0), row('/y', 'm', 0)];
     const answers: ((rows: StoredMiddleware[]) => void)[] = [];
     let reads = 0;
-    const { chains, refresh } = replica(
-      () => {
-        reads++;
-        return new Promise(resolve => answers.push(resolve));
-      },
-      new Set(['a', 'm']),
-    );
+    const { chains, refresh } = replica(() => {
+      reads++;
+      return new Promise(resolve => answers.push(resolve));
+    });
     const initial = refresh(); // first load: nothing is re-applied
     await new Promise(resolve => setImmediate(resolve));
     answers[0]([]);

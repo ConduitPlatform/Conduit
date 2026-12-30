@@ -41,6 +41,8 @@ function unwrapNestedKeys(
     [key: string]: { parentKey: string; childKey: string };
   },
 ) {
+  // null can be an element of an array in a JSON field
+  if (object === null) return;
   for (const concatenatedKey of Object.keys(keyMapping)) {
     if (object.hasOwnProperty(concatenatedKey)) {
       const { parentKey, childKey } = keyMapping[concatenatedKey];

@@ -16,7 +16,7 @@ on:
       - main
   release:
     types:
-      - created
+      - published
 
 permissions:
   contents: read

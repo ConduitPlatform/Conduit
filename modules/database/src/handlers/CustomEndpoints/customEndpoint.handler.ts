@@ -6,8 +6,12 @@ import {
 import { constructAssignment, constructQuery, validateInputs } from './utils.js';
 import { assertSortableFields, constructSortObj } from '../utils.js';
 import { clampClientPage } from '../cms/pagination.js';
-import { assertClientPopulate, getSortableFields } from '../cms/utils.js';
-import { ICustomEndpoint, PopulatedCustomEndpoint } from '../../interfaces/index.js';
+import {
+  assertClientPopulate,
+  getSortableFields,
+  withoutHiddenFields,
+} from '../cms/utils.js';
+import { Doc, ICustomEndpoint, PopulatedCustomEndpoint } from '../../interfaces/index.js';
 import { isNil } from 'lodash-es';
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
@@ -16,6 +20,7 @@ import { OperationsEnum } from '../../enums/index.js';
 import { ModuleError } from '@conduitplatform/module-tools';
 import { rethrowDatabaseError } from '../../utils/databaseErrors.js';
 import { errors } from '../../errors.js';
+import { ResponseCollector } from '../../adapters/utils/responseSize.js';
 
 export class CustomEndpointHandler {
   private static routeControllers: Indexable = {};
@@ -149,6 +154,16 @@ export class CustomEndpointHandler {
     }
     let promise;
     if (endpoint.operation === OperationsEnum.GET) {
+      const collect = (limit?: number) =>
+        new ResponseCollector(
+          {
+            operation: 'findMany',
+            schema: endpoint.selectedSchemaName,
+            caller: 'custom endpoint',
+            limit,
+          },
+          'documents',
+        );
       if (endpoint.paginated) {
         const page = clampClientPage(params['skip'], params['limit']);
         const documentsPromise = this.database
@@ -160,6 +175,7 @@ export class CustomEndpointHandler {
             userId: call.request.context.user?._id,
             sort,
             populate: params['populate'],
+            response: collect(page.limit),
           });
         const countPromise = this.database
           .getSchemaModel(endpoint.selectedSchemaName)
@@ -176,6 +192,7 @@ export class CustomEndpointHandler {
             populate: params['populate'],
             scope,
             userId: call.request.context.user?._id,
+            response: collect(),
           });
       }
     } else if (endpoint.operation === OperationsEnum.POST) {
@@ -206,16 +223,17 @@ export class CustomEndpointHandler {
 
     return promise
       .then((r: any) => {
+        const { model } = this.database.getSchemaModel(endpoint.selectedSchemaName);
+        const visible = (document: Doc) => withoutHiddenFields(model, document);
         if (endpoint.operation === OperationsEnum.POST) {
-          r = [r];
+          r = [visible(r)];
         } else if (endpoint.operation === OperationsEnum.PUT) {
           // find a way to return updated documents
           r = ['Ok'];
-        } else if (endpoint.operation === OperationsEnum.GET && endpoint.paginated) {
-          r = {
-            documents: r[0],
-            count: r[1],
-          };
+        } else if (endpoint.operation === OperationsEnum.GET) {
+          r = endpoint.paginated
+            ? { documents: r[0].map(visible), count: r[1] }
+            : r.map(visible);
         }
         return r;
       })

@@ -70,12 +70,76 @@ export const computeRelationTuple = (
   return `${subject}#${relation}@${object}`;
 };
 
+/** The type and the id of a resource. The id can have a `:` or `#` itself. */
+export const splitResource = (resource: string): [string, string] => {
+  const [type] = resource.split(':', 1);
+  return [type, resource.slice(type.length + 1)];
+};
+
+export const typeOf = (resource: string) => splitResource(resource)[0];
+
+/** Whether an id has a `:` or `#`. Versions up to 0.17.0-alpha.14 cut it there. */
+export const hasSeparator = (resource: string) => /[:#]/.test(splitResource(resource)[1]);
+
+/** The parts of a stored relation, or permission. Its resources can have a `#` in their ids. */
+export const parseRelationTuple = (tuple: string) => {
+  const [, subject = '', relation = '', object = ''] =
+    tuple.match(/^(.*?)#([^#@]*)@([^:#@]+:.*)$/s) ??
+    tuple.match(/^(.*?)#([^#@]*)@(.*)$/s) ??
+    [];
+  return { subject, relation, object };
+};
+
+/** Whether a tuple reads as more than one relation, as with `User:a#owner@Doc:b` for an id. */
+export const isAmbiguous = (tuple: string) =>
+  (tuple.match(/#[^#@]*@[^:#@]+:/g) ?? []).length > 1;
+
+/** Two relations with the same tuple would give each other's access. */
+export function assertUnambiguous(tuple: string) {
+  if (!isAmbiguous(tuple)) return;
+  throw new ModuleError({
+    ...errors.INVALID_RESOURCE_IDENTIFIER,
+    message: 'The id of a subject or object must not contain a relation',
+  });
+}
+
+/** `Doc:1#read` in its two parts; the second is missing in `*`. */
+export const splitEntity = (entity: string): [string, string?] => {
+  const end = entity.lastIndexOf('#');
+  return end < 0 ? [entity] : [entity.slice(0, end), entity.slice(end + 1)];
+};
+
 export const computePermissionTuple = (
   subject: string,
   relation: string,
   object: string,
 ) => {
   return `${subject}#${relation}@${object}`;
+};
+
+/** What a relation, or permission, stores about its two sides. */
+export const relationColumns = (subject: string, resource: string) => {
+  const [subjectType, subjectId] = splitResource(subject);
+  const [resourceType, resourceId] = splitResource(resource);
+  return { subjectId, subjectType, resourceId, resourceType };
+};
+
+const entityColumns = (entity: string) => {
+  if (entity === '*') return { entityId: '*', entityType: '*', relation: '*' };
+  const [object, relation] = splitEntity(entity);
+  const [entityType, entityId] = splitResource(object);
+  return { entityId, entityType, relation };
+};
+
+export const actorIndexColumns = (subject: string, entity: string) => {
+  const [subjectType, subjectId] = splitResource(subject);
+  return { subjectId, subjectType, ...entityColumns(entity) };
+};
+
+export const objectIndexColumns = (subject: string, entity: string) => {
+  const [resource, subjectPermission] = splitEntity(subject);
+  const [subjectType, subjectId] = splitResource(resource);
+  return { subjectId, subjectType, subjectPermission, ...entityColumns(entity) };
 };
 
 export const constructObjectIndex = (
@@ -85,16 +149,12 @@ export const constructObjectIndex = (
   object: string,
   inheritanceTree: string[],
 ): Partial<ObjectIndex> => {
-  const wildcard = role === '*' || object === '*';
+  const target = `${subject}#${permission}`;
+  const entity = role === '*' || object === '*' ? '*' : `${object}#${role}`;
   return {
-    subject: `${subject}#${permission}`,
-    subjectId: subject.split(':')[1],
-    subjectType: subject.split(':')[0],
-    subjectPermission: permission,
-    entity: wildcard ? '*' : `${object}#${role}`,
-    entityId: wildcard ? '*' : object.split(':')[1],
-    entityType: wildcard ? '*' : object.split(':')[0],
-    relation: wildcard ? '*' : role,
+    subject: target,
+    entity,
+    ...objectIndexColumns(target, entity),
     inheritanceTree: inheritanceTree,
   };
 };

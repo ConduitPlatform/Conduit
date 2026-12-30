@@ -11,6 +11,9 @@ type Reply = (operation: string, message: Message) => string | Error;
 function setup(reply: Reply = operation => JSON.stringify({ operation })) {
   const streams: string[][] = [];
   const db = new DatabaseProvider('test', 'localhost:0');
+  // The timers of a connection attempt would end up in the mocked ones, and clearing them
+  // once they have fired makes the mock forget timers of the test.
+  db.closeConnection();
   Object.defineProperty(db, 'client', {
     configurable: true,
     get: () => ({
@@ -154,6 +157,48 @@ describe('DatabaseProvider.withTransaction', () => {
       ['begin', 'create'],
       ['begin', 'create', 'commit'],
     ]);
+  });
+
+  it('waits longer and longer before it runs the work again', async t => {
+    t.mock.method(Math, 'random', () => 0);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { db, streams } = setup(operation =>
+      operation === 'create' ? aborted() : '{}',
+    );
+    let failure: unknown;
+    const call = db
+      .withTransaction(tx => tx.create('Order', {}), { retries: 3 })
+      .catch(e => (failure = e));
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const attempts: number[] = [];
+    for (const wait of [24, 1, 49, 1, 99, 1]) {
+      await settle();
+      t.mock.timers.tick(wait);
+      await settle();
+      attempts.push(streams.length);
+    }
+    await call;
+    assert.deepEqual(attempts, [1, 2, 2, 3, 3, 4]);
+    assert.equal((failure as { code: number }).code, 10);
+  });
+
+  it('gives up when the waits get too long, whatever the number of retries', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { db, streams } = setup(operation =>
+      operation === 'create' ? aborted() : '{}',
+    );
+    let failure: unknown;
+    db.withTransaction(tx => tx.create('Order', {}), { retries: 1000 }).catch(
+      e => (failure = e),
+    );
+    let waited = 0;
+    for (; !failure && waited < 10_000; waited += 10) {
+      await new Promise(resolve => setImmediate(resolve));
+      t.mock.timers.tick(10);
+    }
+    assert.equal((failure as { code: number }).code, 10);
+    assert.ok(waited > 1_000 && waited < 3_200, `waited ${waited} ms`);
+    assert.ok(streams.length < 20);
   });
 
   it('does not retry other failures', async () => {

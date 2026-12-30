@@ -1,5 +1,6 @@
 import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import { isNil } from 'lodash-es';
+import { parseRelationTuple } from '../utils/index.js';
 
 const RULE_CACHE_TTL_MS = 60000;
 /** Version keys are bumped on invalidation; TTL prevents unbounded Redis growth for inactive subjects. */
@@ -9,9 +10,7 @@ const RULE_CACHE_GLOBAL_VERSION_KEY = 'ruleCache:globalVer';
 const RULE_CACHE_SUBJECT_VER_PREFIX = 'ruleCache:subjVer:';
 
 export function extractSubjectFromTuple(computedTuple: string): string {
-  const idx = computedTuple.indexOf('#');
-  if (idx === -1) return computedTuple;
-  return computedTuple.slice(0, idx);
+  return parseRelationTuple(computedTuple).subject || computedTuple;
 }
 
 function cacheKey(globalVer: string, subjectVer: string, computedTuple: string) {

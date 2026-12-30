@@ -5,7 +5,7 @@ import {
   GrpcRequest,
   GrpcResponse,
   HealthCheckStatus,
-  parseErrorPayload,
+  hasConduitCode,
 } from '@conduitplatform/grpc-sdk';
 import path from 'path';
 import AppConfigSchema, { Config } from './config/index.js';
@@ -112,6 +112,7 @@ export default class Authorization extends ManagedModule<Config> {
       this.relationsController = RelationsController.getInstance(this.grpcSdk);
       this.permissionsController = PermissionsController.getInstance(this.grpcSdk);
       this.resourceController = ResourceController.getInstance(this.grpcSdk);
+      void this.indexController.watchRows();
       this.adminRouter = new AdminHandlers(this.grpcServer, this.grpcSdk);
       this.clientRouter = new AuthorizationRouter(this.grpcServer, this.grpcSdk);
       this.registerDeclaredPeerWatches();
@@ -170,14 +171,17 @@ export default class Authorization extends ManagedModule<Config> {
         continue;
       }
       try {
-        const existing = await model.findOne({ name });
-        if (existing) {
-          await model.updateOne({ name }, r);
-          result.resourceDefinitions.updated += 1;
+        let existing: unknown;
+        if (this.resourceController) {
+          existing = await this.resourceController.importDefinition(
+            rec as models.ResourceDefinition,
+          );
         } else {
-          await model.create(r);
-          result.resourceDefinitions.created += 1;
+          // switched off: the next start checks the index
+          existing = await model.findOne({ name });
+          await (existing ? model.updateOne({ name }, r) : model.create(r));
         }
+        result.resourceDefinitions[existing ? 'updated' : 'created'] += 1;
       } catch (e) {
         result.resourceDefinitions.failed += 1;
         result.resourceDefinitions.errors.push(
@@ -260,13 +264,26 @@ export default class Authorization extends ManagedModule<Config> {
 
   async deleteAllRelations(call: GrpcRequest<Relation>, callback: GrpcResponse<Empty>) {
     const { resource, subject } = call.request;
-    try {
-      await this.relationsController.deleteAllRelations({ subject, resource });
-    } catch (e) {
-      ConduitGrpcSdk.Logger.warn(parseErrorPayload(e).message);
-    } finally {
-      callback(null, {});
+    // Started while switched off, the module has loaded nothing. The relations stored
+    // before are removed all the same: they would count again once it is switched on.
+    const loaded = !!this.relationsController;
+    if (!loaded) {
+      Object.values(models).forEach(model => model.getInstance(this.database));
+      IndexController.getInstance(this.grpcSdk);
     }
+    try {
+      await RelationsController.getInstance(this.grpcSdk).deleteAllRelations({
+        subject,
+        resource,
+      });
+    } catch (e) {
+      // having no relations is a normal outcome, anything else is for the caller to handle
+      const nothingStored =
+        hasConduitCode(e, 'RELATION_NOT_FOUND') ||
+        (!loaded && hasConduitCode(e, 'SCHEMA_NOT_FOUND'));
+      if (!nothingStored) throw e;
+    }
+    callback(null, {});
   }
 
   async findRelation(
@@ -395,7 +412,9 @@ export default class Authorization extends ManagedModule<Config> {
     return resource;
   }
 
-  protected registerSchemas(): Promise<unknown> {
+  protected async registerSchemas(): Promise<unknown> {
+    const databaseType = await this.database.getDatabaseType().then(r => r.result);
+    models.ObjectIndex.fitIndexes(databaseType);
     const promises = Object.values(models).map(model => {
       const modelInstance = model.getInstance(this.database);
       return this.database

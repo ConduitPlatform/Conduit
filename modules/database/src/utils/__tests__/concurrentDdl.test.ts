@@ -66,6 +66,9 @@ describe('isDeadlockError', () => {
     expect(
       isDeadlockError(wrapped('SequelizeDatabaseError', mysql('ER_LOCK_DEADLOCK', 1213))),
     ).toBe(true);
+    expect(
+      isDeadlockError(wrapped('SequelizeDatabaseError', mysql('ER_CHECKREAD', 1020))),
+    ).toBe(true);
   });
   it('does not match lock timeouts or unrelated errors', () => {
     expect(isDeadlockError(mysql('ER_LOCK_WAIT_TIMEOUT', 1205))).toBe(false);

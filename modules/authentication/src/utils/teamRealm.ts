@@ -397,6 +397,25 @@ export async function deleteTeamAndDetachChildren(
   const memberIds = needsGuestCheck ? allMemberIds : [];
   const children = await Team.getInstance().findMany({ parentTeam: teamId });
 
+  // The relations go first: when that fails the team is still there and can be deleted
+  // again.
+  try {
+    await requireAuthorization(grpcSdk).deleteAllRelations({ subject: 'Team:' + teamId });
+    await requireAuthorization(grpcSdk).deleteAllRelations({
+      resource: 'Team:' + teamId,
+    });
+  } catch (e) {
+    // a new attempt does not find the members that already lost their relation
+    await invalidateTeamClaims(allMemberIds);
+    if (parentId) {
+      await revokeOrphanedGuests(grpcSdk, parentId, memberIds).catch(err =>
+        ConduitGrpcSdk.Logger.error(err as Error),
+      );
+    }
+    throw e;
+  }
+  await invalidateTeamClaims(allMemberIds);
+
   // the team goes and its children move up together: a child never points at a team
   // that is gone
   await grpcSdk.database!.withOptionalTransaction(async db => {
@@ -410,9 +429,6 @@ export async function deleteTeamAndDetachChildren(
       );
     }
   });
-  await requireAuthorization(grpcSdk).deleteAllRelations({ resource: 'Team:' + teamId });
-  await requireAuthorization(grpcSdk).deleteAllRelations({ subject: 'Team:' + teamId });
-  await invalidateTeamClaims(allMemberIds);
   if (parentId) {
     // the owner relation of the deleted parent went with it
     for (const child of children) {

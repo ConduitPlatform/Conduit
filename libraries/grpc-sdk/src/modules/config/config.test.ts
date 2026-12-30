@@ -507,3 +507,84 @@ describe('Config.beginShutdown', () => {
     config.closeConnection();
   });
 });
+
+describe('Config with several instances of the module', () => {
+  const other = (serving: boolean) => [
+    { moduleName: 'mod', url: 'localhost:other', serving },
+  ];
+
+  async function registered(health?: () => HealthCheckStatus) {
+    const { config, fake } = createConfig(health);
+    const events: unknown[] = [];
+    config.getModuleWatcher().on(RE_REGISTERED_EVENT, info => events.push(info));
+    await config.registerModule('mod', 'localhost:mine', HealthCheckStatus.SERVING);
+    fake.registrations.length = 0;
+    return { config, fake, events, list: (m: unknown) => (config as any).emitModules(m) };
+  }
+
+  it('takes over from a listed instance that stays down, and asks for a replay', async t => {
+    const { config, fake, events, list } = await registered();
+    t.mock.timers.enable({ apis: ['Date'] });
+    list(other(false));
+    t.mock.timers.tick(9_000);
+    list(other(false));
+    assert.equal(fake.registrations.length, 0);
+    t.mock.timers.tick(1_000);
+    list(other(false));
+    t.mock.timers.reset();
+    await until(() => events.length === 1, 'the take over');
+    assert.equal(fake.registrations[0].url, 'localhost:mine');
+    assert.deepEqual(events, [{ replayNeeded: true, tookOver: true }]);
+    config.closeConnection();
+  });
+
+  it('leaves the listed instance alone when it serves again, or this one does not serve', async t => {
+    let health = HealthCheckStatus.SERVING;
+    const { config, fake, list } = await registered(() => health);
+    t.mock.timers.enable({ apis: ['Date'] });
+    for (const serving of [false, true, false]) {
+      list(other(serving));
+      t.mock.timers.tick(9_000);
+    }
+    health = HealthCheckStatus.NOT_SERVING;
+    for (let i = 0; i < 3; i++) {
+      list(other(false));
+      t.mock.timers.tick(20_000);
+    }
+    assert.equal(fake.registrations.length, 0);
+    config.closeConnection();
+  });
+
+  it('takes its place back once it serves when it was taken over while it started', async () => {
+    let health = HealthCheckStatus.UNKNOWN;
+    const { config, fake, events, list } = await registered(() => health);
+    list([{ moduleName: 'mod', url: 'localhost:mine', serving: false }]);
+    list(other(true));
+    assert.equal(fake.registrations.length, 0);
+    health = HealthCheckStatus.SERVING;
+    list(other(true));
+    await until(() => events.length === 1, 'the registration');
+    assert.equal(fake.registrations[0].healthStatus, HealthCheckStatus.SERVING);
+    assert.deepEqual(events, [{ replayNeeded: true, tookOver: true }]);
+    // only once: later the instance that registered last stays listed
+    health = HealthCheckStatus.NOT_SERVING;
+    list(other(true));
+    health = HealthCheckStatus.SERVING;
+    list(other(true));
+    assert.equal(fake.registrations.length, 1);
+    config.closeConnection();
+  });
+
+  it('asks for a replay when a repeated registration replaces the listed instance', async () => {
+    const { config, events, list } = await registered();
+    list(other(true));
+    await config.reRegister();
+    list([{ moduleName: 'mod', url: 'localhost:mine', serving: true }]);
+    await config.reRegister();
+    assert.deepEqual(events, [
+      { replayNeeded: true, tookOver: true },
+      { replayNeeded: false },
+    ]);
+    config.closeConnection();
+  });
+});

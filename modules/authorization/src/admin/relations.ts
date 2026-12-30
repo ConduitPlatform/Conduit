@@ -33,6 +33,7 @@ export class RelationHandler {
           errors.SUBJECT_AND_OBJECT_IDENTICAL,
           errors.RESOURCE_DEFINITION_NOT_FOUND,
           errors.RELATION_NOT_ALLOWED,
+          errors.REDIS_TIMEOUT,
         ],
         bodyParams: {
           subject: ConduitString.Required,
@@ -56,6 +57,7 @@ export class RelationHandler {
           errors.RELATION_NOT_ALLOWED,
           errors.RELATIONS_ALREADY_EXIST,
           errors.RELATIONS_REQUIRED,
+          errors.REDIS_TIMEOUT,
         ],
         bodyParams: {
           subject: ConduitString.Required,
@@ -168,7 +170,7 @@ export class RelationHandler {
 
   async deleteRelation(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { id } = call.request.params;
-    const found = Relationship.getInstance().findOne({ _id: id });
+    const found = await Relationship.getInstance().findOne({ _id: id });
     if (isNil(found)) {
       throw new ModuleError(errors.RELATION_NOT_FOUND);
     }

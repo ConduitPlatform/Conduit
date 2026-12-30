@@ -22,6 +22,7 @@ before(async () => {
   Object.assign(controller, {
     _privateHeaders: [],
     _localMiddlewares: new Map(),
+    _registeredRoutes: new Map(),
     grpcSdk: {} as ConduitGrpcSdk,
   });
   const app = express();
