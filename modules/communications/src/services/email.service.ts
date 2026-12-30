@@ -21,6 +21,8 @@ import { Config } from '../config/index.js';
 import { channelFailure, Provider } from '../utils/index.js';
 
 const STATUS_UNSUPPORTED_TRANSPORTS = new Set(['amazonSes', 'smtp', 'mock']);
+// well below what callers allow for a whole send (authentication: 20s)
+const RECORD_WAIT_MS = 2000;
 
 export interface IRegisterTemplateParams {
   name: string;
@@ -348,23 +350,26 @@ export class EmailService implements IChannel {
       builder.addAttachments(params.attachments as Attachment[]);
     }
 
-    const sentMessageInfo = await this.callTransport(() =>
-      this.emailer!.sendEmail(builder),
-    );
-    const messageId = this.emailer!._transport?.getMessageId(sentMessageInfo);
+    // onConfig can replace or clear the provider while the send is in flight
+    const emailer = this.emailer!;
+    const sentMessageInfo = await this.callTransport(() => emailer.sendEmail(builder));
+    const messageId = emailer._transport?.getMessageId(sentMessageInfo);
 
     if (config.email?.storeEmails?.enabled) {
-      // the email is already out: failing here would make callers treat it as unsent,
-      // send it again, or revoke the code or link it carries
-      await this.recordSentEmail(config, messageId, templateFound, contentFileId, {
-        body: bodyString,
-        subject: subjectString,
-        ...params,
-      }).catch(e => {
+      // the email is already out: failing or stalling here would make callers treat it
+      // as unsent, send it again, or revoke the code or link it carries
+      const recording = this.recordSentEmail(
+        config,
+        messageId,
+        templateFound,
+        contentFileId,
+        { body: bodyString, subject: subjectString, ...params },
+      ).catch(e => {
         ConduitGrpcSdk.Logger.error(
           `Email sent but not stored: ${parseErrorPayload(e).message}`,
         );
       });
+      await this.waitForRecording(recording);
     }
     return { messageId, ...sentMessageInfo };
   }
@@ -386,13 +391,39 @@ export class EmailService implements IChannel {
     );
     const transport = config.email.transport;
     if (messageId && transport && !STATUS_UNSUPPORTED_TRANSPORTS.has(transport)) {
-      await QueueController.getInstance().addEmailStatusJob(
-        messageId,
-        emailRecId,
-        0,
-        transport as Provider,
-      );
+      try {
+        await QueueController.getInstance().addEmailStatusJob(
+          messageId,
+          emailRecId,
+          0,
+          transport as Provider,
+        );
+      } catch (e) {
+        ConduitGrpcSdk.Logger.error(
+          `Email stored but its status check was not queued: ${
+            parseErrorPayload(e).message
+          }`,
+        );
+      }
     }
+  }
+
+  /**
+   * Waits for the recording of a sent email, up to RECORD_WAIT_MS: a stalled upload or an
+   * unreachable Redis may never settle. The recording carries on in the background.
+   */
+  private async waitForRecording(recording: Promise<void>) {
+    let timer: NodeJS.Timeout | undefined;
+    const limit = new Promise<void>(resolve => {
+      timer = setTimeout(() => {
+        ConduitGrpcSdk.Logger.warn(
+          `Email sent, but recording it is still pending after ${RECORD_WAIT_MS}ms`,
+        );
+        resolve();
+      }, RECORD_WAIT_MS);
+    });
+    await Promise.race([recording, limit]);
+    clearTimeout(timer);
   }
 
   async resendEmail(emailRecordId: string) {
