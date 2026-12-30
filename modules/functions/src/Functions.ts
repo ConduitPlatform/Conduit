@@ -146,7 +146,7 @@ export default class Functions extends ManagedModule<Config> {
       result.functions.created + result.functions.updated > 0 &&
       this.functionsController
     ) {
-      await this.functionsController.refreshRoutes();
+      await this.functionsController.refreshEndpoints();
     }
     return result;
   }

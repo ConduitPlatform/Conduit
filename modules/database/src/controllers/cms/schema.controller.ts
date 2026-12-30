@@ -75,6 +75,8 @@ export class SchemaController {
     operation: 'create' | 'update' = 'create',
     imported: boolean = false,
     beforeStore?: () => Promise<unknown>,
+    /** An update keeps the columns that the schema no longer has. */
+    keepColumns: boolean = false,
   ): Promise<ConduitSchema> {
     if (this.database.schemaInSystemSchemas(schema.name)) {
       throw new ModuleError(errors.SCHEMA_SYSTEM_PROTECTED);
@@ -120,7 +122,12 @@ export class SchemaController {
         createdSchema.originalSchema.name,
       );
     } else {
-      await this.database.syncSchema(createdSchema.originalSchema.name);
+      const { name } = createdSchema.originalSchema;
+      if (!keepColumns) await this.database.syncSchema(name);
+      // the tables of introspected schemas are left as they are
+      else if (!createdSchema.originalSchema.modelOptions.conduit?.noSync) {
+        await this.database.migrateSchema(name);
+      }
       this.grpcSdk.bus?.publish(
         'database:customSchema:update',
         createdSchema.originalSchema.name,
@@ -129,6 +136,12 @@ export class SchemaController {
 
     this.refreshRoutes();
     return createdSchema.originalSchema;
+  }
+
+  /** Registers the CRUD routes again, on this replica and on the others. */
+  refreshAllRoutes() {
+    this.grpcSdk.bus?.publish('database:customSchema:create', '');
+    this.refreshRoutes();
   }
 
   private async loadExistingSchemas() {

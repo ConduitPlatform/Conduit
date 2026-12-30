@@ -8,7 +8,17 @@ import {
   ParsedRouterRequest,
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
-import { isEmpty, isEqual, isNil, merge } from 'lodash-es';
+import {
+  cloneDeep,
+  isEmpty,
+  isArray,
+  isEqual,
+  isNil,
+  isPlainObject,
+  merge,
+  sortBy,
+  union,
+} from 'lodash-es';
 import { validatePermissions, validateSchemaInput } from '../utils/utilities.js';
 import { SchemaController } from '../controllers/cms/schema.controller.js';
 import { CustomEndpointController } from '../controllers/customEndpoints/customEndpoint.controller.js';
@@ -29,6 +39,11 @@ import {
 } from '../handlers/cms/listFilters.js';
 import { parseSortParam } from '../handlers/utils.js';
 import { findSchemaCollision } from '../utils/schemaCollision.js';
+import { validateFieldChanges } from '../adapters/utils/validateFieldChanges.js';
+import {
+  flattenFields,
+  relationTargets,
+} from '../adapters/sequelize-adapter/utils/extractors/index.js';
 import { containsLikePattern } from '../utils/likePattern.js';
 import {
   ADMIN_INDEX_CALLER,
@@ -49,6 +64,147 @@ type ExportedCmsSchema = Pick<
 type ExportedCmsExtension = {
   schemaName: string;
   extension: Omit<DeclaredSchemaExtension, 'ownerModule'>;
+};
+
+/** What an import did, also when it failed part way. */
+export type SchemaImportReport = {
+  schemas: { created: number; updated: number; warnings: string[] };
+  extensions: { created: number; updated: number; warnings: string[] };
+};
+
+export const emptyImportReport = (): SchemaImportReport => ({
+  schemas: { created: 0, updated: 0, warnings: [] },
+  extensions: { created: 0, updated: 0, warnings: [] },
+});
+
+const SYSTEM_FIELDS = ['_id', 'createdAt', 'updatedAt'];
+
+/** Schemas of tables that Conduit found. It does not create or change those tables. */
+function isIntrospected(modelOptions: ConduitSchemaOptions | undefined): boolean {
+  return !!modelOptions?.conduit?.noSync;
+}
+
+/** Such a schema keeps its collection name, which gets the prefix of Conduit otherwise. */
+function keepsCollectionName(modelOptions: ConduitSchemaOptions | undefined): boolean {
+  return !!modelOptions?.conduit?.imported || isIntrospected(modelOptions);
+}
+
+/**
+ * The first field with 'allowNull' that is also required, which MongoDB does not accept.
+ * The fields of SQL introspection are such.
+ */
+function requiredWithAllowNull(fields: ConduitModel): string | undefined {
+  const flat = flattenFields(fields);
+  return Object.keys(flat).find(key => {
+    const field = flat[key];
+    return (
+      isPlainObject(field) &&
+      Object.hasOwn(field, 'allowNull') &&
+      !!(field.required || field.primaryKey || field.unique)
+    );
+  });
+}
+
+/**
+ * The fields of an extension that a new schema has to be created with, as it does not
+ * accept extensions afterwards.
+ */
+function createdWith(
+  schema: ExportedCmsSchema,
+  extensions: ExportedCmsExtension[],
+  model: ConduitDatabaseSchema | undefined,
+): ConduitModel | undefined {
+  if (model || schema.modelOptions?.conduit?.permissions?.extendable !== false) return;
+  return extensions.find(e => e.schemaName === schema.name)?.extension.fields;
+}
+
+/** The fields of an object that has fields of its own, written either way. */
+function nestedFields(field: any): Indexable | undefined {
+  if (!isPlainObject(field)) return;
+  if (!Object.hasOwn(field, 'type')) return field;
+  return isPlainObject(field.type) ? field.type : undefined;
+}
+
+/** The fields, as paths, whose stored data the new fields no longer cover. */
+function removedFields(
+  before: Indexable,
+  after: Indexable,
+  prefix: string = '',
+): string[] {
+  return Object.keys(before).flatMap(key => {
+    if (!prefix && SYSTEM_FIELDS.includes(key)) return [];
+    const path = `${prefix}${key}`;
+    if (!Object.hasOwn(after, key)) return [path];
+    const [old, next] = [nestedFields(before[key]), nestedFields(after[key])];
+    if (old && next) return removedFields(old, next, `${path}.`);
+    return old || next ? [path] : [];
+  });
+}
+
+/** Another SQL type can change the stored values. A longer string cannot. */
+function changesSqlType(before: any, after: any): boolean {
+  const [old, next] = [nestedFields(before), nestedFields(after)];
+  if (old && next) {
+    return Object.keys(old).some(key => changesSqlType(old[key], next[key]));
+  }
+  if (isNil(after) || before?.sqlType === after.sqlType) return false;
+  return !(after.sqlType === 'TEXT' && before?.type === 'String');
+}
+
+/** Refuses a change of the type of a field, whose column would not fit the schema. */
+function assertSameTypes(schemaName: string, before: Indexable, after: Indexable) {
+  for (const key of Object.keys(before)) {
+    if (!Object.hasOwn(after, key)) continue;
+    const targets = relationTargets({ [key]: after[key] });
+    for (const [path, target] of Object.entries(
+      relationTargets({ [key]: before[key] }),
+    )) {
+      // the stored ids would refer to nothing in the other schema
+      if (targets[path] && targets[path] !== target) {
+        throw new ModuleError({
+          ...errors.SCHEMA_FIELD_CHANGE_FORBIDDEN,
+          message: `Cannot import '${schemaName}'. The related schema of field '${path}' cannot be changed`,
+        });
+      }
+    }
+    const field = (fields: Indexable) =>
+      ({ compiledFields: { [key]: fields[key] } }) as unknown as ConduitDatabaseSchema;
+    let changed = changesSqlType(before[key], after[key]);
+    try {
+      validateFieldChanges(field(before), field(after), true);
+    } catch (e) {
+      if (!(e instanceof ModuleError)) throw e;
+      changed = true;
+    }
+    if (!changed) continue;
+    throw new ModuleError({
+      ...errors.SCHEMA_FIELD_CHANGE_FORBIDDEN,
+      message: `Cannot import '${schemaName}'. The type of field '${key}' cannot be changed`,
+    });
+  }
+}
+
+/** The options as the target would keep them, without those that are reported apart. */
+function comparableOptions(modelOptions: ConduitSchemaOptions) {
+  const options = SchemaConverter.getModelOptions({
+    cmsSchema: true,
+    existingModelOptions: cloneDeep(modelOptions),
+  });
+  delete options.conduit!.cms.crudOperations.read.filterableFields;
+  options.indexes = sortBy(options.indexes ?? [], index => JSON.stringify(index.fields));
+  return options;
+}
+
+function differingPaths(a: any, b: any, path: string = ''): string[] {
+  if (!isPlainObject(a) || !isPlainObject(b)) return isEqual(a, b) ? [] : [path];
+  return union(Object.keys(a), Object.keys(b)).flatMap(key =>
+    differingPaths(a[key], b[key], path ? `${path}.${key}` : key),
+  );
+}
+
+type FieldWarnings = {
+  schemas: Map<string, string[]>;
+  extensions: Map<string, string[]>;
 };
 
 function withExtensions(
@@ -88,34 +244,22 @@ export class SchemaAdmin {
     private readonly customEndpointController: CustomEndpointController,
   ) {}
 
+  /** All schemas and extensions of the database module, with CMS on or off. */
   async exportSchemas(): Promise<UnparsedRouterResponse> {
-    const cmsSchemas: ExportedCmsSchema[] = await this.database
-      .getSchemaModel('_DeclaredSchema')
-      .model.findMany(
-        { 'modelOptions.conduit.cms.enabled': true },
-        {
-          select: 'name fields modelOptions ownerModule collectionName',
-          sort: {
-            updatedAt: 1,
-          },
+    const declared = this.database.getSchemaModel('_DeclaredSchema').model;
+    const notSystem = { name: { $nin: this.database.systemSchemas } };
+    const schemas: ExportedCmsSchema[] = await declared.findMany(
+      { ownerModule: 'database', ...notSystem },
+      {
+        select: 'name fields modelOptions ownerModule collectionName',
+        sort: {
+          updatedAt: 1,
         },
-      );
-    const cndSchemas: Pick<ConduitDatabaseSchema, 'name' | 'extensions'>[] =
-      await this.database.getSchemaModel('_DeclaredSchema').model.findMany(
-        {
-          $and: [
-            { 'modelOptions.conduit.cms': { $exists: false } },
-            { 'modelOptions.conduit.permissions.extendable': true },
-            { extensions: { $exists: true } },
-            {
-              $or: [
-                { parentSchema: { $exists: false } },
-                { parentSchema: { $eq: null } },
-                { parentSchema: { $eq: '' } },
-              ],
-            },
-          ],
-        },
+      },
+    );
+    const extended: Pick<ConduitDatabaseSchema, 'name' | 'extensions'>[] =
+      await declared.findMany(
+        { extensions: { $exists: true }, ...notSystem },
         {
           select: 'name extensions',
           sort: {
@@ -123,28 +267,41 @@ export class SchemaAdmin {
           },
         },
       );
-    const dbExtensions = cndSchemas.flatMap(schema => {
-      const dbExtension = schema.extensions.find(ext => ext.ownerModule === 'database');
+    const extensions = extended.flatMap(schema => {
+      const dbExtension = schema.extensions?.find(e => e.ownerModule === 'database');
       if (!dbExtension) return [];
       const { extensions: _, name: schemaName, ...rest } = schema;
       const { ownerModule: __, ...extension } = dbExtension;
       return { ...rest, schemaName, extension };
     });
-    return {
-      schemas: cmsSchemas,
-      extensions: dbExtensions as ExportedCmsExtension[],
-    };
+    return { schemas, extensions: extensions as ExportedCmsExtension[] };
   }
 
   /** Refuses what cannot be imported before anything is, and tells what will be different. */
   private checkImport(
     schemas: ExportedCmsSchema[],
+    extensions: ExportedCmsExtension[],
     models: ConduitDatabaseSchema[],
-  ): string {
+  ): string[] {
+    const otherOptions: string[] = [];
     const unchangedLists: string[] = [];
     const unusable: string[] = [];
-    for (const { name, fields, modelOptions } of schemas) {
+    const isMongo = this.database.getDatabaseType() === 'MongoDB';
+    for (const { name, fields, modelOptions, collectionName } of schemas) {
       const model = models.find(m => m.name === name);
+      const refused = isMongo ? requiredWithAllowNull(fields) : undefined;
+      if (refused) {
+        throw new ModuleError({
+          ...errors.SCHEMA_FIELDS_INVALID,
+          message: `Cannot import '${name}'. Field '${refused}' is required and has 'allowNull', which MongoDB does not accept. Schemas introspected from a SQL database have such fields.`,
+        });
+      }
+      if (!model && !collectionName && keepsCollectionName(modelOptions)) {
+        throw new ModuleError({
+          ...errors.SCHEMA_OPTIONS_INVALID,
+          message: `Cannot import '${name}'. A new introspected schema needs 'collectionName'!`,
+        });
+      }
       if (model?.ownerModule === 'database') {
         assertNotExtended(name, fields, model.extensions);
       }
@@ -159,18 +316,29 @@ export class SchemaAdmin {
       const filterable = getFilterableFields(modelOptions);
       if (!model) {
         if (!filterable) continue;
-        const schema = { fields, modelOptions };
-        // an export does not have the extensions, whose fields can be in the list
+        const extension = extensions.find(e => e.schemaName === name)?.extension;
+        const schema = { fields: { ...fields, ...extension?.fields }, modelOptions };
+        // older exports lack extensions, whose fields can be in the list
         const { kept, problems } = keepFilterableFields(schema, filterable);
         assertFilterableFields(schema, kept);
         for (const field of problems.keys()) unusable.push(`'${field}' of '${name}'`);
         continue;
       }
+      const paths = differingPaths(
+        comparableOptions(model.modelOptions),
+        comparableOptions(modelOptions),
+      );
+      if (paths.length > 0) otherOptions.push(`'${name}' (${paths.join(', ')})`);
       const existing = getFilterableFields(model.modelOptions);
       const sorted = (list: string[] | null) => list && [...list].sort();
       if (!isEqual(sorted(filterable), sorted(existing))) unchangedLists.push(name);
     }
     const warnings: string[] = [];
+    if (otherOptions.length > 0) {
+      warnings.push(
+        `The options of existing schemas are not changed. The import has other options for ${otherOptions.join(', ')}.`,
+      );
+    }
     if (unchangedLists.length > 0) {
       const names = unchangedLists.map(name => `'${name}'`).join(', ');
       warnings.push(
@@ -179,13 +347,253 @@ export class SchemaAdmin {
     }
     if (unusable.length > 0) {
       warnings.push(
-        `The filterable fields leave out ${unusable.join(', ')}, which do not exist or cannot be used. Extensions of CMS schemas are not exported: add them again, then set the filterable fields with PATCH /database/schemas/:id.`,
+        `The filterable fields leave out ${unusable.join(', ')}, which do not exist or cannot be used. If they come from an extension that the import does not have, add it, then set the filterable fields with PATCH /database/schemas/:id.`,
       );
     }
-    return warnings.join(' ');
+    return warnings;
   }
 
-  private async importSchema(schema: ExportedCmsSchema, model?: ConduitDatabaseSchema) {
+  /**
+   * Refuses relations to schemas that neither exist nor come with the import, and orders
+   * the schemas so that each one comes after the new ones that it has a relation to.
+   * Registering a schema waits, without a limit, for those that are missing.
+   */
+  private async orderByRelations(
+    schemas: ExportedCmsSchema[],
+    extensions: ExportedCmsExtension[],
+    models: ConduitDatabaseSchema[],
+  ) {
+    const added = new Map(
+      schemas.filter(s => !models.some(m => m.name === s.name)).map(s => [s.name, s]),
+    );
+    const waitsFor = new Map<string, string[]>();
+    for (const schema of schemas) {
+      const { name, fields } = schema;
+      const model = models.find(m => m.name === name);
+      const all = {
+        ...withExtensions(fields, model?.extensions),
+        ...createdWith(schema, extensions, model),
+      };
+      const missing = await this.database.missingRelatedSchemas(name, all);
+      this.assertNoMissingSchemas(
+        name,
+        missing.filter(related => !added.has(related)),
+      );
+      waitsFor.set(name, missing);
+    }
+    for (const { schemaName, extension } of extensions) {
+      const missing = await this.database.missingRelatedSchemas(
+        schemaName,
+        extension.fields,
+      );
+      this.assertNoMissingSchemas(
+        schemaName,
+        missing.filter(related => !added.has(related)),
+      );
+    }
+
+    const ordered = new Set<ExportedCmsSchema>();
+    const visit = (schema: ExportedCmsSchema, path: string[]) => {
+      if (ordered.has(schema)) return;
+      if (path.includes(schema.name)) {
+        const cycle = [...path.slice(path.indexOf(schema.name)), schema.name];
+        throw new ModuleError({
+          ...errors.SCHEMA_FIELDS_INVALID,
+          message: `Cannot import new schemas that refer to each other: ${cycle.map(n => `'${n}'`).join(' -> ')}. Create them without one of these relations, then add it.`,
+        });
+      }
+      for (const related of waitsFor.get(schema.name)!) {
+        visit(added.get(related)!, [...path, schema.name]);
+      }
+      ordered.add(schema);
+    };
+    schemas.forEach(schema => visit(schema, []));
+    return [...ordered];
+  }
+
+  /**
+   * On SQL, a list relation has a table of its own, which cannot refer to the missing
+   * table of an introspected schema.
+   */
+  private async assertJoinedTablesExist(
+    schemas: ExportedCmsSchema[],
+    extensions: ExportedCmsExtension[],
+    models: ConduitDatabaseSchema[],
+  ) {
+    if (this.database.getDatabaseType() === 'MongoDB') return;
+    const added = [
+      ...schemas.map(s => ({ name: s.name, fields: s.fields })),
+      ...extensions.map(e => ({ name: e.schemaName, fields: e.extension.fields })),
+    ];
+    for (const { name, fields } of added) {
+      const flat = flattenFields(fields);
+      for (const [path, target] of Object.entries(relationTargets(fields))) {
+        if (!isArray(flat[path]) && !isArray(flat[path].type)) continue;
+        const related =
+          models.find(m => m.name === target) ??
+          schemas.find(s => s.name === target) ??
+          this.database.models[target]?.originalSchema;
+        if (!related || !isIntrospected(related.modelOptions)) continue;
+        if (await this.database.tableExists(related.collectionName)) continue;
+        throw new ModuleError({
+          ...errors.SCHEMA_FIELDS_INVALID,
+          message: `Cannot import '${name}'. Field '${path}' needs the table '${related.collectionName}' of the introspected schema '${target}', which does not exist`,
+        });
+      }
+    }
+  }
+
+  /**
+   * Refuses fields that would take over a column of another type: one that an earlier
+   * import left out, or one of a table that was kept when its schema was deleted.
+   * Returns the columns that the table of an introspected schema lacks.
+   */
+  private async assertColumnsFit(
+    schema: Pick<ConduitDatabaseSchema, 'name' | 'collectionName' | 'modelOptions'>,
+    after: ConduitModel,
+    before?: ConduitModel,
+  ) {
+    const { columns, conflicts, missing } = await this.database.compareWithTable(
+      schema,
+      after,
+    );
+    // columns that already had the declaration that they get now
+    const unchanged: string[] = [];
+    if (before) {
+      const [old, next] = [flattenFields(before), flattenFields(after)];
+      const kept = Object.keys(next).filter(
+        key =>
+          !Object.hasOwn(old, key) &&
+          (columns.includes(key) || columns.includes(`${key}Id`)),
+      );
+      // the column does not tell all of the type, the last declaration of the field does
+      const versions = kept.length
+        ? await this.database
+            .getSchemaModel('MigratedSchemas')
+            .model.findMany({ name: schema.name }, { sort: { createdAt: -1 } })
+        : [];
+      for (const key of kept) {
+        const last = versions
+          .map(
+            (v: Indexable) =>
+              flattenFields(withExtensions(v.schema.fields, v.schema.extensions))[key],
+          )
+          .find((field: unknown) => !isNil(field));
+        if (last) assertSameTypes(schema.name, { [key]: last }, next as ConduitModel);
+        if (isEqual(last, next[key])) unchanged.push(key, `${key}Id`);
+      }
+    }
+    // never written by Conduit, and introspection does not keep their exact types
+    if (isIntrospected(schema.modelOptions)) {
+      return missing.filter(column => !SYSTEM_FIELDS.includes(column));
+    }
+    const refused = conflicts.filter(column => !unchanged.includes(column));
+    if (refused.length === 0) return [];
+    throw new ModuleError({
+      ...errors.SCHEMA_FIELD_CHANGE_FORBIDDEN,
+      message: `Cannot import '${schema.name}'. The type of ${refused.map(c => `'${c}'`).join(', ')} cannot be changed: the table has the column with another type`,
+    });
+  }
+
+  private keptDataWarning(
+    schema: Pick<ConduitDatabaseSchema, 'name' | 'modelOptions'>,
+    fields: string[],
+  ) {
+    const { name: schemaName, modelOptions } = schema;
+    const names = fields.map(f => `'${f}'`).join(', ');
+    // the fields of an introspected schema cannot be edited with PUT
+    const until =
+      this.database.getDatabaseType() === 'MongoDB' || isIntrospected(modelOptions)
+        ? ''
+        : ' A later edit of the fields (PUT /database/schemas/:id) removes their columns.';
+    return `'${schemaName}' no longer has the fields ${names}, which the import does not have. Their data is kept.${until}`;
+  }
+
+  private async introspectedWarnings(
+    schemaName: string,
+    collectionName: string,
+    missing: string[],
+  ) {
+    const isMongo = this.database.getDatabaseType() === 'MongoDB';
+    const storage = isMongo ? 'collection' : 'table';
+    if (!(await this.database.tableExists(collectionName))) {
+      return [
+        `The ${storage} '${collectionName}' of '${schemaName}' does not exist. Conduit does not create it for an introspected schema, so add it with its data before the schema is used.`,
+      ];
+    }
+    if (missing.length === 0) return [];
+    const names = missing.map(c => `'${c}'`).join(', ');
+    return [
+      `The table '${collectionName}' of '${schemaName}' has no columns ${names}. Conduit does not change the table of an introspected schema, so add them before the schema is used.`,
+    ];
+  }
+
+  /**
+   * Refuses type changes. Returns what to report about the fields that the import leaves
+   * out, once a schema or an extension has been imported.
+   */
+  private async checkFieldChanges(
+    schemas: ExportedCmsSchema[],
+    extensions: ExportedCmsExtension[],
+    models: ConduitDatabaseSchema[],
+  ) {
+    const warnings: FieldWarnings = { schemas: new Map(), extensions: new Map() };
+    for (const schema of schemas) {
+      const { name, fields } = schema;
+      const model = models.find(m => m.name === name);
+      if (model && model.ownerModule !== 'database') continue;
+      const extension = extensions.find(e => e.schemaName === name)?.extension;
+      const before = model && withExtensions(model.fields, model.extensions);
+      const after = model
+        ? withExtensions(fields, model.extensions)
+        : { ...fields, ...extension?.fields };
+      if (before) assertSameTypes(name, before, after);
+      const stored = model ?? schema;
+      const missing = await this.assertColumnsFit(stored, after, before);
+      const found: string[] = [];
+      const removed = before ? removedFields(before, after) : [];
+      if (removed.length > 0) {
+        found.push(this.keptDataWarning(stored, removed));
+        const required = removed.filter(field => (before as Indexable)[field]?.required);
+        if (required.length > 0 && this.database.getDatabaseType() === 'sqlite') {
+          found.push(
+            `SQLite cannot make the columns of '${name}' optional, so documents without ${required.map(f => `'${f}'`).join(', ')} are refused.`,
+          );
+        }
+      }
+      if (isIntrospected(stored.modelOptions)) {
+        found.push(
+          ...(await this.introspectedWarnings(name, stored.collectionName, missing)),
+        );
+      }
+      warnings.schemas.set(name, found);
+    }
+    for (const { schemaName, extension } of extensions) {
+      const model = models.find(m => m.name === schemaName);
+      if (!model) continue;
+      const own = model.extensions?.find(e => e.ownerModule === 'database');
+      const before = own?.fields ?? {};
+      assertSameTypes(schemaName, before, extension.fields);
+      const others = model.extensions?.filter(e => e !== own);
+      await this.assertColumnsFit(
+        model,
+        { ...withExtensions(model.fields, others), ...extension.fields },
+        withExtensions(model.fields, model.extensions),
+      );
+      const removed = removedFields(before, extension.fields);
+      if (removed.length > 0) {
+        warnings.extensions.set(schemaName, [this.keptDataWarning(model, removed)]);
+      }
+    }
+    return warnings;
+  }
+
+  private async importSchema(
+    schema: ExportedCmsSchema,
+    model?: ConduitDatabaseSchema,
+    extension?: ConduitModel,
+    attach: boolean = false,
+  ) {
     if (model && model.ownerModule !== 'database') {
       throw new ModuleError({
         ...errors.SCHEMA_IMPORT_OWNED,
@@ -196,20 +604,109 @@ export class SchemaAdmin {
     if (!model) {
       this.assertSchemaNameAvailable(schema.name, schema.collectionName);
     }
-    const imported = !!(model ?? schema).modelOptions.conduit?.imported;
+    const imported = keepsCollectionName((model ?? schema).modelOptions);
     const modelOptions = SchemaConverter.getModelOptions({
       cmsSchema: true,
       existingModelOptions: (model ?? schema).modelOptions,
       importedSchema: imported,
     });
-    const fields = withExtensions(schema.fields, model?.extensions);
-    this.dropStaleFilterableFields(schema.name, fields, modelOptions);
-    if (model) await this.assertRelatedSchemasExist({ name: schema.name, fields });
+    const { fields, collectionName } = schema;
+    const all = model
+      ? withExtensions(fields, model.extensions)
+      : // fields of an extension that is imported next stay filterable
+        { ...fields, ...extension };
+    this.dropStaleFilterableFields(schema.name, all, modelOptions);
+    const created = new ConduitSchema(
+      schema.name,
+      fields,
+      modelOptions,
+      model?.collectionName ?? collectionName,
+    );
+    if (attach && extension) {
+      const date = new Date();
+      (created as ConduitDatabaseSchema).extensions = [
+        {
+          ownerModule: 'database',
+          fields: extension,
+          createdAt: date,
+          updatedAt: date,
+        },
+      ];
+    }
     await this.schemaController.createSchema(
-      new ConduitSchema(schema.name, schema.fields, modelOptions, schema.collectionName),
+      created,
       operation,
       imported,
+      undefined,
+      true,
     );
+  }
+
+  /** Imports, and adds what was done to `report` as it goes. */
+  async applyImport(
+    schemas: ExportedCmsSchema[],
+    extensions: ExportedCmsExtension[],
+    report: SchemaImportReport,
+  ) {
+    const targetSchemas = [
+      ...schemas.map(s => s.name),
+      ...extensions.map(e => e.schemaName),
+    ];
+    const models: ConduitDatabaseSchema[] = await this.database
+      .getSchemaModel('_DeclaredSchema')
+      .model.findMany({ name: { $in: targetSchemas } });
+    const optionWarnings = this.checkImport(schemas, extensions, models);
+    const ordered = await this.orderByRelations(schemas, extensions, models);
+    await this.assertJoinedTablesExist(schemas, extensions, models);
+    const fieldWarnings = await this.checkFieldChanges(schemas, extensions, models);
+    report.schemas.warnings.push(...optionWarnings);
+    const attached = new Set<string>();
+    for (const schema of ordered) {
+      const model = models.find(m => m.name === schema.name);
+      const attach = !!createdWith(schema, extensions, model);
+      const extension = extensions.find(e => e.schemaName === schema.name)?.extension;
+      await this.importSchema(schema, model, extension?.fields, attach);
+      report.schemas[model ? 'updated' : 'created']++;
+      report.schemas.warnings.push(...(fieldWarnings.schemas.get(schema.name) ?? []));
+      if (!attach) continue;
+      attached.add(schema.name);
+      report.extensions.created++;
+    }
+    for (const ext of extensions) {
+      if (attached.has(ext.schemaName)) continue;
+      // a schema that this import created is not in the list that was read before it
+      const model =
+        models.find(m => m.name === ext.schemaName) ??
+        (await this.database
+          .getSchemaModel('_DeclaredSchema')
+          .model.findOne({ name: ext.schemaName }, { readPreference: 'primary' }));
+      if (!model) {
+        throw new ModuleError({
+          ...errors.EXTENSION_SCHEMA_MISSING,
+          message: `Cannot create an extension for '${ext.schemaName}'. Schema doesn't exist!`,
+        });
+      }
+      const own = (model as ConduitDatabaseSchema).extensions?.find(
+        e => e.ownerModule === 'database',
+      );
+      // one that is there stays, also where extensions are no longer accepted
+      const unchanged =
+        model.modelOptions.conduit?.permissions?.extendable === false &&
+        isEqual(own?.fields, ext.extension.fields);
+      if (!unchanged) {
+        await this.database.setSchemaExtension(
+          ext.schemaName,
+          'database',
+          ext.extension.fields,
+        );
+      }
+      report.extensions[own ? 'updated' : 'created']++;
+      report.extensions.warnings.push(
+        ...(fieldWarnings.extensions.get(ext.schemaName) ?? []),
+      );
+    }
+    // the CRUD routes of the schemas were built without the extensions
+    if (extensions.length > 0) this.schemaController.refreshAllRoutes();
   }
 
   async importSchemas(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -217,32 +714,9 @@ export class SchemaAdmin {
       schemas: ExportedCmsSchema[];
       extensions?: ExportedCmsExtension[];
     };
-    const targetSchemas = [
-      ...schemas.map(s => s.name),
-      ...(extensions?.map(e => e.schemaName) ?? []),
-    ];
-    const models: ConduitDatabaseSchema[] = await this.database
-      .getSchemaModel('_DeclaredSchema')
-      .model.findMany({ name: { $in: targetSchemas } });
-    const warning = this.checkImport(schemas, models);
-    for (const schema of schemas) {
-      const model = models.find(m => m.name === schema.name);
-      await this.importSchema(schema, model);
-    }
-    for (const ext of extensions ?? []) {
-      const model = models.find(m => m.name === ext.schemaName);
-      if (!model) {
-        throw new ModuleError({
-          ...errors.EXTENSION_SCHEMA_MISSING,
-          message: `Cannot create an extension for '${ext.schemaName}'. Schema doesn't exist!`,
-        });
-      }
-      await this.database.setSchemaExtension(
-        ext.schemaName,
-        'database',
-        ext.extension.fields,
-      );
-    }
+    const report = emptyImportReport();
+    await this.applyImport(schemas, extensions ?? [], report);
+    const warning = [...report.schemas.warnings, ...report.extensions.warnings].join(' ');
     if (warning) {
       ConduitGrpcSdk.Logger.warn(warning);
       return `Schemas imported successfully. Warning: ${warning}`;
@@ -365,6 +839,7 @@ export class SchemaAdmin {
     validateSchemaInput(name, fields, modelOptions);
     const filterable = getFilterableFields(modelOptions);
     if (filterable) assertFilterableFields({ fields, modelOptions }, filterable);
+    await this.assertRelatedSchemasExist({ name, fields });
     await this.schemaController.createSchema(
       new ConduitSchema(name, fields, modelOptions),
     );
@@ -435,11 +910,13 @@ export class SchemaAdmin {
     validateSchemaInput(requestedSchema.name, undefined, modelOptions);
     await this.assertRelatedSchemasExist(requestedSchema);
 
+    // the fields stay, so do the columns that an import left
     return this.schemaController.createSchema(
       new ConduitSchema(requestedSchema.name, requestedSchema.fields, modelOptions),
       'update',
       false,
       beforeStore,
+      true,
     );
   }
 
@@ -457,11 +934,15 @@ export class SchemaAdmin {
       schema.name,
       withExtensions(schema.fields, schema.extensions),
     );
+    this.assertNoMissingSchemas(schema.name, missing);
+  }
+
+  private assertNoMissingSchemas(schemaName: string, missing: string[]) {
     if (missing.length === 0) return;
     const names = missing.map(name => `'${name}'`).join(', ');
     throw new ModuleError({
       ...errors.SCHEMA_FIELDS_INVALID,
-      message: `Schema '${schema.name}' has a relation to ${names}, which does not exist`,
+      message: `Schema '${schemaName}' has a relation to ${names}, which does not exist`,
     });
   }
 
@@ -599,9 +1080,7 @@ export class SchemaAdmin {
         { enabled: requestedSchema.modelOptions.conduit.cms.enabled },
       );
 
-    if (!requestedSchema.modelOptions.conduit.cms.enabled) {
-      this.schemaController.refreshRoutes();
-    }
+    this.schemaController.refreshAllRoutes();
     this.customEndpointController.refreshEndpoints();
 
     return {
@@ -612,17 +1091,8 @@ export class SchemaAdmin {
 
   async toggleSchemas(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { ids, enabled } = call.request.params;
-    await this.retrieveSchemasByIds(ids);
-    const updatedSchemas = await this.database
-      .getSchemaModel('_DeclaredSchema')
-      .model.updateMany(
-        {
-          ownerModule: 'database',
-          name: { $nin: this.database.systemSchemas },
-          _id: { $in: ids },
-        },
-        { 'modelOptions.conduit.cms.enabled': enabled },
-      );
+    const requestedSchemas = await this.retrieveSchemasByIds(ids);
+    const updatedSchemas = await this.setCmsEnabled(requestedSchemas, enabled);
     if (isNil(updatedSchemas)) {
       throw new ModuleError(errors.SCHEMA_TOGGLE_FAILED);
     }
@@ -631,15 +1101,41 @@ export class SchemaAdmin {
       .getSchemaModel('CustomEndpoints')
       .model.updateMany({ selectedSchema: { $in: ids } }, { enabled: enabled });
 
-    if (!enabled) {
-      this.schemaController.refreshRoutes();
-    }
+    this.schemaController.refreshAllRoutes();
     this.customEndpointController.refreshEndpoints();
 
     return {
       updatedSchemas,
       enabled,
     };
+  }
+
+  /**
+   * On SQL, an update of the path 'modelOptions.conduit.cms.enabled' replaces all the
+   * options, so each schema is stored with its own.
+   */
+  private async setCmsEnabled(
+    schemas: (ConduitDatabaseSchema & { _id: string })[],
+    enabled: boolean,
+  ) {
+    const declared = this.database.getSchemaModel('_DeclaredSchema').model;
+    const owned = schemas.filter(
+      s => s.ownerModule === 'database' && !this.database.systemSchemas.includes(s.name),
+    );
+    if (this.database.getDatabaseType() === 'MongoDB') {
+      return declared.updateMany(
+        { _id: { $in: owned.map(s => s._id) } },
+        { 'modelOptions.conduit.cms.enabled': enabled },
+      );
+    }
+    return Promise.all(
+      owned.map(schema => {
+        schema.modelOptions.conduit!.cms.enabled = enabled;
+        return declared.findByIdAndUpdate(schema._id, {
+          modelOptions: schema.modelOptions,
+        });
+      }),
+    );
   }
 
   async setSchemaExtension(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {

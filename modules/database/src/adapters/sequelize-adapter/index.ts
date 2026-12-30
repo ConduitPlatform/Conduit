@@ -19,6 +19,7 @@ import {
   VectorIndexDefinition,
   VectorSearchInput,
   VectorSearchResult,
+  ConduitSchemaOptions,
 } from '@conduitplatform/grpc-sdk';
 import { SequelizeAuto } from 'sequelize-auto';
 import { DatabaseAdapter } from '../DatabaseAdapter.js';
@@ -43,7 +44,7 @@ import {
 } from '../../interfaces/index.js';
 import { sqlSchemaConverter } from './sql-adapter/SqlSchemaConverter.js';
 import { pgSchemaConverter } from './postgres-adapter/PgSchemaConverter.js';
-import { isEqual, isNil } from 'lodash-es';
+import { isEqual, isNil, cloneDeep, isEmpty } from 'lodash-es';
 import {
   assertVectorSearchAccess,
   bindVectorIndexToField,
@@ -91,7 +92,12 @@ import { ModuleError } from '@conduitplatform/module-tools';
 import { errors } from '../../errors.js';
 import { isStaleSchemaSync } from '../../utils/schemaPublishing.js';
 import { isDeadlockError, retryOnConcurrentDdl } from '../../utils/concurrentDdl.js';
-import { detectColumnDrift, LiveColumn, ModelColumn } from './utils/schemaDrift.js';
+import {
+  columnKind,
+  detectColumnDrift,
+  LiveColumn,
+  ModelColumn,
+} from './utils/schemaDrift.js';
 import {
   DedupeDialect,
   dropRedundantUniqueSql,
@@ -351,6 +357,86 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     const model = this.models[schemaName];
     if (!model || model.originalSchema.modelOptions.conduit?.noSync) return;
     await this.ddlRetrying(schemaName, () => model.sync());
+  }
+
+  tableExists(collectionName: string): Promise<boolean> {
+    return (this.sequelize.getQueryInterface() as any).tableExists(collectionName);
+  }
+
+  async compareWithTable(
+    schema: { name: string; collectionName: string; modelOptions: ConduitSchemaOptions },
+    fields: ConduitModel,
+  ) {
+    const current = this.models[schema.name];
+    let table = current?.model.getTableName() as string | undefined;
+    if (!table) {
+      // the name that registering the new schema gives its table
+      table = this.getCollectionName(schema as ConduitSchema);
+      const { imported, noSync } = schema.modelOptions.conduit ?? {};
+      if (!imported && !noSync && !table.startsWith('cnd_')) {
+        table = table.startsWith('_') ? `cnd${table}` : `cnd_${table}`;
+      }
+    }
+    const live = await this.columnTypes(table);
+    if (isEmpty(live)) return { columns: [], conflicts: [], missing: [] };
+    const covered = new Set(
+      Object.values(current?.model.getAttributes() ?? {}).map((a: any) => a.field),
+    );
+    const wanted = this.columnsOfFields(fields);
+    const conflicts = Object.keys(wanted).filter(column => {
+      if (covered.has(column) || !live[column]) return false;
+      const [actual, asked] = [live[column], wanted[column]].map(columnKind);
+      // MariaDB has no JSON type of its own
+      if (asked === 'json' && /^longtext\b/i.test(live[column]!)) return false;
+      return !!actual && !!asked && actual !== asked;
+    });
+    const missing = Object.keys(wanted).filter(column => !live[column]);
+    return { columns: Object.keys(live), conflicts, missing };
+  }
+
+  /** The types of the columns of a table, none if it does not exist. */
+  private async columnTypes(table: string): Promise<Record<string, string>> {
+    if (!(await this.tableExists(table))) return {};
+    const queryInterface = this.sequelize.getQueryInterface() as any;
+    if (this.sequelize.getDialect() === 'postgres') {
+      // describeTable does not tell what a list holds
+      const rows = (await this.sequelize.query(
+        `SELECT attname AS name, format_type(atttypid, atttypmod) AS type FROM pg_attribute
+         WHERE attrelid = to_regclass(:table) AND attnum > 0 AND NOT attisdropped`,
+        {
+          replacements: { table: queryInterface.queryGenerator.quoteTable(table) },
+          type: QueryTypes.SELECT,
+        },
+      )) as { name: string; type: string }[];
+      return Object.fromEntries(rows.map(row => [row.name, row.type]));
+    }
+    const columns = await queryInterface.describeTable(table);
+    return Object.fromEntries(
+      Object.entries<any>(columns).map(([name, info]) => [name, String(info.type)]),
+    );
+  }
+
+  /** The SQL types of the columns that fields would have, without registering them. */
+  private columnsOfFields(fields: ConduitModel): Record<string, string | undefined> {
+    const dialect = this.sequelize.getDialect();
+    const schema = new ConduitSchema('_ColumnCheck', cloneDeep(fields), {});
+    const [converted, , relations] =
+      dialect === 'postgres'
+        ? pgSchemaConverter(schema)
+        : sqlSchemaConverter(schema, dialect as 'mysql' | 'mariadb' | 'sqlite');
+    const attributes: Indexable = { ...converted.fields };
+    for (const [relation, value] of Object.entries(relations)) {
+      if (!Array.isArray(value)) attributes[`${relation}Id`] = { type: DataTypes.UUID };
+    }
+    const model = this.sequelize.define(schema.name, cloneDeep(attributes) as any, {
+      freezeTableName: true,
+      timestamps: false,
+    });
+    const columns = this.modelColumns(model);
+    (this.sequelize as any).modelManager.removeModel(model);
+    return Object.fromEntries(
+      Object.keys(attributes).map(column => [column, columns[column]?.sqlType]),
+    );
   }
 
   getCollectionName(schema: ConduitSchema) {

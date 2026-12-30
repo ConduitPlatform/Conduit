@@ -2,6 +2,7 @@ import {
   ConduitGrpcSdk,
   ConduitModel,
   ConduitSchema,
+  ConduitSchemaOptions,
   Indexable,
   ModelOptionsIndexes,
   RawMongoQuery,
@@ -529,6 +530,23 @@ export abstract class DatabaseAdapter<T extends Schema> {
 
   /** Non-destructive sync of a module-owned schema (see SequelizeAdapter.migrateSchema). */
   abstract migrateSchema(name: string): Promise<void>;
+
+  /** Whether the table or collection of that name exists. */
+  abstract tableExists(collectionName: string): Promise<boolean>;
+
+  /**
+   * SQL only. The columns of the table that the schema has or had, those it no longer has
+   * included, which of the latter are of another type than the fields ask for, and the
+   * columns of the fields that the table lacks.
+   */
+  compareWithTable(
+    schema: { name: string; collectionName: string; modelOptions: ConduitSchemaOptions },
+    fields: ConduitModel,
+  ): Promise<{ columns: string[]; conflicts: string[]; missing: string[] }> {
+    void schema;
+    void fields;
+    return Promise.resolve({ columns: [], conflicts: [], missing: [] });
+  }
 
   /** SQL only. Lists (and with `apply` drops) redundant unique constraints. */
   async dedupeUniqueConstraints(

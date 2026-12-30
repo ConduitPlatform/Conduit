@@ -615,6 +615,12 @@ export class MongooseAdapter extends DatabaseAdapter<MongooseSchema> {
     return introspectedSchemas;
   }
 
+  tableExists(collectionName: string): Promise<boolean> {
+    return this.mongoose.connection
+      .db!.listCollections({ name: collectionName }, { nameOnly: true })
+      .hasNext();
+  }
+
   getCollectionName(schema: ConduitSchema) {
     return schema.collectionName && schema.collectionName !== ''
       ? schema.collectionName

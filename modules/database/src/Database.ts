@@ -13,7 +13,7 @@ import {
   parseErrorPayload,
 } from '@conduitplatform/grpc-sdk';
 import { AdminHandlers } from './admin/index.js';
-import { SchemaAdmin } from './admin/schema.admin.js';
+import { emptyImportReport, SchemaAdmin } from './admin/schema.admin.js';
 import { CustomEndpointsAdmin } from './admin/customEndpoints/customEndpoints.admin.js';
 import { DatabaseRoutes } from './routes/index.js';
 import * as models from './models/index.js';
@@ -366,7 +366,7 @@ export default class DatabaseModule extends ManagedModule<Config> {
   // Framework export/import (GitOps)
   protected getExportableResources(): ExportableResource[] {
     return [
-      { type: 'schemas', description: 'CMS schemas', priority: 10 },
+      { type: 'schemas', description: 'Schemas (database-owned)', priority: 10 },
       {
         type: 'extensions',
         description: 'Schema extensions (database-owned)',
@@ -423,28 +423,39 @@ export default class DatabaseModule extends ManagedModule<Config> {
       this.customEndpointController,
     );
     if (data.schemas?.length || data.extensions?.length) {
+      const schemas = (data.schemas ?? []) as Parameters<SchemaAdmin['applyImport']>[0];
+      const extensions = (data.extensions ?? []) as Parameters<
+        SchemaAdmin['applyImport']
+      >[1];
+      const report = emptyImportReport();
       try {
-        await schemaAdmin.importSchemas({
-          request: {
-            params: { schemas: data.schemas ?? [], extensions: data.extensions ?? [] },
-          },
-        } as any);
+        await schemaAdmin.applyImport(schemas, extensions, report);
       } catch (e) {
-        result.schemas.failed =
-          (data.schemas?.length ?? 0) + (data.extensions?.length ?? 0);
-        result.schemas.errors.push(importErrorText(e));
+        const done = (type: 'schemas' | 'extensions') =>
+          report[type].created + report[type].updated;
+        result.schemas.failed = schemas.length - done('schemas');
+        result.extensions.failed = extensions.length - done('extensions');
+        const failed = result.schemas.failed > 0 ? result.schemas : result.extensions;
+        failed.errors.push(importErrorText(e));
+      }
+      for (const type of ['schemas', 'extensions'] as const) {
+        const { created, updated, warnings } = report[type];
+        Object.assign(result[type], { created, updated });
+        if (warnings.length > 0) result[type].warnings = warnings;
       }
     }
-    if (data.customEndpoints?.length) {
+    // one at a time, so that one that is refused does not keep the others out
+    for (const endpoint of (data.customEndpoints ?? []) as { name: string }[]) {
       try {
-        await customEndpointsAdmin.importCustomEndpoints({
-          request: { params: { endpoints: data.customEndpoints } },
-        } as any);
-        result.customEndpoints.created = data.customEndpoints.length;
+        const done = await customEndpointsAdmin.storeImportedEndpoint(endpoint);
+        result.customEndpoints[done]++;
       } catch (e) {
-        result.customEndpoints.failed = data.customEndpoints.length;
-        result.customEndpoints.errors.push(importErrorText(e));
+        result.customEndpoints.failed++;
+        result.customEndpoints.errors.push(`${endpoint.name}: ${importErrorText(e)}`);
       }
+    }
+    if (result.customEndpoints.created + result.customEndpoints.updated > 0) {
+      this.customEndpointController.refreshEndpoints();
     }
     return result;
   }
