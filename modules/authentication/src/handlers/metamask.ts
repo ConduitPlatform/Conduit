@@ -32,6 +32,7 @@ import {
   assertStrategyEnabledForRealm,
   grantHomeMembership,
   homeRealmFields,
+  isInviteRequired,
   realmIdOf,
   realmParam,
   resolveRealmFromCall,
@@ -54,7 +55,7 @@ export class MetamaskHandlers implements IAuthenticationStrategy {
         path: '/metamask/nonce',
         action: ConduitRouteActions.POST,
         description:
-          'Returns a nonce for the user to sign using their wallet. If no user exists with the provided public address, a new user will be created.',
+          'Returns a nonce for the user to sign using their wallet. If no user exists with the provided public address, a new user will be created, unless registration requires an invitation.',
         bodyParams: { ethPublicAddress: ConduitString.Required, realm: realmParam },
         errors: [errors.INVITATION_REQUIRED, ...REALM_RESOLUTION_ERRORS],
         rateLimit: ALT_STRATEGY_AUTH,
@@ -121,7 +122,8 @@ export class MetamaskHandlers implements IAuthenticationStrategy {
     }
 
     // a nonce request registers the wallet, a wallet cannot present an invitation
-    if (realmCtx && !realmCtx.effective.registration.allowWithoutInvite) {
+    const teams = ConfigController.getInstance().config.teams;
+    if (isInviteRequired(realmCtx?.effective.registration, teams)) {
       throw new ModuleError(errors.INVITATION_REQUIRED);
     }
 

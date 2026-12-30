@@ -903,10 +903,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
     }
     if (!realmCtx) assertGlobalStrategyAvailable('local');
     assertStrategyEnabledForRealm(realmCtx, 'local');
-    if (
-      isInviteRequired(realmCtx?.effective.registration, teams) &&
-      isNil(invitationToken)
-    ) {
+    if (isInviteRequired(realmCtx?.effective.registration, teams) && !invitationToken) {
       throw new ModuleError(
         errors.INVITATION_REQUIRED,
         `User with email ${email} tried registering without providing an invitation token`,

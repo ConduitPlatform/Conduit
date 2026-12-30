@@ -1,6 +1,5 @@
 import { ConduitGrpcSdk, Indexable } from '@conduitplatform/grpc-sdk';
 import { ConfigController, ModuleError } from '@conduitplatform/module-tools';
-import { isNil } from 'lodash-es';
 import { User } from '../../../models/index.js';
 import { errors } from '../../../errors.js';
 import { assertEmailAllowed } from '../../../utils/emailRestrictions.js';
@@ -72,10 +71,7 @@ export async function registerOAuthUser(
     })) as User;
   }
   const teams = ConfigController.getInstance().config.teams;
-  if (
-    isInviteRequired(realmCtx?.effective.registration, teams) &&
-    isNil(invitationToken)
-  ) {
+  if (isInviteRequired(realmCtx?.effective.registration, teams) && !invitationToken) {
     throw new ModuleError(errors.INVITATION_REQUIRED);
   }
   if ((teams.enabled || realmCtx) && invitationToken) {
