@@ -256,11 +256,7 @@ export class LocalHandlers implements IAuthenticationStrategy {
 
     const config = ConfigController.getInstance().config;
     const teams = config.teams;
-    if (
-      teams.enabled &&
-      !teams.allowRegistrationWithoutInvite &&
-      isNil(invitationToken)
-    ) {
+    if (teams.enabled && !teams.allowRegistrationWithoutInvite && !invitationToken) {
       throw new ModuleError(
         errors.INVITATION_REQUIRED,
         `User with email ${email} tried registering without providing an invitation token`,

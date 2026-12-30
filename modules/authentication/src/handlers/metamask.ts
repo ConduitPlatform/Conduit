@@ -29,7 +29,7 @@ export class MetamaskHandlers implements IAuthenticationStrategy {
         path: '/metamask/nonce',
         action: ConduitRouteActions.POST,
         description:
-          'Returns a nonce for the user to sign using their wallet. If no user exists with the provided public address, a new user will be created.',
+          'Returns a nonce for the user to sign using their wallet. If no user exists with the provided public address, a new user will be created, unless registration requires an invitation.',
         bodyParams: { ethPublicAddress: ConduitString.Required },
       },
       new ConduitRouteReturnDefinition('MetamaskNonce', {
@@ -77,6 +77,12 @@ export class MetamaskHandlers implements IAuthenticationStrategy {
 
     if (existingUser) {
       return { nonce: existingUser.metamask!.nonce };
+    }
+
+    // a nonce request registers the wallet, a wallet cannot present an invitation
+    const teams = ConfigController.getInstance().config.teams;
+    if (teams.enabled && !teams.allowRegistrationWithoutInvite) {
+      throw new GrpcError(status.PERMISSION_DENIED, 'Registration requires invitation');
     }
 
     const nonce = uuid();
