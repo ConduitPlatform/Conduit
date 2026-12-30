@@ -136,18 +136,11 @@ export class SchemaAdmin {
     };
   }
 
-  async importSchemas(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
-    const { schemas, extensions } = call.request.params as {
-      schemas: ExportedCmsSchema[];
-      extensions?: ExportedCmsExtension[];
-    };
-    const targetSchemas = [
-      ...schemas.map(s => s.name),
-      ...(extensions?.map(e => e.schemaName) ?? []),
-    ];
-    const models: ConduitDatabaseSchema[] = await this.database
-      .getSchemaModel('_DeclaredSchema')
-      .model.findMany({ name: { $in: targetSchemas } });
+  /** Refuses what cannot be imported before anything is, and tells what will be different. */
+  private checkImport(
+    schemas: ExportedCmsSchema[],
+    models: ConduitDatabaseSchema[],
+  ): string {
     const unchangedLists: string[] = [];
     const unusable: string[] = [];
     for (const { name, fields, modelOptions } of schemas) {
@@ -177,37 +170,64 @@ export class SchemaAdmin {
       const sorted = (list: string[] | null) => list && [...list].sort();
       if (!isEqual(sorted(filterable), sorted(existing))) unchangedLists.push(name);
     }
+    const warnings: string[] = [];
+    if (unchangedLists.length > 0) {
+      const names = unchangedLists.map(name => `'${name}'`).join(', ');
+      warnings.push(
+        `The import has other filterable fields for ${names}. The options of existing schemas are not changed, so set them with PATCH /database/schemas/:id.`,
+      );
+    }
+    if (unusable.length > 0) {
+      warnings.push(
+        `The filterable fields leave out ${unusable.join(', ')}, which do not exist or cannot be used. Extensions of CMS schemas are not exported: add them again, then set the filterable fields with PATCH /database/schemas/:id.`,
+      );
+    }
+    return warnings.join(' ');
+  }
+
+  private async importSchema(schema: ExportedCmsSchema, model?: ConduitDatabaseSchema) {
+    if (model && model.ownerModule !== 'database') {
+      throw new ModuleError({
+        ...errors.SCHEMA_IMPORT_OWNED,
+        message: `Cannot import '${schema.name}'. Schema already owned by a module!`,
+      });
+    }
+    const operation = model ? 'update' : 'create';
+    if (!model) {
+      this.assertSchemaNameAvailable(schema.name, schema.collectionName);
+    }
+    const imported = !!(model ?? schema).modelOptions.conduit?.imported;
+    const modelOptions = SchemaConverter.getModelOptions({
+      cmsSchema: true,
+      existingModelOptions: (model ?? schema).modelOptions,
+      importedSchema: imported,
+    });
+    const fields = withExtensions(schema.fields, model?.extensions);
+    this.dropStaleFilterableFields(schema.name, fields, modelOptions);
+    if (model) await this.assertRelatedSchemasExist({ name: schema.name, fields });
+    await this.schemaController.createSchema(
+      new ConduitSchema(schema.name, schema.fields, modelOptions, schema.collectionName),
+      operation,
+      imported,
+    );
+  }
+
+  async importSchemas(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
+    const { schemas, extensions } = call.request.params as {
+      schemas: ExportedCmsSchema[];
+      extensions?: ExportedCmsExtension[];
+    };
+    const targetSchemas = [
+      ...schemas.map(s => s.name),
+      ...(extensions?.map(e => e.schemaName) ?? []),
+    ];
+    const models: ConduitDatabaseSchema[] = await this.database
+      .getSchemaModel('_DeclaredSchema')
+      .model.findMany({ name: { $in: targetSchemas } });
+    const warning = this.checkImport(schemas, models);
     for (const schema of schemas) {
       const model = models.find(m => m.name === schema.name);
-      if (model && model.ownerModule !== 'database') {
-        throw new ModuleError({
-          ...errors.SCHEMA_IMPORT_OWNED,
-          message: `Cannot import '${schema.name}'. Schema already owned by a module!`,
-        });
-      }
-      const operation = model ? 'update' : 'create';
-      if (!model) {
-        this.assertSchemaNameAvailable(schema.name, schema.collectionName);
-      }
-      const imported = !!(model ?? schema).modelOptions.conduit?.imported;
-      const modelOptions = SchemaConverter.getModelOptions({
-        cmsSchema: true,
-        existingModelOptions: (model ?? schema).modelOptions,
-        importedSchema: imported,
-      });
-      const fields = withExtensions(schema.fields, model?.extensions);
-      this.dropStaleFilterableFields(schema.name, fields, modelOptions);
-      if (model) await this.assertRelatedSchemasExist({ name: schema.name, fields });
-      await this.schemaController.createSchema(
-        new ConduitSchema(
-          schema.name,
-          schema.fields,
-          modelOptions,
-          schema.collectionName,
-        ),
-        operation,
-        imported,
-      );
+      await this.importSchema(schema, model);
     }
     for (const ext of extensions ?? []) {
       const model = models.find(m => m.name === ext.schemaName);
@@ -223,20 +243,7 @@ export class SchemaAdmin {
         ext.extension.fields,
       );
     }
-    const warnings: string[] = [];
-    if (unchangedLists.length > 0) {
-      const names = unchangedLists.map(name => `'${name}'`).join(', ');
-      warnings.push(
-        `The import has other filterable fields for ${names}. The options of existing schemas are not changed, so set them with PATCH /database/schemas/:id.`,
-      );
-    }
-    if (unusable.length > 0) {
-      warnings.push(
-        `The filterable fields leave out ${unusable.join(', ')}, which do not exist or cannot be used. Extensions of CMS schemas are not exported: add them again, then set the filterable fields with PATCH /database/schemas/:id.`,
-      );
-    }
-    if (warnings.length > 0) {
-      const warning = warnings.join(' ');
+    if (warning) {
       ConduitGrpcSdk.Logger.warn(warning);
       return `Schemas imported successfully. Warning: ${warning}`;
     }

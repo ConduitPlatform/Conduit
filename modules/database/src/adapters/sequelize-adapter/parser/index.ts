@@ -301,6 +301,37 @@ function matchEmptyArray(
   return { [key]: { [Op.eq]: literal(empty) } };
 }
 
+/** Takes the operators off a field that is a list, and gives the conditions they mean. */
+function takeListConditions(
+  schema: Indexable,
+  key: string,
+  operators: Indexable,
+  dialect: string,
+  relations?: { [key: string]: SequelizeSchema | SequelizeSchema[] },
+) {
+  const conditions: Indexable[] = [];
+  const related = relations?.[key];
+  if (!isArray(related) && !scalarListDefinition(schema, key)) return conditions;
+  // like $in, comparing a list with a scalar looks for it in the list
+  for (const [operator, negated] of [
+    ['$in', false],
+    ['$nin', true],
+    ['$eq', false],
+    ['$ne', true],
+  ] as const) {
+    const value = operators[operator];
+    const takesList = operator === '$in' || operator === '$nin';
+    if (takesList ? !isArray(value) : !isScalar(value)) continue;
+    const items = takesList ? value : [value];
+    const match = isArray(related)
+      ? matchRelatedIds(schema, key, related[0], items, dialect)
+      : matchListItems(schema, key, items, dialect);
+    conditions.push(negated ? { [Op.not]: match } : match);
+    delete operators[operator];
+  }
+  return conditions;
+}
+
 /**
  * Splits off the operators of a field that need a condition of their own: negations, and
  * lists, since Sequelize ignores the siblings of an array column's `$in`.
@@ -329,26 +360,7 @@ function parseFieldOperators(
     conditions.push(negated ? { [Op.not]: match } : match);
     delete rest[operator];
   }
-  const related = relations.relations?.[key];
-  if (isArray(related) || scalarListDefinition(schema, key)) {
-    // like $in, comparing a list with a scalar looks for it in the list
-    for (const [operator, negated] of [
-      ['$in', false],
-      ['$nin', true],
-      ['$eq', false],
-      ['$ne', true],
-    ] as const) {
-      const value = rest[operator];
-      const takesList = operator === '$in' || operator === '$nin';
-      if (takesList ? !isArray(value) : !isScalar(value)) continue;
-      const items = takesList ? value : [value];
-      const match = isArray(related)
-        ? matchRelatedIds(schema, key, related[0], items, dialect)
-        : matchListItems(schema, key, items, dialect);
-      conditions.push(negated ? { [Op.not]: match } : match);
-      delete rest[operator];
-    }
-  }
+  conditions.push(...takeListConditions(schema, key, rest, dialect, relations.relations));
   if ('$nin' in rest) {
     conditions.push({ [Op.not]: parse({ $in: rest.$nin }) });
     delete rest.$nin;

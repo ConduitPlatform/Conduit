@@ -62,7 +62,7 @@ interface Input {
 }
 
 describe('requests over REST and GraphQL', () => {
-  const warn = mock.fn((_: string) => {});
+  const warn = mock.fn<(message: string) => void>();
   let graphql: GraphQLController;
   let rest: RestController;
   let server: Server;

@@ -517,6 +517,31 @@ export function indexedAccess(objectIndexes: any[], actorIndexes: any[]) {
   return holders;
 }
 
+const everyone = (found?: Set<string>) => !!found?.has('*');
+
+/** Rows that give nobody access yet, but would once their entity gets the relation. */
+function dormantRows(
+  objectIndexes: any[],
+  relations: Relation[],
+  definitions: Definitions,
+) {
+  const dormant: string[] = [];
+  const nobody = 'Nobody:1';
+  for (const entity of new Set(objectIndexes.map(row => row.entity as string))) {
+    const [object, relation] = partsOf(entity);
+    if (!relation) continue;
+    const related = [...relations, { subject: nobody, relation, object }];
+    const access = expectedAccess(related, definitions);
+    for (const { subject } of objectIndexes.filter(row => row.entity === entity)) {
+      const allowed = access.get(subject);
+      if (!allowed?.has(nobody) && !everyone(allowed)) {
+        dormant.push(`${entity} ${subject}`);
+      }
+    }
+  }
+  return dormant;
+}
+
 export async function compareAccess(
   index: AuthorizationIndex,
   relations: Relation[],
@@ -528,7 +553,6 @@ export async function compareAccess(
   const missing: string[] = [];
   const extra: string[] = [];
   let total = 0;
-  const everyone = (found?: Set<string>) => !!found?.has('*');
   // the index knows a resource only once something is related to it
   const known = new Set(relations.map(r => r.object));
   for (const [target, holders] of expected) {
@@ -549,18 +573,7 @@ export async function compareAccess(
       if (!everyone(allowed) && !allowed?.has(holder)) extra.push(`${holder} ${target}`);
     }
   }
-  // rows that give nobody access yet, but would once their entity gets the relation
-  const nobody = 'Nobody:1';
-  for (const entity of new Set(objectIndexes.map(row => row.entity as string))) {
-    const [object, relation] = partsOf(entity);
-    if (!relation) continue;
-    const related = [...relations, { subject: nobody, relation, object }];
-    const access = expectedAccess(related, definitions);
-    for (const { subject } of objectIndexes.filter(row => row.entity === entity)) {
-      const allowed = access.get(subject);
-      if (!allowed?.has(nobody) && !everyone(allowed)) extra.push(`${entity} ${subject}`);
-    }
-  }
+  extra.push(...dormantRows(objectIndexes, relations, definitions));
   const existing = new Set(relations.map(tupleOf));
   const unbacked = objectIndexes.filter(row =>
     (row.inheritanceTree ?? []).some((tuple: string) => !existing.has(tuple)),

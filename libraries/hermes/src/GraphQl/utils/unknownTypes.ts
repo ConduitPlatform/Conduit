@@ -17,15 +17,7 @@ function namedType(type: TypeNode): string {
   return type.kind === Kind.NAMED_TYPE ? type.name.value : namedType(type.type);
 }
 
-/**
- * Leaves out what needs a type that does not exist, since one such type would fail the
- * schema of all routes: relations to it, and operations that take or return it.
- */
-export function withoutUnknownTypes(
-  typeDefs: string,
-  resolvers: Indexable,
-): { typeDefs: string | DocumentNode; resolvers: Indexable; removed: string[] } {
-  const document = parse(typeDefs, { noLocation: true });
+function definitionsByKind(document: DocumentNode) {
   const scalars = new Set(BUILT_IN_SCALARS);
   const objects = new Map<string, ObjectTypeDefinitionNode>();
   const inputs = new Map<string, InputObjectTypeDefinitionNode>();
@@ -38,6 +30,39 @@ export function withoutUnknownTypes(
       inputs.set(definition.name.value, definition);
     }
   }
+  return { scalars, objects, inputs };
+}
+
+function resolversInUse(
+  resolvers: Indexable,
+  scalars: Set<string>,
+  objects: Map<string, ObjectTypeDefinitionNode>,
+): Indexable {
+  const used: Indexable = {};
+  for (const [name, resolver] of Object.entries(resolvers)) {
+    if (scalars.has(name)) {
+      used[name] = resolver;
+      continue;
+    }
+    const fields = objects.get(name)?.fields?.map(field => field.name.value);
+    if (!fields) continue;
+    used[name] = Object.fromEntries(
+      Object.entries(resolver).filter(([field]) => fields.includes(field)),
+    );
+  }
+  return used;
+}
+
+/**
+ * Leaves out what needs a type that does not exist, since one such type would fail the
+ * schema of all routes: relations to it, and operations that take or return it.
+ */
+export function withoutUnknownTypes(
+  typeDefs: string,
+  resolvers: Indexable,
+): { typeDefs: string | DocumentNode; resolvers: Indexable; removed: string[] } {
+  const document = parse(typeDefs, { noLocation: true });
+  const { scalars, objects, inputs } = definitionsByKind(document);
   const defined = new Set([...scalars, ...objects.keys(), ...inputs.keys()]);
   const removed: string[] = [];
   // the unknown type that a removed type needed
@@ -106,17 +131,9 @@ export function withoutUnknownTypes(
     }
     return [definition];
   });
-  const usedResolvers: Indexable = {};
-  for (const [name, resolver] of Object.entries(resolvers)) {
-    if (scalars.has(name)) {
-      usedResolvers[name] = resolver;
-      continue;
-    }
-    const fields = objects.get(name)?.fields?.map(field => field.name.value);
-    if (!fields) continue;
-    usedResolvers[name] = Object.fromEntries(
-      Object.entries(resolver).filter(([field]) => fields.includes(field)),
-    );
-  }
-  return { typeDefs: { ...document, definitions }, resolvers: usedResolvers, removed };
+  return {
+    typeDefs: { ...document, definitions },
+    resolvers: resolversInUse(resolvers, scalars, objects),
+    removed,
+  };
 }

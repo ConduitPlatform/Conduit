@@ -229,6 +229,14 @@ export class RouteToToolConverter {
     return extracted;
   }
 
+  private dropEmptyCookieOptions(cookies: Cookie[] | undefined) {
+    if (!cookies?.length) return;
+    for (const { options } of cookies) {
+      if (options.path === '') delete options.path;
+      if (!options.domain) delete options.domain;
+    }
+  }
+
   /**
    * Create SDK-compatible tool handler
    */
@@ -256,26 +264,11 @@ export class RouteToToolConverter {
         // Execute the actual route
         const r = await routeInfo.executeRequest(context);
 
-        if (r.setCookies && r.setCookies.length) {
-          r.setCookies.forEach((cookie: Cookie) => {
-            if (cookie.options.path === '') delete cookie.options.path;
-            if (!cookie.options.domain || cookie.options.domain === '') {
-              delete cookie.options.domain;
-            }
-            //todo here a cookie would be set
-            //what should we do for MCP?
-          });
-        }
-        if (r.removeCookies && r.removeCookies.length) {
-          r.removeCookies.forEach((cookie: Cookie) => {
-            if (cookie.options.path === '') delete cookie.options.path;
-            if (!cookie.options.domain || cookie.options.domain === '') {
-              delete cookie.options.domain;
-            }
-            //todo here a cookie would be removed
-            //what should we do for MCP
-          });
-        }
+        // todo here cookies would be set and removed
+        // what should we do for MCP?
+        this.dropEmptyCookieOptions(r.setCookies);
+        this.dropEmptyCookieOptions(r.removeCookies);
+
         let result;
         if (r.redirect) {
           //todo route requests redirect

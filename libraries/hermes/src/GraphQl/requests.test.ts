@@ -63,7 +63,7 @@ const until = async (check: () => Promise<boolean>) => {
 };
 
 describe('GraphQL and OpenAPI of a running router', () => {
-  const warn = mock.fn((_: string) => {});
+  const warn = mock.fn<(message: string) => void>();
   const calls: any[] = [];
   let graphql: GraphQLController;
   let rest: RestController;

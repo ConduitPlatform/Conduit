@@ -29,9 +29,11 @@ describe('looking for the relation to create or delete', () => {
     settleRemoval: jest.fn(async () => {}),
   };
   const jobs = { run: jest.fn(async () => {}), cancel: jest.fn(async () => {}) };
-  const addFallbackJobs = jest.fn(async (_: unknown[]) => jobs);
+  const addFallbackJobs = jest.fn<(rows: unknown[]) => Promise<typeof jobs>>(
+    async () => jobs,
+  );
   const setKey = jest.fn(async (): Promise<void> => {});
-  const addRelationIndexJob = jest.fn(async (_: unknown[]) => {});
+  const addRelationIndexJob = jest.fn<(jobs: unknown[]) => Promise<void>>(async () => {});
   let relations: RelationsController;
 
   const store = (stored: boolean) => {

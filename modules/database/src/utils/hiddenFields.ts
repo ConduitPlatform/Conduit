@@ -90,15 +90,21 @@ export function keepHiddenValues(
       continue;
     }
     if (!hidesInside(definition)) continue;
-    const nested = describe(definition).fields!;
-    if (Array.isArray(value)) {
-      if (Array.isArray(sent[name])) kept[name] = keepInItems(sent[name], value, nested);
-    } else if (isPlainObject(value) && (missing || isPlainObject(sent[name]))) {
-      const group = keepHiddenValues(sent[name] ?? {}, value, nested);
-      if (!missing || Object.keys(group).length > 0) kept[name] = group;
-    }
+    const inside = keepInside(sent[name], value, describe(definition).fields!);
+    if (inside !== undefined && inside !== sent[name]) kept[name] = inside;
   }
   return kept;
+}
+
+/** The same for the value of a group or list: what was sent, if nothing can be added. */
+function keepInside(sent: unknown, stored: unknown, fields: Fields): unknown {
+  if (Array.isArray(stored)) {
+    return Array.isArray(sent) ? keepInItems(sent, stored, fields) : sent;
+  }
+  const missing = sent === undefined;
+  if (!isPlainObject(stored) || !(missing || isPlainObject(sent))) return sent;
+  const group = keepHiddenValues((sent ?? {}) as Indexable, stored as Indexable, fields);
+  return missing && Object.keys(group).length === 0 ? undefined : group;
 }
 
 /** The items have no order to rely on: they are the same with the same id or content. */

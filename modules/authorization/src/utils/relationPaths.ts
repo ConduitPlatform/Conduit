@@ -272,6 +272,41 @@ function add(counts: Map<string, number>, key: string) {
   return total;
 }
 
+/**
+ * Keeps the origins that a subject can hold directly, and groups those that inherit by the
+ * type of their resource: one read is enough for all resources of a type.
+ */
+function keepAndGroup(
+  level: Held[],
+  origins: Map<string, Origin[]>,
+  definitions: Definitions,
+) {
+  const byType = new Map<string, { below: Held[]; relations: Set<string> }>();
+  for (const origin of level) {
+    const type = typeOf(origin.resource);
+    const roles = definitions.roles(type, origin.action);
+    if (roles.some(role => !role.includes('->'))) {
+      const found = origins.get(origin.held);
+      if (found) found.push(origin);
+      else origins.set(origin.held, [origin]);
+    }
+    const inherited = roles.filter(role => role.includes('->'));
+    if (!inherited.length) continue;
+    const read = byType.get(type) ?? { below: [], relations: new Set() };
+    byType.set(type, read);
+    read.below.push(origin);
+    for (const role of inherited) read.relations.add(role.split('->')[0]);
+  }
+  return byType;
+}
+
+/** The relations of any number of resources, with a limited number of them in each read. */
+async function* pagesInParts(resources: string[], filter: Record<string, unknown>) {
+  for (let i = 0; i < resources.length; i += PAGE_SIZE) {
+    yield* relationPages('resource', resources.slice(i, i + PAGE_SIZE), filter);
+  }
+}
+
 /** Walks up: every way in which a subject comes to hold each of the actions, by its name. */
 async function findOrigins(
   starts: Pick<Held, 'resource' | 'action' | 'held'>[],
@@ -287,23 +322,7 @@ async function findOrigins(
     visited: [`${start.resource}#${start.action}`],
   }));
   while (level.length) {
-    // one read for all resources of a type
-    const byType = new Map<string, { below: Held[]; relations: Set<string> }>();
-    for (const origin of level) {
-      const type = typeOf(origin.resource);
-      const roles = definitions.roles(type, origin.action);
-      if (roles.some(role => !role.includes('->'))) {
-        const found = origins.get(origin.held);
-        if (found) found.push(origin);
-        else origins.set(origin.held, [origin]);
-      }
-      const inherited = roles.filter(role => role.includes('->'));
-      if (!inherited.length) continue;
-      const read = byType.get(type) ?? { below: [], relations: new Set() };
-      byType.set(type, read);
-      read.below.push(origin);
-      for (const role of inherited) read.relations.add(role.split('->')[0]);
-    }
+    const byType = keepAndGroup(level, origins, definitions);
     level = [];
     for (const [type, { below, relations: names }] of byType) {
       const relations = [...names];
@@ -318,41 +337,38 @@ async function findOrigins(
         relations,
       );
       const byResource = groupByResource(below);
-      const resources = [...byResource.keys()];
-      for (let i = 0; i < resources.length; i += PAGE_SIZE) {
-        const pages = relationPages('resource', resources.slice(i, i + PAGE_SIZE), {
-          relation: { $in: relations },
-          ...(without.length ? { subjectType: { $nin: without } } : {}),
-        });
-        for await (const page of pages) {
-          await definitions.load(page.map(({ subject }) => typeOf(subject)));
-          for (const { subject, relation, resource: object } of page) {
-            const tuple = computeRelationTuple(subject, relation, object);
-            // Two permissions can give each other. The actions along a path are not part of
-            // a row, so of the ways that differ in them alone one is enough.
-            const found = new Set<string>();
-            // a database may find ids that differ in case: not asked for
-            for (const origin of byResource.get(object) ?? []) {
-              for (const action of definitions.passedOn(type, origin.action, relation)) {
-                const step = `${subject}#${action}`;
-                if (!definitions.roles(typeOf(subject), action).length) continue;
-                // going round in a circle gives nothing that the shorter way does not
-                if (origin.visited.includes(step)) continue;
-                const way = JSON.stringify([origin.held, action, origin.path]);
-                if (found.has(way)) continue;
-                found.add(way);
-                mostPaths = Math.max(mostPaths, add(paths, `${origin.held} ${step}`));
-                if (mostPaths > MAX_PATHS || ++total > MAX_ORIGINS) {
-                  throw new TooManyPathsError(starts[0].resource);
-                }
-                level.push({
-                  resource: subject,
-                  action,
-                  held: origin.held,
-                  path: [tuple, ...origin.path],
-                  visited: [step, ...origin.visited],
-                });
+      const pages = pagesInParts([...byResource.keys()], {
+        relation: { $in: relations },
+        ...(without.length ? { subjectType: { $nin: without } } : {}),
+      });
+      for await (const page of pages) {
+        await definitions.load(page.map(({ subject }) => typeOf(subject)));
+        for (const { subject, relation, resource: object } of page) {
+          const tuple = computeRelationTuple(subject, relation, object);
+          // Two permissions can give each other. The actions along a path are not part of
+          // a row, so of the ways that differ in them alone one is enough.
+          const found = new Set<string>();
+          // a database may find ids that differ in case: not asked for
+          for (const origin of byResource.get(object) ?? []) {
+            for (const action of definitions.passedOn(type, origin.action, relation)) {
+              const step = `${subject}#${action}`;
+              if (!definitions.roles(typeOf(subject), action).length) continue;
+              // going round in a circle gives nothing that the shorter way does not
+              if (origin.visited.includes(step)) continue;
+              const way = JSON.stringify([origin.held, action, origin.path]);
+              if (found.has(way)) continue;
+              found.add(way);
+              mostPaths = Math.max(mostPaths, add(paths, `${origin.held} ${step}`));
+              if (mostPaths > MAX_PATHS || ++total > MAX_ORIGINS) {
+                throw new TooManyPathsError(starts[0].resource);
               }
+              level.push({
+                resource: subject,
+                action,
+                held: origin.held,
+                path: [tuple, ...origin.path],
+                visited: [step, ...origin.visited],
+              });
             }
           }
         }

@@ -543,36 +543,26 @@ export class MongooseSchema extends SchemaAdapter<Model<any>> {
     return result !== null;
   }
 
+  /** The longest beginning of a dotted path that the schema has. */
+  private closestPath(path: string): { processing: string; validPath: any } {
+    const schema = this.model.schema as any;
+    for (let processing = path; processing;) {
+      const validPath = schema.paths[processing] || schema.subpaths[processing];
+      if (validPath) return { processing, validPath };
+      processing = processing.split('.').slice(0, -1).join('.');
+    }
+    throw new ModuleError({
+      ...errors.POPULATE_INVALID,
+      message: "Failed populating '" + path + "'",
+    });
+  }
+
   public calculatePopulates(population: string[]) {
     const populates: (string | PopulateOptions)[] = [];
     population.forEach((r: string | string[], index: number) => {
       const final = r.toString().trim();
       if (final.indexOf('.') !== -1) {
-        let controlBool = true;
-        let processing = cloneDeep(final);
-        let validPath;
-        while (controlBool) {
-          if (this.model.schema.paths[processing]) {
-            validPath = this.model.schema.paths[processing];
-            controlBool = false;
-          } else if ((this.model.schema as any).subpaths[processing]) {
-            validPath = (this.model.schema as any).subpaths[processing];
-            controlBool = false;
-          } else if (
-            processing === undefined ||
-            processing.length === 0 ||
-            processing === ''
-          ) {
-            throw new ModuleError({
-              ...errors.POPULATE_INVALID,
-              message: "Failed populating '" + final + "'",
-            });
-          } else {
-            const split = processing.split('.');
-            split.splice(split.length - 1, 1);
-            processing = split.join('.');
-          }
-        }
+        const { processing, validPath } = this.closestPath(final);
         if (processing === final) {
           populates.push(processing);
         } else if (

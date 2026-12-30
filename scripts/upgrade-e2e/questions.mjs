@@ -56,75 +56,44 @@ export async function askPermissions(admin, { users, teams, docs, files }) {
   return answers;
 }
 
-/** Logs in 13 times, and 0.17 accepts 30 logins in 15 minutes from one address. */
-export async function ask(admin, state) {
-  const { users, teams, docs, files } = state;
-  const api = clientApi(state.app);
-  const answers = await askPermissions(admin, state);
-
-  // Logins, and what everyone gets from the client API
-  for (const [name, user] of Object.entries({ ...users, nobody: undefined })) {
-    let token;
-    if (user) {
-      const login = await logIn(api, user);
-      token = login.body.accessToken;
-      const wrong = await logIn(api, { ...user, password: 'wrong' });
-      answers[`${name} logs in`] = [
-        login.status,
-        Object.keys(login.body).filter(isToken),
-      ];
-      answers[`${name} logs in with a wrong password`] = wrong.status;
-    }
-    const get = path => api('GET', path, { token });
-    const me = await get('/authentication/user');
-    answers[`${name} is`] = [me.body.email, me.body.nickname, me.body.isVerified];
-    // One by one before the list: 0.16 on MongoDB cannot create the view of a user twice at once
-    for (const [title, id] of Object.entries(docs)) {
-      const res = await get(`/database/Doc/${id}?populate=author&populate=reviewers`);
-      answers[`${name} opens document ${title}`] =
-        res.status === 200 ? res.body : 'refused';
-    }
-    const list = await get('/database/Doc?skip=0&limit=50&sort=title');
-    answers[`${name} lists documents`] =
-      list.body.documents?.map(d => d.title) ?? list.status;
-    for (const [title, id] of Object.entries(files)) {
-      const res = await get(`/storage/file/data/${id}`);
-      answers[`${name} downloads file ${title}`] =
-        res.status === 200 ? Buffer.from(res.body.data, 'base64').toString() : 'refused';
-    }
-    const own = await get('/authentication/teams?skip=0&limit=50');
-    answers[`${name} is in teams`] =
-      own.body.teams?.map(t => t.name).sort() ?? own.status;
-    for (const [team, id] of Object.entries(teams)) {
-      const res = await get(`/authentication/teams/${id}/members?skip=0&limit=50`);
-      answers[`${name} sees members of ${team}`] =
-        res.body.members?.map(m => `${m.email} ${m.role}`).sort() ?? 'refused';
-    }
-    answers[`${name} lists notes`] = (await get('/database/Note?skip=0&limit=5')).status;
-    const inbox = await get('/pushNotifications/notifications?skip=0&limit=5');
-    answers[`${name} reads the push notifications`] = [inbox.status, inbox.body.count];
-    if (state.withChat) {
-      const chat = await get(`/chat/messages?skip=0&limit=50&roomId=${state.room}`);
-      answers[`${name} reads the chat`] =
-        chat.body.messages?.map(m => m.message) ?? 'refused';
-    }
+/** What a user, or nobody, gets from the client API. */
+async function askAsUser(get, name, state, answers) {
+  const { teams, docs, files } = state;
+  const me = await get('/authentication/user');
+  answers[`${name} is`] = [me.body.email, me.body.nickname, me.body.isVerified];
+  // One by one before the list: 0.16 on MongoDB cannot create the view of a user twice at once
+  for (const [title, id] of Object.entries(docs)) {
+    const res = await get(`/database/Doc/${id}?populate=author&populate=reviewers`);
+    answers[`${name} opens document ${title}`] =
+      res.status === 200 ? res.body : 'refused';
   }
-  answers['custom endpoint'] = (
-    await ok(api('GET', '/database/function/authorsByName?name=Ann'))
-  ).map(a => a.name);
-
-  // Security clients
-  for (const [name, client] of Object.entries({
-    'the app': state.app,
-    'the app with a wrong secret': { ...state.app, clientSecret: 'x' },
-    'no client': undefined,
-  })) {
-    answers[`login through ${name}`] = (
-      await logIn(clientApi(client), users.owner)
-    ).status;
+  const list = await get('/database/Doc?skip=0&limit=50&sort=title');
+  answers[`${name} lists documents`] =
+    list.body.documents?.map(d => d.title) ?? list.status;
+  for (const [title, id] of Object.entries(files)) {
+    const res = await get(`/storage/file/data/${id}`);
+    answers[`${name} downloads file ${title}`] =
+      res.status === 200 ? Buffer.from(res.body.data, 'base64').toString() : 'refused';
   }
+  const own = await get('/authentication/teams?skip=0&limit=50');
+  answers[`${name} is in teams`] = own.body.teams?.map(t => t.name).sort() ?? own.status;
+  for (const [team, id] of Object.entries(teams)) {
+    const res = await get(`/authentication/teams/${id}/members?skip=0&limit=50`);
+    answers[`${name} sees members of ${team}`] =
+      res.body.members?.map(m => `${m.email} ${m.role}`).sort() ?? 'refused';
+  }
+  answers[`${name} lists notes`] = (await get('/database/Note?skip=0&limit=5')).status;
+  const inbox = await get('/pushNotifications/notifications?skip=0&limit=5');
+  answers[`${name} reads the push notifications`] = [inbox.status, inbox.body.count];
+  if (state.withChat) {
+    const chat = await get(`/chat/messages?skip=0&limit=50&roomId=${state.room}`);
+    answers[`${name} reads the chat`] =
+      chat.body.messages?.map(m => m.message) ?? 'refused';
+  }
+}
 
-  // What administrators see
+/** What administrators see. */
+async function askAsAdmin(admin, state, answers) {
   const schemas = (await ok(admin('GET', '/database/schemas?skip=0&limit=100'))).schemas;
   for (const name of ['Author', 'Note', 'Doc', 'User']) {
     const schema = schemas.find(s => s.name === name);
@@ -175,5 +144,45 @@ export async function ask(admin, state) {
   answers['admins'] = admins.admins.map(a => a.username).sort();
   const ops = await adminLogin(process.env.MASTER_KEY, 'ops', state.admin.password);
   answers['the second admin logs in'] = ops.status;
+}
+
+/** Logs in 13 times, and 0.17 accepts 30 logins in 15 minutes from one address. */
+export async function ask(admin, state) {
+  const { users } = state;
+  const api = clientApi(state.app);
+  const answers = await askPermissions(admin, state);
+
+  // Logins, and what everyone gets from the client API
+  for (const [name, user] of Object.entries({ ...users, nobody: undefined })) {
+    let token;
+    if (user) {
+      const login = await logIn(api, user);
+      token = login.body.accessToken;
+      const wrong = await logIn(api, { ...user, password: 'wrong' });
+      answers[`${name} logs in`] = [
+        login.status,
+        Object.keys(login.body).filter(isToken),
+      ];
+      answers[`${name} logs in with a wrong password`] = wrong.status;
+    }
+    const get = path => api('GET', path, { token });
+    await askAsUser(get, name, state, answers);
+  }
+  answers['custom endpoint'] = (
+    await ok(api('GET', '/database/function/authorsByName?name=Ann'))
+  ).map(a => a.name);
+
+  // Security clients
+  for (const [name, client] of Object.entries({
+    'the app': state.app,
+    'the app with a wrong secret': { ...state.app, clientSecret: 'x' },
+    'no client': undefined,
+  })) {
+    answers[`login through ${name}`] = (
+      await logIn(clientApi(client), users.owner)
+    ).status;
+  }
+
+  await askAsAdmin(admin, state, answers);
   return answers;
 }

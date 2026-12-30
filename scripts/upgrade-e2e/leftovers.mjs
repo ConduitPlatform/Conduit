@@ -8,7 +8,12 @@ const admin = await until('the database module', () =>
   adminApi(process.env.MASTER_KEY, 'admin', 'admin'),
 );
 assert.ok(leftovers.length > 0);
-for (const [name, { _id, createdAt, updatedAt, __v, ...inputDocument }] of leftovers) {
+// what the database gives to a new row by itself
+const generated = ['_id', 'createdAt', 'updatedAt', '__v'];
+for (const [name, row] of leftovers) {
+  const inputDocument = Object.fromEntries(
+    Object.entries(row).filter(([field]) => !generated.includes(field)),
+  );
   await until('the routes of the database module', () =>
     ok(admin('POST', `/database/schemas/${name}/docs`, { inputDocument })),
   );

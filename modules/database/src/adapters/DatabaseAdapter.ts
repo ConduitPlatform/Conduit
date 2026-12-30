@@ -906,6 +906,20 @@ export abstract class DatabaseAdapter<T extends Schema> {
     return persisted;
   }
 
+  /** Refuses to replace the row of another owner, and keeps what only the row knows. */
+  private prepareToReplace(row: Indexable, schema: ConduitSchema) {
+    // a peer may have stored the row since the ownership check ran
+    if (!mayStoreOverDeclaredSchema(row, schema.ownerModule)) {
+      // lets the caller restore the winner's model
+      throw Object.assign(new ModuleError(errors.SCHEMA_NOT_OWNED), { declaredRow: row });
+    }
+    schema.modelOptions.indexes = keepDeclaredIndexExtras(
+      schema.modelOptions.indexes ?? [],
+      row.modelOptions?.indexes,
+      indexNameCollection(schema),
+    );
+  }
+
   /**
    * Stores the declared schema. A peer can create the row between our read and our create
    * (unique violation on `name`) or delete it between our read and our update; in both
@@ -933,18 +947,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
         collectionName: schema.collectionName,
       };
       if (model) {
-        // a peer may have stored the row since the ownership check ran
-        if (!mayStoreOverDeclaredSchema(model, schema.ownerModule)) {
-          // lets the caller restore the winner's model
-          throw Object.assign(new ModuleError(errors.SCHEMA_NOT_OWNED), {
-            declaredRow: model,
-          });
-        }
-        schema.modelOptions.indexes = keepDeclaredIndexExtras(
-          schema.modelOptions.indexes ?? [],
-          model.modelOptions?.indexes,
-          indexNameCollection(schema),
-        );
+        this.prepareToReplace(model, schema);
         let updated: unknown;
         try {
           updated = await declared.findByIdAndUpdate(model._id, fields);
