@@ -27,6 +27,7 @@ import {
   ConduitDatabaseSchema,
   introspectedSchemaCmsOptionsDefaults,
 } from '../../interfaces/index.js';
+import { configureMariadb } from './utils/mariadb.js';
 import { sqlSchemaConverter } from './sql-adapter/SqlSchemaConverter.js';
 import { pgSchemaConverter } from './postgres-adapter/PgSchemaConverter.js';
 import { isEqual, isNil } from 'lodash-es';
@@ -36,6 +37,7 @@ const sqlSchemaName = process.env.SQL_SCHEMA ?? 'public';
 export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> {
   connectionUri: string;
   sequelize!: Sequelize;
+  private lastChange: Promise<unknown> = Promise.resolve();
   readonly SUPPORTED_DIALECTS = ['postgres', 'mysql', 'sqlite', 'mariadb'];
 
   constructor(connectionUri: string) {
@@ -78,11 +80,11 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       query,
     );
     const dialect = this.sequelize.getDialect();
-    const queryViewName = dialect === 'postgres' ? `"${viewName}"` : viewName;
+    const queryViewName = this.quoteView(viewName);
     const viewQuery =
       dialect !== 'sqlite'
         ? `CREATE OR REPLACE VIEW ${queryViewName} AS ${query.sqlQuery}`
-        : `CREATE VIEW IF NOT EXISTS" ${queryViewName} AS ${query.sqlQuery}`;
+        : `CREATE VIEW IF NOT EXISTS ${queryViewName} AS ${query.sqlQuery}`;
     await this.sequelize.query(viewQuery).catch(err => {
       if (
         err.name !== 'SequelizeUniqueConstraintError' &&
@@ -109,6 +111,14 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     }
   }
 
+  /** Unquoted, MySQL and MariaDB can read a generated name such as 1e5... as a number. */
+  private quoteView(viewName: string) {
+    return (this.sequelize.getQueryInterface() as Indexable).quoteIdentifier(
+      viewName,
+      true,
+    );
+  }
+
   async guaranteeView(viewName: string) {
     const view = await this.models['Views'].findOne({
       name: viewName,
@@ -122,7 +132,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
 
   async deleteView(viewName: string): Promise<void> {
     if (this.views[viewName]) {
-      await this.sequelize.query(`DROP VIEW IF EXISTS "${viewName}"`);
+      await this.sequelize.query(`DROP VIEW IF EXISTS ${this.quoteView(viewName)}`);
     }
     await this.models['Views'].deleteOne({ name: viewName });
     delete this.views[viewName];
@@ -230,6 +240,7 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
     schema: ConduitDatabaseSchema,
     saveToDb: boolean = true,
     isInstanceSync: boolean = false,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<SequelizeSchema> {
     for (const [key, value] of Object.entries(this.views)) {
       if (value.originalSchema.name === schema.name) {
@@ -265,20 +276,25 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
       objectPaths,
     );
 
+    await beforeStore?.();
     const noSync =
       this.models[schema.name].originalSchema.modelOptions.conduit!.noSync ||
       isInstanceSync;
     // do not sync extracted schemas
-    if (isNil(noSync) || !noSync) {
-      await this.models[schema.name].sync();
-    } else {
-      this.models[schema.name].synced = true;
-    }
-    // do not store extracted schemas to db
-    if (saveToDb && !isInstanceSync) {
-      await this.compareAndStoreMigratedSchema(schema);
-      await this.saveSchemaToDatabase(schema);
-    }
+    const model = this.models[schema.name];
+    await this.oneByOne(async () => {
+      if (isNil(noSync) || !noSync) {
+        await this.dropRepeatedIndexes(model);
+        await model.sync();
+      } else {
+        model.synced = true;
+      }
+      // do not store extracted schemas to db
+      if (saveToDb && !isInstanceSync) {
+        await this.compareAndStoreMigratedSchema(schema);
+        await this.saveSchemaToDatabase(schema);
+      }
+    });
     return this.models[schema.name];
   }
 
@@ -428,11 +444,53 @@ export abstract class SequelizeAdapter extends DatabaseAdapter<SequelizeSchema> 
   }
 
   async syncSchema(name: string) {
-    await this.models[name].model.sync({ alter: true });
+    await this.oneByOne(async () => {
+      await this.dropRepeatedIndexes(this.models[name]);
+      await this.models[name].model.sync({ alter: true });
+    });
+  }
+
+  /**
+   * On MySQL and MariaDB each sync adds another index (`name_2`, `name_3`, ...) for every
+   * unique column. A table can have 64, after which the module could not start anymore.
+   */
+  private async dropRepeatedIndexes({ model }: SequelizeSchema) {
+    if (!['mysql', 'mariadb'].includes(this.sequelize.getDialect())) return;
+    const queryInterface = this.sequelize.getQueryInterface();
+    const table = model.getTableName() as string;
+    if (!(await queryInterface.tableExists(table))) return;
+    const indexes = (await queryInterface.showIndex(table)) as {
+      name: string;
+      unique: boolean;
+      fields: { attribute: string }[];
+    }[];
+    const single = indexes.filter(index => index.unique && index.fields.length === 1);
+    for (const { name, fields } of single) {
+      const column = fields[0].attribute;
+      const isKept = single.some(
+        index => index.name === column && index.fields[0].attribute === column,
+      );
+      if (!isKept || !name.startsWith(`${column}_`)) continue;
+      if (!/^\d+$/.test(name.slice(column.length + 1))) continue;
+      await queryInterface.removeIndex(table, name);
+    }
+  }
+
+  /**
+   * Schemas are registered all at once. Except on PostgreSQL, changing their tables and
+   * storing them at the same time ends in deadlocks, which stopped the module at its start.
+   */
+  private oneByOne<R>(change: () => Promise<R>): Promise<R> {
+    if (this.sequelize.getDialect() === 'postgres') return change();
+    const result = this.lastChange.then(change);
+    this.lastChange = result.catch(() => {});
+    return result;
   }
 
   protected connect() {
-    this.sequelize = new Sequelize(this.connectionUri, { logging: false });
+    this.sequelize = configureMariadb(
+      new Sequelize(this.connectionUri, { logging: false }),
+    );
   }
 
   protected async ensureConnected() {

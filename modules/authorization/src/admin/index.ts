@@ -49,11 +49,14 @@ export class AdminHandlers {
       ConduitGrpcSdk.Logger.warn('Wiping index data...');
       await Promise.all([
         ActorIndex.getInstance().deleteMany({}),
-        ObjectIndex.getInstance().deleteMany({}),
+        // Not the public access: nothing else tells of resources that have no relations. The
+        // full check removes what no definition gives.
+        ObjectIndex.getInstance().deleteMany({ entity: { $ne: '*' } }),
       ]);
     }
 
     callback('ok');
+    await QueueController.getInstance().addCheckJob({ full: true });
     ConduitGrpcSdk.Logger.warn('Beginning index reconstruction...');
     const resources = await ResourceDefinition.getInstance().findMany({});
     ConduitGrpcSdk.Logger.info(`Found ${resources.length} resources...`);
@@ -66,29 +69,27 @@ export class AdminHandlers {
       ConduitGrpcSdk.Logger.info(
         `Found ${relationsCount} relations for ${resource.name}...`,
       );
-      let processed = 0;
-      let relations = await Relationship.getInstance().findMany(
-        query,
-        undefined,
-        processed,
-        1000,
-      );
-      while (relations.length > 0) {
+      let remaining = relationsCount;
+      let lastId: string | undefined;
+      for (;;) {
+        const relations = await Relationship.getInstance().findMany(
+          { ...query, ...(lastId ? { _id: { $gt: lastId } } : {}) },
+          undefined,
+          undefined,
+          1000,
+          { _id: 1 },
+        );
+        if (relations.length === 0) break;
         ConduitGrpcSdk.Logger.info(
-          `Reconstructing index for ${resource.name}... ${relations.length} remaining`,
+          `Reconstructing index for ${resource.name}... ${remaining} remaining`,
         );
         await QueueController.getInstance().addRelationIndexJob(
           relations.map(r => {
             return { subject: r.subject, relation: r.relation, object: r.resource };
           }),
         );
-        processed += relations.length;
-        relations = await Relationship.getInstance().findMany(
-          query,
-          undefined,
-          processed,
-          1000,
-        );
+        remaining -= relations.length;
+        lastId = relations[relations.length - 1]._id;
       }
     }
   }
@@ -102,7 +103,7 @@ export class AdminHandlers {
         bodyParams: {
           soft: ConduitBoolean.Optional,
         },
-        description: `Wipes and re-constructs the relation indexes.`,
+        description: `Re-constructs the relation indexes and removes access that no relation or definition gives. Wipes them first unless soft is true, except for public access.`,
       },
       new ConduitRouteReturnDefinition('IndexReconstruct', 'String'),
       this.reconstructIndices.bind(this),

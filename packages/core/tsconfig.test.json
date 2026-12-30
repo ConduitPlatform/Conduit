@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist-test",
+    "rootDir": "./src",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": [
+    "src/config-manager/configurePackage.test.ts",
+    "src/config-manager/config-storage/reconcile.test.ts"
+  ],
+  "exclude": []
+}

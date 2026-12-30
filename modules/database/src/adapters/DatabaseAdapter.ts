@@ -83,6 +83,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
     imported = false,
     gRPC = false,
     instanceSync = false,
+    beforeStore?: () => Promise<unknown>,
   ): Promise<Schema> {
     this.models = this.models || {};
     this.assignFields(schema);
@@ -95,6 +96,7 @@ export abstract class DatabaseAdapter<T extends Schema> {
       schema,
       !instanceSync,
       instanceSync,
+      beforeStore,
     );
     this.hashSchemaFields(schema as ConduitDatabaseSchema); // @dirty-type-cast
     if (!instanceSync && !schemaUpdate) {
@@ -250,8 +252,15 @@ export abstract class DatabaseAdapter<T extends Schema> {
       'modelOptions.conduit.authorization.enabled': true,
     });
     for (const model of models) {
-      this.grpcSdk.authorization?.defineResource({
-        name: model.name,
+      this.defineAuthorizationResource(model.name);
+    }
+  }
+
+  /** Repeated until it succeeds: no document can have an owner without the definition. */
+  defineAuthorizationResource(name: string) {
+    const define = async () => {
+      await this.grpcSdk.authorization!.defineResource({
+        name,
         relations: [
           { name: 'owner', resourceType: ['User', '*'] },
           { name: 'reader', resourceType: ['User', '*'] },
@@ -276,7 +285,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
           },
         ],
       });
-    }
+    };
+    this.grpcSdk.onceModuleUp('authorization', define, { retry: true });
   }
 
   async recoverSchemasFromDatabase() {
@@ -435,6 +445,8 @@ export abstract class DatabaseAdapter<T extends Schema> {
     schema: ConduitSchema,
     saveToDb: boolean,
     instanceSync: boolean,
+    /** Runs when the schema is accepted, before it is stored */
+    beforeStore?: () => Promise<unknown>,
   ): Promise<Schema>;
 
   protected async saveSchemaToDatabase(schema: ConduitSchema) {

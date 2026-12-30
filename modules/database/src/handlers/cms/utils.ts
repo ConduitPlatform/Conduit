@@ -4,6 +4,7 @@ import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
 import { SequelizeSchema } from '../../adapters/sequelize-adapter/SequelizeSchema.js';
 import { Doc, Schema } from '../../interfaces/index.js';
+import { withoutHiddenFields } from '../hiddenFields.js';
 
 export function findSchema(
   call: ParsedRouterRequest,
@@ -57,5 +58,5 @@ export async function getUpdatedDocument(
       throw new GrpcError(status.INTERNAL, e.message);
     });
 
-  return updatedDocument;
+  return withoutHiddenFields(model, updatedDocument);
 }

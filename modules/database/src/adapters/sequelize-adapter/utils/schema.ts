@@ -111,6 +111,9 @@ export const sqlTypesProcess = (
         if (!parentValue[key].select) {
           excludedFields.push(key);
         }
+      } else if (parentValue[key][0]?.select === false) {
+        // a list declares it on its items
+        excludedFields.push(key);
       }
 
       if (parentValue[key].hasOwnProperty('primaryKey') && parentValue[key].primaryKey) {

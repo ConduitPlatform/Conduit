@@ -11,6 +11,7 @@ import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.j
 import { SequelizeSchema } from '../../adapters/sequelize-adapter/SequelizeSchema.js';
 import { Doc } from '../../interfaces/index.js';
 import { findSchema, getUpdatedDocument } from './utils.js';
+import { withoutHiddenFields } from '../hiddenFields.js';
 import { constructSortObj } from '../utils.js';
 
 export class CmsHandlers {
@@ -53,7 +54,10 @@ export class CmsHandlers {
     );
     const [documents, count] = await Promise.all([documentsPromise, countPromise]);
 
-    return { documents, count };
+    return {
+      documents: documents.map((doc: Doc) => withoutHiddenFields(model, doc)),
+      count,
+    };
   }
 
   async getDocumentById(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -70,7 +74,7 @@ export class CmsHandlers {
     if (!document) {
       throw new GrpcError(status.NOT_FOUND, 'Document does not exist');
     }
-    return document;
+    return withoutHiddenFields(model, document);
   }
 
   async createDocument(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
@@ -125,7 +129,7 @@ export class CmsHandlers {
         .catch((e: Error) => {
           throw new GrpcError(status.INTERNAL, e.message);
         });
-      updatedDocuments.push(updatedDocument);
+      updatedDocuments.push(withoutHiddenFields(model, updatedDocument));
     }
     return { docs: updatedDocuments };
   }
@@ -157,7 +161,7 @@ export class CmsHandlers {
         .catch((e: Error) => {
           throw new GrpcError(status.INTERNAL, e.message);
         });
-      updatedDocuments.push(updatedDocument);
+      updatedDocuments.push(withoutHiddenFields(model, updatedDocument));
     }
     return { docs: updatedDocuments };
   }

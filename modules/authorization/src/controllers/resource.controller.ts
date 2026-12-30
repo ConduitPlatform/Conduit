@@ -1,6 +1,8 @@
 import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
 import { ResourceDefinition } from '../models/index.js';
 import { IndexController } from './index.controller.js';
+import { QueueController } from './queue.controller.js';
+import { RuleCache } from './cache.controller.js';
 import { RelationsController } from './relations.controller.js';
 import { cloneDeep, isEqual, isNil } from 'lodash-es';
 
@@ -33,11 +35,17 @@ export class ResourceController {
     }
     await this.validateResourceRelations(resource.relations, resource.name);
     await this.validateResourcePermissions(resource);
-    await this.indexController.reIndexResource(resource.name);
+    const check = await QueueController.getInstance().prepareCheck({
+      changed: resource.name,
+    });
     const res = await ResourceDefinition.getInstance().create({
       ...resource,
       version: resource.version ?? 0,
     });
+    // The relations of a type that was deleted may still be stored. There is nothing to
+    // remove, so the check is only needed if this instance stops here.
+    await this.indexController.reIndexResource(resource.name);
+    await check.cancel();
     this.grpcSdk.bus?.publish('authorization:create:resource', JSON.stringify(res));
     return { resourceDefinition: res, status: 'processed' };
   }
@@ -113,6 +121,7 @@ export class ResourceController {
     const resourceDefinition = await ResourceDefinition.getInstance().findOne(query);
     if (!resourceDefinition) throw new Error('Resource not found');
 
+    const { name } = resourceDefinition;
     if (isNil(resource.version) || resource.version < resourceDefinition.version) {
       return { resourceDefinition, status: 'ignored' };
     } else if (resource.version === resourceDefinition.version) {
@@ -121,7 +130,7 @@ export class ResourceController {
       delete dbResource.createdAt;
       delete dbResource.updatedAt;
       delete (dbResource as any).__v;
-      if (!isEqual(resource, dbResource)) {
+      if (!isEqual({ ...resource, name }, dbResource)) {
         throw new Error(
           'Resource definition update failed. A divergent definition is already registered with the same version!',
         );
@@ -129,24 +138,35 @@ export class ResourceController {
       return { resourceDefinition, status: 'acknowledged' };
     }
     await this.validateResourcePermissions(resource);
-    await this.validateResourceRelations(resource.relations, resource.name);
-    await this.indexController.reIndexResource(resource.name);
+    await this.validateResourceRelations(resource.relations, name);
     delete resource._id;
     delete resource.name;
+    // The rows are compared with the stored definition, so it comes first. The job is there
+    // before it, in case this instance stops, and stays if there is an error: the
+    // definition may be stored nevertheless.
+    const check = await QueueController.getInstance().prepareCheck({ changed: name });
     const res = (await ResourceDefinition.getInstance().findByIdAndUpdate(
       resourceDefinition._id,
       resource,
     ))!;
+    await check.run();
+    await RuleCache.invalidateGlobal(this.grpcSdk);
     this.grpcSdk.bus?.publish('authorization:update:resource', JSON.stringify(res));
     return { resourceDefinition: res, status: 'processed' };
   }
 
-  async deleteResource(name: string) {
+  /** With `keepRelations` they give access again once the type is created again. */
+  async deleteResource(name: string, keepRelations = false) {
     const resourceDefinition = await ResourceDefinition.getInstance().findOne({ name });
     if (!resourceDefinition) throw new Error('Resource not found');
-    await this.relationsController.removeResource(name);
-    await this.indexController.removeResource(name);
-    return await ResourceDefinition.getInstance().deleteOne({ name });
+    // It also runs later, for relations and rows that are being created meanwhile.
+    await QueueController.getInstance().prepareCheck({ deleted: name });
+    if (!keepRelations) await this.relationsController.removeResource(name);
+    const deleted = await ResourceDefinition.getInstance().deleteOne({ name });
+    // again, as no other relations follow now
+    if (!keepRelations) await this.relationsController.removeResource(name);
+    await this.indexController.checkIndex({ deleted: name });
+    return deleted;
   }
 
   async findResourceDefinition(name: string) {

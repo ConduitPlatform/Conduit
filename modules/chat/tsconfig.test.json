@@ -10,7 +10,9 @@
     "src/utils/editChatMessage.ts",
     "src/utils/editChatMessage.test.ts",
     "src/utils/deleteMessage.ts",
-    "src/utils/deleteMessage.test.ts"
+    "src/utils/deleteMessage.test.ts",
+    "src/routes/index.ts",
+    "src/routes/getMessages.test.ts"
   ],
   "exclude": []
 }

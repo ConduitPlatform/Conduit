@@ -102,9 +102,7 @@ export default class Authentication extends ManagedModule<Config> {
 
   async onServerStart() {
     await this.grpcSdk.waitForExistence('database');
-    this.grpcSdk.onceModuleUp('authorization', async () => {
-      await this.grpcSdk.authorization!.defineResource(UserAuthz);
-    });
+    this.defineUserResource();
     this.database = this.grpcSdk.database!;
     TokenProvider.getInstance(this.grpcSdk);
     await this.registerSchemas();
@@ -118,6 +116,25 @@ export default class Authentication extends ManagedModule<Config> {
         continue;
       await this.database.migrate(modelInstance.name);
     }
+  }
+
+  /** Nothing can be owned by or granted to a user before the resource is defined. */
+  private defineUserResource() {
+    let failed = false;
+    this.grpcSdk.onceModuleUp(
+      'authorization',
+      async () => {
+        await this.grpcSdk.authorization!.defineResource(UserAuthz).catch(err => {
+          failed = true;
+          throw err;
+        });
+        // the routes of teams need a definition as well, which may have failed with this one
+        if (failed && ConfigController.getInstance().config?.active) {
+          this.refreshAppRoutes();
+        }
+      },
+      { retry: true },
+    );
   }
 
   async preConfig(config: Config) {
@@ -789,9 +806,10 @@ export default class Authentication extends ManagedModule<Config> {
               resource: 'Team:' + teamId,
             });
           } catch (e) {
-            ConduitGrpcSdk.Logger.warn(
-              `Failed to delete old parent relation: ${(e as Error).message}`,
-            );
+            // The old parent would keep its access: once the team has its new parent, no
+            // other call removes that. A new attempt does not find what an earlier one
+            // removed.
+            if (!(e as Error).message.includes('Relation does not exist')) throw e;
           }
         }
 

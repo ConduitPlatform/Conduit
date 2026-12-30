@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { ObjectIndex, ResourceDefinition } from '../models/index.js';
+import type { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
+import { IndexController } from '../controllers/index.js';
+import { ObjectIndex, Relationship, ResourceDefinition } from '../models/index.js';
 import { constructObjectIndex, withObjectIndexKey } from '../utils/index.js';
 import { FakeObjectIndexStore } from '../testing/fakeObjectIndexStore.js';
 import { insertObjectIndexRows } from '../utils/objectIndexWrites.js';
@@ -11,8 +13,13 @@ import {
 
 const DEFINITIONS: Record<string, { permissions: Record<string, string[]> }> = {
   Org: { permissions: { read: ['owner'], edit: ['owner'] } },
-  Team: { permissions: { read: ['owner', 'readAll'], edit: ['owner'] } },
-  ScheduledSessions: { permissions: { read: ['owner', 'owner->read'] } },
+  Team: {
+    permissions: {
+      read: ['owner', 'readAll', 'owner->read'],
+      edit: ['owner', 'owner->edit'],
+    },
+  },
+  ScheduledSessions: { permissions: { read: ['owner', 'owner->read', 'owner->edit'] } },
   Session: { permissions: { read: ['owner', 'owner->read'] } },
   Folder: { permissions: { read: ['owner', 'owner->read'] } },
   File: { permissions: { read: ['owner', 'owner->read'] } },
@@ -100,8 +107,21 @@ describe('processPossibleConnections', () => {
             name,
             ...DEFINITIONS[name],
           }),
+          findMany: async () =>
+            Object.entries(DEFINITIONS).map(([name, rest]) => ({ name, ...rest })),
         }) as unknown as ResourceDefinition,
     );
+    // Every relation that is asked for is stored.
+    mock.method(
+      Relationship,
+      'getInstance',
+      () =>
+        ({
+          findMany: async ({ computedTuple }: { computedTuple: { $in: string[] } }) =>
+            computedTuple.$in.map(tuple => ({ computedTuple: tuple })),
+        }) as unknown as Relationship,
+    );
+    IndexController.getInstance({} as ConduitGrpcSdk);
   });
 
   afterEach(() => {

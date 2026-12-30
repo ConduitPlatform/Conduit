@@ -77,6 +77,11 @@ export default class AdminModule extends IConduitAdmin {
   private readonly _grpcRoutes: {
     [field: string]: RegisterAdminRouteRequest_PathDefinition[];
   } = {};
+  // What each module registered last, by url.
+  private readonly _registeredRoutes = new Map<
+    string,
+    RegisterAdminRouteRequest_PathDefinition[]
+  >();
   private databaseHandled = false;
   private hasAppliedMiddleware: string[] = [];
   private _refreshTimeout: NodeJS.Timeout | null = null;
@@ -378,7 +383,8 @@ export default class AdminModule extends IConduitAdmin {
                 .getConfigManager()
                 .isModuleUp(r.moduleName)
                 .then(isUp => {
-                  if (isUp) {
+                  // The state can be older than what the module has registered meanwhile.
+                  if (isUp && !this._registeredRoutes.has(r.url)) {
                     return this.internalRegisterRoute(r.routes, r.url, r.moduleName);
                   }
                 });
@@ -434,25 +440,16 @@ export default class AdminModule extends IConduitAdmin {
     url: string,
     moduleName?: string,
   ) {
+    this._registeredRoutes.set(url, routes);
     this.grpcSdk.state
       ?.modifyState(async (existingState: Indexable) => {
         const state = existingState ?? {};
-        if (!state.routes) state.routes = [];
-        let index;
-        (state.routes as Indexable[]).forEach((val, i) => {
-          if (val.url === url) {
-            index = i;
-          }
-        });
-        if (index) {
-          state.routes[index] = { routes, url, moduleName };
-        } else {
-          state.routes.push({
-            routes,
-            url,
-            moduleName,
-          });
-        }
+        // The writes wait for a lock that does not keep their order.
+        routes = this._registeredRoutes.get(url)!;
+        state.routes = ((state.routes ?? []) as Indexable[]).filter(
+          val => val.url !== url,
+        );
+        state.routes.push({ routes, url, moduleName });
         return state;
       })
       .then(() => {

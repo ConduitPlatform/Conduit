@@ -7,8 +7,13 @@
     "sourceMap": false
   },
   "include": [
+    "src/admin/deleteRelation.test.ts",
+    "src/admin/indexPages.test.ts",
+    "src/controllers/checkIndex.test.ts",
+    "src/controllers/queue.controller.test.ts",
     "src/jobs/possibleConnections.test.ts",
-    "src/migrations/objectIndexKey.migration.test.ts"
+    "src/migrations/objectIndexKey.migration.test.ts",
+    "src/utils/definitions.test.ts"
   ],
   "exclude": []
 }

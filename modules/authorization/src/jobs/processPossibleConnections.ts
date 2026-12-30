@@ -1,6 +1,11 @@
 import { SandboxedJob } from 'bullmq';
 import { ConduitGrpcSdk } from '@conduitplatform/grpc-sdk';
-import { ActorIndex, ObjectIndex, ResourceDefinition } from '../models/index.js';
+import {
+  ActorIndex,
+  ObjectIndex,
+  Relationship,
+  ResourceDefinition,
+} from '../models/index.js';
 import { IndexController, QueueController } from '../controllers/index.js';
 import {
   processPossibleConnections,
@@ -18,9 +23,12 @@ export default async (job: SandboxedJob<ProcessPossibleConnectionsWorkerData>) =
     await grpcSdk.waitForExistence('database');
     ObjectIndex.getInstance(grpcSdk.database!);
     ActorIndex.getInstance(grpcSdk.database!);
+    Relationship.getInstance(grpcSdk.database!);
     ResourceDefinition.getInstance(grpcSdk.database!);
     IndexController.getInstance(grpcSdk);
     QueueController.getInstance(grpcSdk);
   }
-  await processPossibleConnections(job.data);
+  const isRepeated = !!job.attemptsStarted && job.attemptsStarted > 1;
+  if (isRepeated) await QueueController.getInstance().addLaterCheck();
+  await processPossibleConnections(job.data, isRepeated);
 };

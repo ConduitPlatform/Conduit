@@ -221,7 +221,9 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
     this.grpcSdk.bus!.subscribe(
       `${kebabCase(this.name)}:config:update`,
       async (message: string) => {
-        ConfigController.getInstance().config = await this.preConfig(JSON.parse(message));
+        const config = await this.preConfig(JSON.parse(message));
+        this.config!.load(config);
+        ConfigController.getInstance().config = config;
         await this.onConfig();
       },
     );
@@ -259,7 +261,11 @@ export abstract class ManagedModule<T> extends ConduitServiceModule {
       );
 
       ConfigController.getInstance();
-      if (config) ConfigController.getInstance().config = config;
+      if (config) {
+        // setConfig() completes a partial change with these values
+        this.config.load(config);
+        ConfigController.getInstance().config = config;
+      }
       if (!config || config.active || !config.hasOwnProperty('active'))
         await this.onConfig();
     }

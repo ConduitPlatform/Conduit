@@ -142,7 +142,7 @@ export class RelationHandler {
 
   async deleteRelation(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {
     const { id } = call.request.params;
-    const found = Relationship.getInstance().findOne({ _id: id });
+    const found = await Relationship.getInstance().findOne({ _id: id });
     if (isNil(found)) {
       throw new Error('Relation not found');
     }

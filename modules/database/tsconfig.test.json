@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist-test",
+    "rootDir": "..",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": [
+    "src/adapters/filters.test.ts",
+    "src/adapters/schemas.test.ts",
+    "src/adapters/sequelize-adapter/parser/parseQuery.test.ts"
+  ],
+  "exclude": []
+}

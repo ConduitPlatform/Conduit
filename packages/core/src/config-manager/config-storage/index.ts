@@ -10,6 +10,7 @@ export type ConfigVersionMeta = { version: number; explicit: boolean };
 export class ConfigStorage {
   toBeReconciled: string[] = [];
   reconciling: boolean = false;
+  private writing = false;
 
   constructor(
     private readonly commons: ConduitCommons,
@@ -143,7 +144,11 @@ export class ConfigStorage {
   reconcileMonitor() {
     const reconciliationInterval = setInterval(
       () => {
-        if (this.grpcSdk.isAvailable('database') && this.toBeReconciled.length > 0) {
+        if (
+          !this.writing &&
+          this.grpcSdk.isAvailable('database') &&
+          this.toBeReconciled.length > 0
+        ) {
           this.reconcile();
         }
         // add a random extra amount to mitigate race-conditions,
@@ -159,7 +164,11 @@ export class ConfigStorage {
 
   reconcile() {
     this.changeState(true);
-    const promises = this.toBeReconciled.map(moduleName => {
+    this.writing = true;
+    // a config that is saved from here on stays listed for the next reconcile
+    const names = this.toBeReconciled;
+    this.toBeReconciled = [];
+    const promises = names.map(moduleName => {
       return Promise.all([
         this.getConfig(moduleName, false),
         this.getConfigVersion(moduleName),
@@ -184,13 +193,16 @@ export class ConfigStorage {
     Promise.all(promises)
       .then(() => {
         ConduitGrpcSdk.Logger.log('Module configurations reconciled!');
-        this.toBeReconciled = [];
         this.changeState(false);
       })
       .catch(e => {
+        this.toBeReconciled = [...new Set([...names, ...this.toBeReconciled])];
         ConduitGrpcSdk.Logger.error('Module configurations failed to reconcile!');
         ConduitGrpcSdk.Logger.error(e);
         this.changeState(false);
+      })
+      .finally(() => {
+        this.writing = false;
       });
   }
 
@@ -236,7 +248,8 @@ export class ConfigStorage {
     const meta = await this.getConfigVersionMeta(moduleName);
     let currentVersion = meta.version;
     if (this.grpcSdk.isAvailable('database')) {
-      const dbDoc = await models.Config.getInstance()
+      // The schema may not be registered yet.
+      const dbDoc = await models.Config.getInstance(this.grpcSdk.database!)
         .findOne({ name: moduleName })
         .catch(() => null);
       if (dbDoc) {

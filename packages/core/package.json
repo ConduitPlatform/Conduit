@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node dist/bin/www.js",
     "lint": "./node_modules/.bin/eslint .",
-    "test": "jest --coverage --forceExit",
+    "test": "rimraf dist-test && tsc -p tsconfig.test.json && node --test --test-force-exit dist-test/config-manager/configurePackage.test.js dist-test/config-manager/config-storage/reconcile.test.js",
     "test-with-coverage": "nyc --reporter=text mocha -r ts-node/register --timeout 10000 --exit src/test/**",
     "build": "rimraf dist && tsc",
     "postbuild": "copyfiles -u 1 src/*.proto ./dist/",

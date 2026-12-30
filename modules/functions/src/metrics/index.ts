@@ -13,7 +13,7 @@ export default {
     config: {
       name: 'function_execution_time',
       help: 'Tracks the total execution time of a function',
-      labels: ['function_name'],
+      labelNames: ['function_name'],
     },
   },
   failedFunctions: {

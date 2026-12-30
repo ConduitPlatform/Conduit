@@ -32,6 +32,11 @@ export class ConduitRoute {
     return this._returnType.fields;
   }
 
+  /** Serves requests like the given route, e.g. the same one at another module address. */
+  useHandlerOf(route: ConduitRoute) {
+    this._handler = route._handler;
+  }
+
   executeRequest(request: ConduitRouteParameters) {
     return this._handler(request);
   }

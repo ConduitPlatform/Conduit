@@ -5,9 +5,10 @@ import {
   UnparsedRouterResponse,
 } from '@conduitplatform/grpc-sdk';
 import { constructAssignment, constructQuery } from './utils.js';
+import { withoutHiddenFields } from '../hiddenFields.js';
 import { constructSortObj } from '../utils.js';
 import { status } from '@grpc/grpc-js';
-import { ICustomEndpoint, PopulatedCustomEndpoint } from '../../interfaces/index.js';
+import { Doc, ICustomEndpoint, PopulatedCustomEndpoint } from '../../interfaces/index.js';
 import { isNil } from 'lodash-es';
 import { DatabaseAdapter } from '../../adapters/DatabaseAdapter.js';
 import { MongooseSchema } from '../../adapters/mongoose-adapter/MongooseSchema.js';
@@ -181,6 +182,8 @@ export class CustomEndpointHandler {
 
     return promise
       .then((r: any) => {
+        const { model } = this.database.getSchemaModel(endpoint.selectedSchemaName);
+        const visible = (document: Doc) => withoutHiddenFields(model, document);
         if (endpoint.operation === OperationsEnum.POST) {
           r = [r];
         } else if (endpoint.operation === OperationsEnum.PUT) {
@@ -188,9 +191,12 @@ export class CustomEndpointHandler {
           r = ['Ok'];
         } else if (endpoint.operation === OperationsEnum.GET && endpoint.paginated) {
           r = {
-            documents: r[0],
+            documents: r[0].map(visible),
             count: r[1],
           };
+        } else if (Array.isArray(r)) {
+          // read, or updated by PATCH on SQL
+          r = r.map(visible);
         }
         return r;
       })

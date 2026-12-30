@@ -330,11 +330,7 @@ export abstract class OAuth2<T, S extends OAuth2Settings>
         })) as User;
       }
       const teams = ConfigController.getInstance().config.teams;
-      if (
-        teams.enabled &&
-        !teams.allowRegistrationWithoutInvite &&
-        isNil(invitationToken)
-      ) {
+      if (teams.enabled && !teams.allowRegistrationWithoutInvite && !invitationToken) {
         throw new GrpcError(status.PERMISSION_DENIED, 'Registration requires invitation');
       }
       if (teams.enabled && invitationToken) {
