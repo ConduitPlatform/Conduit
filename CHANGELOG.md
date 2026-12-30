@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [0.16.36](https://github.com/ConduitPlatform/Conduit/compare/v0.16.35...v0.16.36) (2026-12-30)
+
+
+### Bug Fixes
+
+* **authentication,chat,storage:** repeat failed definitions and team changes ([#1732](https://github.com/ConduitPlatform/Conduit/issues/1732)) ([16f7f064](https://github.com/ConduitPlatform/Conduit/commit/16f7f064))
+* **authentication:** require an invitation for empty tokens and wallets ([#1732](https://github.com/ConduitPlatform/Conduit/issues/1732)) ([07b74b6a](https://github.com/ConduitPlatform/Conduit/commit/07b74b6a))
+* **authorization:** keep the index complete when relations and types change ([#1732](https://github.com/ConduitPlatform/Conduit/issues/1732)) ([5fe6b487](https://github.com/ConduitPlatform/Conduit/commit/5fe6b487))
+* **core,grpc-sdk,module-tools:** keep stored settings and start in any order ([#1732](https://github.com/ConduitPlatform/Conduit/issues/1732)) ([d10d8276](https://github.com/ConduitPlatform/Conduit/commit/d10d8276))
+* **database:** align filters, lists and hidden fields on all databases ([#1732](https://github.com/ConduitPlatform/Conduit/issues/1732)) ([c9a43443](https://github.com/ConduitPlatform/Conduit/commit/c9a43443))
+* **email,forms,functions:** correct SMTP settings, form routes and executions ([#1732](https://github.com/ConduitPlatform/Conduit/issues/1732)) ([f8dfbdf9](https://github.com/ConduitPlatform/Conduit/commit/f8dfbdf9))
+* **hermes,router,admin:** correct routing, middlewares and client validation ([#1732](https://github.com/ConduitPlatform/Conduit/issues/1732)) ([8658ad1a](https://github.com/ConduitPlatform/Conduit/commit/8658ad1a))
+
 ### [0.16.35](https://github.com/ConduitPlatform/Conduit/compare/v0.16.34...v0.16.35) (2026-11-18)
 
 
