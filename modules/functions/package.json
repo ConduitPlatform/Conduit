@@ -44,7 +44,7 @@
     "axios": "^1.22.0",
     "bullmq": "^5.79.0",
     "convict": "^6.2.5",
-    "cron-parser": "^4.9.0",
+    "cron-parser": "^5.10.1",
     "escape-string-regexp": "^5.0.0",
     "ioredis": "^5.11.1",
     "lodash-es": "^4.18.1"
