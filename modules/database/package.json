@@ -50,7 +50,7 @@
     "mongodb": "^7.10.0",
     "mongodb-schema": "^12.7.0",
     "mongoose": "^9.13.3",
-    "mysql2": "^3.23.1",
+    "mysql2": "^3.25.0",
     "object-hash": "^3.0.0",
     "pg": "^8.22.0",
     "pg-hstore": "^2.3.4",

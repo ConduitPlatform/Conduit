@@ -894,8 +894,8 @@ importers:
         specifier: ^9.13.3
         version: 9.13.3(snappy@7.4.1)
       mysql2:
-        specifier: ^3.23.1
-        version: 3.23.1(@types/node@24.13.6)
+        specifier: ^3.25.0
+        version: 3.25.0(@types/node@24.13.6)
       object-hash:
         specifier: ^3.0.0
         version: 3.0.0
@@ -910,10 +910,10 @@ importers:
         version: 0.3.0
       sequelize:
         specifier: ^6.37.8
-        version: 6.37.8(mariadb@3.5.4)(mysql2@3.23.1(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1)
+        version: 6.37.8(mariadb@3.5.4)(mysql2@3.25.0(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1)
       sequelize-auto:
         specifier: ^0.8.8
-        version: 0.8.8(sequelize@6.37.8(mariadb@3.5.4)(mysql2@3.23.1(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1))
+        version: 0.8.8(sequelize@6.37.8(mariadb@3.5.4)(mysql2@3.25.0(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1))
       sqlite3:
         specifier: ^6.0.1
         version: 6.0.1
@@ -1455,6 +1455,7 @@ packages:
   '@apollo/server@5.5.1':
     resolution: {integrity: sha512-Rn3g5TJQsMSUY23CWZTghWdBWyjX7dP1eaEBPkvmM2RHi82cDcpgTIkSCbGvtTUEGjwopLv1AAooU/n7iIZ20A==}
     engines: {node: '>=20'}
+    deprecated: Apollo Server v5 is deprecated and will be end-of-life on June 10, 2027. See https://www.apollographql.com/docs/apollo-server/previous-versions for details.
     peerDependencies:
       graphql: ^16.11.0
 
@@ -6682,18 +6683,14 @@ packages:
   mute-stream@0.0.8:
     resolution: {integrity: sha512-nnbWWOkoWyUsTjKrhgD0dcz22mdkSnpYqbEjIm2nhwhuxlSkpywJmBo8h0ZqJdkp73mb90SssHkN4rsRaBAfAA==}
 
-  mysql2@3.23.1:
-    resolution: {integrity: sha512-tTuRnC7qCet2IOfSNMYZ5SwXuBnfvBPAcIA28P0gtruXyZlU1LMxA6uha32kYypoFgyYklMqhLWwt4laYwXR/Q==}
+  mysql2@3.25.0:
+    resolution: {integrity: sha512-uImBgrg4QjhwsTPT345hT0hBV55/QVX14AaO9J2H9qpVck6OCJ6w/j4tARZLdR0O0K91qtoE1C8YfTqg/I3j+A==}
     engines: {node: '>= 8.0'}
     peerDependencies:
       '@types/node': '>= 8'
 
   mz@2.7.0:
     resolution: {integrity: sha512-z81GNO7nnYMEhrGh9LeymoE4+Yr0Wn5McHIZMK5cfQCl+NDX08sCZgUc9/6MHni9IWuFLm1Z3HTCXu2z9fN62Q==}
-
-  named-placeholders@1.1.6:
-    resolution: {integrity: sha512-Tz09sEL2EEuv5fFowm419c1+a/jSMiBjI9gHxVLrVdbUkkNUUfjsVYs9pVZu5oCon/kmRh9TfLEObFtkVxmY0w==}
-    engines: {node: '>=8.0.0'}
 
   nanoid@3.3.20:
     resolution: {integrity: sha512-uKdg2G3GNCKQn9byYOpxbGqrT2fGO5KRt5J/8b3pok8rT6qxGWF6hxMyJiEYtAf+FVyYuD9hRaDqX5uPFYJ4ZQ==}
@@ -7634,8 +7631,8 @@ packages:
   split@1.0.1:
     resolution: {integrity: sha512-mTyOoPbrivtXnwnIxZRFYRrPNtEFKlpB2fvjSnCQUiAA6qAZzqwna5envK4uk6OIeP17CsdF3rSBGYVBsU0Tkg==}
 
-  sql-escaper@1.5.1:
-    resolution: {integrity: sha512-4toX5E1fQbBrpfXidaHnF0669nkAdETeIPTs2SUjxxD7RRIs9ICG4gtpmfc68JCEKehsdwLFqBu9VlQqZ1P1gg==}
+  sql-escaper@1.10.5:
+    resolution: {integrity: sha512-DotNgN3M23/3vqZnryYwphKRx5gzKLgc/9jVQ73ZaD3JkgTvqLJh2dc+pXH//EbLbvORU9ibedWFbKUN389EFg==}
     engines: {bun: '>=1.0.0', deno: '>=2.0.0', node: '>=12.0.0'}
 
   sqlite3@6.0.1:
@@ -14872,27 +14869,21 @@ snapshots:
 
   mute-stream@0.0.8: {}
 
-  mysql2@3.23.1(@types/node@24.13.6):
+  mysql2@3.25.0(@types/node@24.13.6):
     dependencies:
       '@types/node': 24.13.6
       aws-ssl-profiles: 1.1.2
-      denque: 2.1.0
       generate-function: 2.3.1
       iconv-lite: 0.7.3
       long: 5.3.2
       lru.min: 1.1.5
-      named-placeholders: 1.1.6
-      sql-escaper: 1.5.1
+      sql-escaper: 1.10.5
 
   mz@2.7.0:
     dependencies:
       any-promise: 1.3.0
       object-assign: 4.1.1
       thenify-all: 1.6.0
-
-  named-placeholders@1.1.6:
-    dependencies:
-      lru.min: 1.1.5
 
   nanoid@3.3.20: {}
 
@@ -15753,17 +15744,17 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  sequelize-auto@0.8.8(sequelize@6.37.8(mariadb@3.5.4)(mysql2@3.23.1(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1)):
+  sequelize-auto@0.8.8(sequelize@6.37.8(mariadb@3.5.4)(mysql2@3.25.0(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1)):
     dependencies:
       lodash: 4.18.1
       mkdirp: 1.0.4
       reserved-words: 0.1.2
-      sequelize: 6.37.8(mariadb@3.5.4)(mysql2@3.23.1(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1)
+      sequelize: 6.37.8(mariadb@3.5.4)(mysql2@3.25.0(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1)
       yargs: 16.2.0
 
   sequelize-pool@7.1.0: {}
 
-  sequelize@6.37.8(mariadb@3.5.4)(mysql2@3.23.1(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1):
+  sequelize@6.37.8(mariadb@3.5.4)(mysql2@3.25.0(@types/node@24.13.6))(pg-hstore@2.3.4)(pg@8.22.0)(sqlite3@6.0.1):
     dependencies:
       '@types/debug': 4.1.13
       '@types/validator': 13.15.10
@@ -15783,7 +15774,7 @@ snapshots:
       wkx: 0.5.0
     optionalDependencies:
       mariadb: 3.5.4
-      mysql2: 3.23.1(@types/node@24.13.6)
+      mysql2: 3.25.0(@types/node@24.13.6)
       pg: 8.22.0
       pg-hstore: 2.3.4
       sqlite3: 6.0.1
@@ -15960,7 +15951,7 @@ snapshots:
     dependencies:
       through: 2.3.8
 
-  sql-escaper@1.5.1: {}
+  sql-escaper@1.10.5: {}
 
   sqlite3@6.0.1:
     dependencies:
