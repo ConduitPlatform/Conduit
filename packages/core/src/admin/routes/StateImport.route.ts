@@ -46,16 +46,24 @@ export function getStateImportRoute(admin: AdminModule) {
       const moduleResults: Record<string, Record<string, unknown>> = {};
 
       if (body.configs?.modules) {
+        const importable = Object.fromEntries(
+          Object.entries(body.configs.modules).filter(([name]) => name !== 'core'),
+        );
         const restored = await restoreImportedConfigs(
-          body.configs.modules,
+          importable,
           configManager,
           await getConfigSchemas(grpcSdk),
         );
-        for (const moduleName of Object.keys(restored)) {
+        for (const moduleName of Object.keys(body.configs.modules)) {
           try {
-            if (moduleName === 'core' || moduleName === 'admin') {
+            if (moduleName === 'core') {
+              configResults[moduleName] = {
+                success: false,
+                error: 'Core config import not supported via this route',
+              };
+            } else if (moduleName === 'admin') {
               let updated = restored[moduleName];
-              if (moduleName === 'admin' && configManager.adminModule) {
+              if (configManager.adminModule) {
                 updated = (await configManager.adminModule.setConfig(updated)) ?? updated;
               }
               await configManager.set(moduleName, updated);

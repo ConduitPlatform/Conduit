@@ -118,8 +118,9 @@ export class FunctionController {
     }
   }
 
-  refreshEndpoints(): void {
+  /** Registers the functions again, on this replica and on the others. */
+  refreshEndpoints(): Promise<void> {
     this.grpcSdk.bus?.publish('functions', '');
-    this.refreshRoutes();
+    return this.refreshRoutes();
   }
 }

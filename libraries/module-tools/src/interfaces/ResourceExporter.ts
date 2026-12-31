@@ -24,6 +24,8 @@ export interface ImportResultEntry {
   updated: number;
   failed: number;
   errors: string[];
+  /** What was imported in another way than asked */
+  warnings?: string[];
 }
 
 export interface ImportResult {

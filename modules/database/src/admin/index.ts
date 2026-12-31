@@ -63,7 +63,7 @@ export class AdminHandlers {
       {
         path: '/schemas/export',
         action: ConduitRouteActions.GET,
-        description: `Exports CMS schemas and extensions. Only returns database-owned entries.`,
+        description: `Exports all database-owned schemas, with CMS on or off, and all database-owned extensions.`,
       },
       new ConduitRouteReturnDefinition('ExportSchemas', {
         schemas: [ConduitJson.Required],
@@ -92,7 +92,7 @@ export class AdminHandlers {
           errors.VECTOR_SIMILARITY_INVALID,
           errors.SCHEMA_OPERATION_FAILED,
         ],
-        description: `Imports CMS schemas and extensions. Doesn't drop non-specified extensions, and keeps the options of existing schemas.`,
+        description: `Imports database-owned schemas and extensions. Doesn't drop non-specified extensions or the data of non-specified fields, refuses type changes and relations to missing schemas, and keeps the options of existing schemas.`,
         mcp: false,
         bodyParams: {
           schemas: { type: [TYPE.JSON], required: true },

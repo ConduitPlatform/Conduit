@@ -57,6 +57,14 @@ export function sqlTypeFamily(type: string | undefined): string | undefined {
   return FAMILIES.find(([re]) => re.test(base))?.[1];
 }
 
+/** As sqlTypeFamily, also for lists. A longer string holds what a shorter one does. */
+export function columnKind(type: string | undefined): string | undefined {
+  const list = type?.endsWith('[]');
+  const family = sqlTypeFamily(list ? type!.slice(0, -2) : type);
+  if (!family) return undefined;
+  return `${family === 'text' ? 'string' : family}${list ? '[]' : ''}`;
+}
+
 export function detectColumnDrift(
   live: Record<string, LiveColumn>,
   model: Record<string, ModelColumn>,

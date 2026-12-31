@@ -56,80 +56,86 @@ export class CustomEndpointsAdmin {
   async importCustomEndpoints(
     call: ParsedRouterRequest,
   ): Promise<UnparsedRouterResponse> {
-    const endpoints = call.request.params.endpoints;
-    for (const endpoint of endpoints) {
-      const { schemaId, fields, compiledFields } = await this.getAccessibleSchemaFields(
-        endpoint.operation,
-        undefined,
-        endpoint.selectedSchemaName,
-      );
-      let error = paramValidation(endpoint);
-      if (error !== true) {
-        throw new ModuleError({
-          ...errors.CUSTOM_ENDPOINT_INVALID,
-          message: error as string,
-        });
-      }
-      error = operationValidation(
-        endpoint.operation,
-        endpoint.query,
-        endpoint.assignments,
-      );
-      if (error !== true) {
-        throw new ModuleError({
-          ...errors.CUSTOM_ENDPOINT_INVALID,
-          message: error as string,
-        });
-      }
-      error = inputValidation(endpoint.operation, endpoint.inputs);
-      if (error !== true) {
-        throw new ModuleError({
-          ...errors.CUSTOM_ENDPOINT_INPUT_INVALID,
-          message: error as string,
-        });
-      }
-      endpoint.selectedSchema = schemaId;
-      error = paginationAndSortingValidation(
-        endpoint.operation,
-        endpoint,
-        compiledFields,
-        null,
-      );
-      if (error !== true) {
-        throw new ModuleError({
-          ...errors.CUSTOM_ENDPOINT_INVALID,
-          message: error as string,
-        });
-      }
-      if (
-        [OperationsEnum.POST, OperationsEnum.PUT, OperationsEnum.PATCH].includes(
-          endpoint.operation,
-        )
-      ) {
-        validateAssignments(
-          endpoint.assignments,
-          fields,
-          endpoint.inputs,
-          endpoint.operation,
-        );
-      }
-      const existing = await this.database
-        .getSchemaModel('CustomEndpoints')
-        .model.findOne({ name: endpoint.name });
-      if (!isNil(existing)) {
-        await this.database
-          .getSchemaModel('CustomEndpoints')
-          .model.deleteOne({ _id: existing._id });
-      }
-      const customEndpoint = await this.database
-        .getSchemaModel('CustomEndpoints')
-        .model.create(endpoint);
-      if (isNil(customEndpoint)) {
-        throw new ModuleError(errors.CUSTOM_ENDPOINT_OPERATION_FAILED);
-      }
+    for (const endpoint of call.request.params.endpoints) {
+      await this.storeImportedEndpoint(endpoint);
     }
     this.customEndpointController.refreshEndpoints();
     return 'Custom endpoints imported successfully';
+  }
+
+  /** Stores one endpoint of an import. The caller refreshes the routes afterwards. */
+  async storeImportedEndpoint(endpoint: any): Promise<'created' | 'updated'> {
+    const { schemaId, fields, compiledFields } = await this.getAccessibleSchemaFields(
+      endpoint.operation,
+      undefined,
+      endpoint.selectedSchemaName,
+    );
+    await this.assertAuthenticationAllowedForSchema(
+      endpoint.authentication,
+      schemaId,
+      endpoint.selectedSchemaName,
+    );
+    let error = paramValidation(endpoint);
+    if (error !== true) {
+      throw new ModuleError({
+        ...errors.CUSTOM_ENDPOINT_INVALID,
+        message: error as string,
+      });
+    }
+    error = operationValidation(endpoint.operation, endpoint.query, endpoint.assignments);
+    if (error !== true) {
+      throw new ModuleError({
+        ...errors.CUSTOM_ENDPOINT_INVALID,
+        message: error as string,
+      });
+    }
+    error = inputValidation(endpoint.operation, endpoint.inputs);
+    if (error !== true) {
+      throw new ModuleError({
+        ...errors.CUSTOM_ENDPOINT_INPUT_INVALID,
+        message: error as string,
+      });
+    }
+    endpoint.selectedSchema = schemaId;
+    error = paginationAndSortingValidation(
+      endpoint.operation,
+      endpoint,
+      compiledFields,
+      null,
+    );
+    if (error !== true) {
+      throw new ModuleError({
+        ...errors.CUSTOM_ENDPOINT_INVALID,
+        message: error as string,
+      });
+    }
+    if (
+      [OperationsEnum.POST, OperationsEnum.PUT, OperationsEnum.PATCH].includes(
+        endpoint.operation,
+      )
+    ) {
+      validateAssignments(
+        endpoint.assignments,
+        fields,
+        endpoint.inputs,
+        endpoint.operation,
+      );
+    }
+    const existing = await this.database
+      .getSchemaModel('CustomEndpoints')
+      .model.findOne({ name: endpoint.name });
+    if (!isNil(existing)) {
+      await this.database
+        .getSchemaModel('CustomEndpoints')
+        .model.deleteOne({ _id: existing._id });
+    }
+    const customEndpoint = await this.database
+      .getSchemaModel('CustomEndpoints')
+      .model.create(endpoint);
+    if (isNil(customEndpoint)) {
+      throw new ModuleError(errors.CUSTOM_ENDPOINT_OPERATION_FAILED);
+    }
+    return isNil(existing) ? 'created' : 'updated';
   }
 
   async getCustomEndpoints(call: ParsedRouterRequest): Promise<UnparsedRouterResponse> {

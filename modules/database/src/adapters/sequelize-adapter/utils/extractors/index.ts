@@ -108,12 +108,24 @@ function extractObjectType(objectField: Indexable): Indexable {
   }
 }
 
+/** The fields by the names of their columns, nested ones included. */
+export function flattenFields(fields: ConduitModel): Indexable {
+  const all: Indexable = cloneDeep(fields);
+  convertObjectToDotNotation(fields, all);
+  return all;
+}
+
+/** The schema that each relation of the fields points to, nested ones included. */
+export function relationTargets(fields: ConduitModel): Record<string, string> {
+  // the fields can be invalid still, for example null
+  const flat = pickBy(flattenFields(fields), isObject);
+  const relations = extractRelations(cloneDeep(flat) as ConduitModel, flat);
+  return Object.fromEntries(
+    Object.entries(relations).map(([key, value]) => [key, [value].flat()[0].model]),
+  );
+}
+
 /** The schemas that the relations of the fields point to, nested ones included. */
 export function relatedSchemaNames(fields: ConduitModel): string[] {
-  const all = cloneDeep(fields);
-  convertObjectToDotNotation(fields, all);
-  // the fields can be invalid still, for example null
-  const flat = pickBy(all, isObject);
-  const relations = Object.values(extractRelations(cloneDeep(flat), flat)).flat();
-  return [...new Set(relations.map(relation => relation.model))];
+  return [...new Set(Object.values(relationTargets(fields)))];
 }

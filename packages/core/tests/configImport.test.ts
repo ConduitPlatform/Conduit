@@ -155,3 +155,28 @@ describe('state import', () => {
     assert.deepEqual(sentToModules, {});
   });
 });
+
+describe('state import of the core config', () => {
+  it('skips it and imports the rest', async () => {
+    const { admin, persisted } = setup(storedConfigs);
+    const route = getStateImportRoute(admin);
+    const response = await route.executeRequest({
+      ...superAdmin,
+      params: {
+        configs: {
+          modules: {
+            // a placeholder that the skipped core config cannot restore
+            core: { env: 'production', secret: '[REDACTED]' },
+            authentication: { google: { clientId: 'id' } },
+          },
+        },
+      },
+    } as never);
+    assert.deepEqual(response.configResults.core, {
+      success: false,
+      error: 'Core config import not supported via this route',
+    });
+    assert.deepEqual(response.configResults.authentication, { success: true });
+    assert.equal('core' in persisted, false);
+  });
+});
